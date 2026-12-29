@@ -230,7 +230,9 @@ def create_app(
             is_loopback=_is_loopback,
         )
     )
-    preset_routes = make_preset_routes(PresetRouteBindings(is_allowed=auth.allowed))
+    preset_routes = make_preset_routes(
+        PresetRouteBindings(is_allowed=auth.allowed, same_origin=_same_origin)
+    )
     file_routes = make_file_routes(
         FileRouteBindings(
             hub=hub,

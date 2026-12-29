@@ -12,5 +12,54 @@
     "#22d3ee",
     "#6366f1",
     "#ec4899"
-  ]
+  ],
+  "tokens": {
+    "bg": "#0b0c10",
+    "sidebar": "#08090c",
+    "surface": "#12141a",
+    "card-inner": "#171a22",
+    "boost": "#1f232e",
+    "raised": "#161922",
+    "inset": "#07080b",
+    "line": {
+      "rgb": [
+        255,
+        255,
+        255
+      ],
+      "alpha": 0.085
+    },
+    "line-soft": {
+      "rgb": [
+        255,
+        255,
+        255
+      ],
+      "alpha": 0.05
+    },
+    "fg": "#e6e8ee",
+    "dim": "#8d95a6",
+    "primary": "#63a4ff",
+    "on-primary": "#08101c",
+    "blue": "#38bdf8",
+    "accent": "#c084fc",
+    "purple": "#a78bfa",
+    "bubble-assistant-bg": "#12141a",
+    "bubble-user-bg": "#1b1e26",
+    "bubble-user-fg": "#eceff5",
+    "avatar-bg-user": "#1f2430",
+    "git-lane-0": "#22d3ee",
+    "git-lane-1": "#6366f1",
+    "git-lane-2": "#ec4899",
+    "git-lane-3": "#4fd19b",
+    "git-lane-4": "#e5bc63",
+    "git-lane-5": "#38bdf8",
+    "git-lane-6": "#c084fc",
+    "git-lane-7": "#f472b6",
+    "radius-xs": 5,
+    "radius": 7,
+    "radius-md": 10,
+    "radius-card": 12,
+    "radius-lg": 16
+  }
 }

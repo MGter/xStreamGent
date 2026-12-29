@@ -1,4 +1,5 @@
 // 对话面板：消息流、工具行、活动状态、斜杠菜单与输入框。
+import { isCurrentComicVariant } from "./appearance.js";
 // 每个对话面板是一个 ChatPane 实例，各看一个会话；几个面板看同一个会话时，事件同时更新它们，
 // 从任一面板输入都进同一个会话的队列（像 tmux 的多个窗格挂在同一会话上）。
 import { api, state } from "./api.js";
@@ -1541,7 +1542,7 @@ export class ChatPane {
       this.suggestions.replaceChildren();
       return;
     }
-    const isP5 = document.documentElement.dataset.skin === "p5r";
+    const isP5 = isCurrentComicVariant();
     const dirIcons = { execute: "⚡", deepen: "🧭", verify: "🛡", pivot: "🌀", expand: "✨" };
     const normalized = suggestionItems.length
       ? suggestionItems

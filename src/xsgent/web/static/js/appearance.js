@@ -1,4 +1,4 @@
-// 外观预设目录加载与 DOM 皮肤协调器（0041 41-B：唯一写 data-skin / data-theme / data-variant 的入口）
+// 外观预设目录加载与 DOM 皮肤协调器（0041 41-C：唯一写 data-skin / data-theme / data-variant 的入口）
 import {
   DEFAULT_LIGHT_SKIN,
   DEFAULT_SKIN,
@@ -17,10 +17,6 @@ let catalog = createCatalogState(null);
 let catalogSeq = 0;
 let pendingCatalog = null;
 
-// 41-B 仅接通目录；41-C 才能应用用户 token/variant。
-function selectableCatalog() {
-  return createCatalogState({ ...catalog, skins: catalog.skins.filter(s => s.origin === "builtin") });
-}
 let activeFingerprint = "";
 /** @type {Set<(next: import("./skin_state.js").AppearanceCatalog) => void>} */
 const catalogListeners = new Set();
@@ -48,7 +44,7 @@ export function getCatalog() {
 
 /** 获取当前可用皮肤列表。 */
 export function getSkins() {
-  return selectableCatalog().skins;
+  return catalog.skins;
 }
 
 /** 获取当前可用头像组列表。 */
@@ -60,7 +56,7 @@ export function getAvatarGroups() {
 export function currentSkin() {
   const rootEl = document.documentElement;
   const fallbackMode = rootEl.dataset.theme === "light" ? "light" : "dark";
-  return getSkinById(rootEl.dataset.skin, selectableCatalog(), fallbackMode);
+  return getSkinById(rootEl.dataset.skin, catalog, fallbackMode);
 }
 
 /**
@@ -70,7 +66,7 @@ export function currentSkin() {
 export function setSkin(id, { persist = true } = {}) {
   const rootEl = document.documentElement;
   const fallbackMode = rootEl.dataset.theme === "light" ? "light" : "dark";
-  const plan = buildApplyPlan(id, selectableCatalog(), {
+  const plan = buildApplyPlan(id, catalog, {
     previousFingerprint: activeFingerprint,
     fallbackMode,
   });
@@ -90,9 +86,15 @@ export function setSkin(id, { persist = true } = {}) {
     return { skin: plan.skin, changed: false };
   }
 
+  for (const prop of plan.clearCssVars) {
+    rootEl.style.removeProperty(prop);
+  }
   rootEl.dataset.skin = plan.dataset.skin;
   rootEl.dataset.theme = plan.dataset.theme;
   rootEl.dataset.variant = plan.dataset.variant;
+  for (const [prop, val] of Object.entries(plan.cssVars)) {
+    rootEl.style.setProperty(prop, val);
+  }
   activeFingerprint = plan.fingerprint;
 
   window.dispatchEvent(
@@ -112,7 +114,7 @@ export function setTheme(target) {
   const skin = resolveThemeTarget(target, {
     savedDark: store("skin-dark"),
     savedLight: store("skin-light"),
-    catalog: selectableCatalog(),
+    catalog: catalog,
   });
   if (!skin) return null;
   return setSkin(skin.id, { persist: true });
@@ -189,7 +191,7 @@ async function fetchCatalog() {
         savedSkin: store("skin"),
         savedDark: store("skin-dark"),
         savedLight: store("skin-light"),
-        catalog: selectableCatalog(),
+        catalog: catalog,
       });
       for (const [key, value] of Object.entries(reconciled.repairedStorage)) {
         store(key, value);
@@ -206,3 +208,8 @@ async function fetchCatalog() {
 }
 
 export { DEFAULT_LIGHT_SKIN, DEFAULT_SKIN };
+
+/** 当前是否处于漫画变体（所有 variant="comic" 皮肤共用，不再硬编码皮肤 ID）。 */
+export function isCurrentComicVariant() {
+  return document.documentElement.dataset.variant === "comic";
+}

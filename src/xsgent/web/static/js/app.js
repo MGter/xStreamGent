@@ -3,7 +3,7 @@
 // 中间：对话主画布（单对话去边框居中阅读；仍支持在中间分屏开多个对话面板）。
 // 右侧：可展开/收起、可最大化的检查器（顶部搜索栏、总览、目录与内联预览、Git、终端、子代理、统计、审计）。
 import { api, callHere, state } from "./api.js";
-import { currentSkin, getSkins, initInitialSkin, onCatalogChange, refreshCatalog, setSkin as applySkinSelection, setTheme as applyThemeTarget, toggleTheme as toggleAppearanceTheme } from "./appearance.js";
+import { currentSkin, getSkins, initInitialSkin, isCurrentComicVariant, onCatalogChange, refreshCatalog, setSkin as applySkinSelection, setTheme as applyThemeTarget, toggleTheme as toggleAppearanceTheme } from "./appearance.js";
 import { createAuditPanel } from "./audit.js";
 import { openAvatarDialog, setAvatars, syncIdentityNames } from "./avatars.js";
 import { ChatPane, invalidatePrefetch, prefetchSession } from "./chat.js";
@@ -881,7 +881,7 @@ const global = {
   toast: ({ text, level }) => toast(text, level),
   choice_recorded: ({ choice }) => {
     if (!choice) return;
-    const isP5 = document.documentElement.dataset.skin === "p5r";
+    const isP5 = isCurrentComicVariant();
     const name = choice.agentName || "xsgent";
     const label = choice.label || "";
     const tagline = choice.tagline || "";

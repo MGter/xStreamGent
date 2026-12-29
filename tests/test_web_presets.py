@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
+import io
 import json
 import os
+import stat
 import struct
+import subprocess
+import sys
+import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
@@ -18,7 +24,16 @@ from xsgent.agent.session import SessionStore
 from xsgent.config import Settings
 from xsgent.web.hub import Hub
 from xsgent.web.presets import (
+    PresetConflictError,
+    PresetError,
+    PresetForbiddenError,
+    PresetNotFoundError,
+    PresetPayloadTooLargeError,
     PresetValidationError,
+    delete_preset,
+    export_preset,
+    import_preset_json,
+    import_preset_zip,
     load_preset_catalog,
     read_preset_avatar_asset,
     validate_skin_manifest,
@@ -510,3 +525,409 @@ def test_symlink_user_root_not_followed(tmp_path: Path) -> None:
         pytest.skip("filesystem does not permit directory symlinks")
     catalog = load_preset_catalog(user_root=user_root)
     assert not any(s.id == "external" for s in catalog.skins)
+
+
+def _build_zip(entries: dict[str, bytes], *, symlink_names: set[str] | None = None) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries.items():
+            info = zipfile.ZipInfo(name)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            if symlink_names and name in symlink_names:
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            else:
+                info.external_attr = (stat.S_IFREG | 0o644) << 16
+            zf.writestr(info, data)
+    return buf.getvalue()
+
+
+def test_import_export_delete_json_skin_and_concurrency(tmp_path: Path) -> None:
+    user_root = tmp_path / "presets"
+    skin_payload = json.dumps(
+        {
+            "schemaVersion": 1,
+            "kind": "skin",
+            "id": "cyber-comic",
+            "name": "赛博漫画",
+            "mode": "dark",
+            "variant": "comic",
+            "order": 65,
+            "tokens": {"bg": "#09090d", "primary": "#00e5ff", "accent": "#ff4081", "radius": 4},
+        }
+    ).encode()
+
+    # Concurrent import of same ID: exactly 1 succeeds, 1 raises PresetConflictError
+    def _try_import() -> str:
+        try:
+            res = import_preset_json(skin_payload, user_root=user_root)
+            return f"ok:{res.id}"
+        except PresetConflictError:
+            return "conflict"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = sorted(f.result() for f in [pool.submit(_try_import), pool.submit(_try_import)])
+    assert outcomes == ["conflict", "ok:cyber-comic"]
+
+    # Export and re-import into a fresh root
+    exported_bytes, media_type, filename = export_preset("skin", "cyber-comic", user_root=user_root)
+    assert media_type.startswith("application/json")
+    assert filename == "cyber-comic.skin.json"
+
+    fresh_root = tmp_path / "fresh-presets"
+    reimported = import_preset_json(exported_bytes, user_root=fresh_root)
+    assert reimported.id == "cyber-comic"
+    cat_a = load_preset_catalog(user_root=user_root)
+    cat_b = load_preset_catalog(user_root=fresh_root)
+    assert cat_a.revision == cat_b.revision
+
+    # Builtin delete is forbidden; user delete succeeds once then 404
+    with pytest.raises(PresetForbiddenError):
+        delete_preset("skin", "nebula", user_root=user_root)
+    deleted = delete_preset("skin", "cyber-comic", user_root=user_root)
+    assert deleted.id == "cyber-comic"
+    with pytest.raises(PresetNotFoundError):
+        delete_preset("skin", "cyber-comic", user_root=user_root)
+
+
+def test_zip_import_security_matrix_and_roundtrip(tmp_path: Path) -> None:
+    user_root = tmp_path / "presets"
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_text("do-not-touch", encoding="utf-8")
+
+    png = _make_png_bytes(16, 16)
+    valid_manifest = json.dumps(
+        {
+            "schemaVersion": 1,
+            "kind": "avatars",
+            "id": "team-pets",
+            "name": "萌宠小队",
+            "items": [{"id": "cat", "label": "小猫", "file": "cat.png"}],
+        }
+    ).encode()
+
+    # 1. Path traversal rejected
+    with pytest.raises(PresetValidationError):
+        import_preset_zip(
+            _build_zip({"manifest.json": valid_manifest, "../escape.png": png}),
+            user_root=user_root,
+        )
+
+    # 2. Symlink entry in ZIP rejected
+    with pytest.raises(PresetValidationError):
+        import_preset_zip(
+            _build_zip(
+                {"manifest.json": valid_manifest, "cat.png": png},
+                symlink_names={"cat.png"},
+            ),
+            user_root=user_root,
+        )
+
+    # 3. Undeclared extra file rejected
+    with pytest.raises(PresetValidationError):
+        import_preset_zip(
+            _build_zip({"manifest.json": valid_manifest, "cat.png": png, "extra.png": png}),
+            user_root=user_root,
+        )
+
+    # 4. High compression ratio ZIP bomb rejected
+    bomb_bytes = b"\x00" * (1024 * 1024)
+    with pytest.raises(PresetPayloadTooLargeError):
+        import_preset_zip(
+            _build_zip({"manifest.json": valid_manifest, "cat.png": bomb_bytes}),
+            user_root=user_root,
+        )
+
+    # Verify staging is clean and sentinel untouched after failed imports
+    staging = user_root / ".staging"
+    assert not staging.exists() or list(staging.iterdir()) == []
+    assert sentinel.read_text(encoding="utf-8") == "do-not-touch"
+
+    # 5. Valid ZIP import -> export -> re-import round-trip
+    valid_zip = _build_zip({"manifest.json": valid_manifest, "cat.png": png})
+    res = import_preset_zip(valid_zip, user_root=user_root)
+    assert res.kind == "avatars"
+    assert res.id == "team-pets"
+
+    exported_zip, media_type, filename = export_preset("avatars", "team-pets", user_root=user_root)
+    assert media_type == "application/zip"
+    assert filename == "team-pets.xsgent-preset.zip"
+
+    fresh_root = tmp_path / "fresh-avatars"
+    reimported = import_preset_zip(exported_zip, user_root=fresh_root)
+    assert reimported.id == "team-pets"
+    assert (
+        load_preset_catalog(user_root=user_root).revision
+        == load_preset_catalog(user_root=fresh_root).revision
+    )
+
+
+def test_http_presets_import_export_delete_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("XSGENT_HOME", str(home))
+
+    # Active user avatar & identity must never be touched by preset operations
+    active_avatar = home / "avatars" / "user.png"
+    active_avatar.parent.mkdir(parents=True, exist_ok=True)
+    active_avatar.write_bytes(_make_png_bytes(4, 4))
+    identity_file = home / "identity.json"
+    identity_file.write_text('{"userName":"Alice"}', encoding="utf-8")
+
+    settings = Settings(
+        api_key=SecretStr("secret-key"),
+        base_url="http://test.example/v1",
+        model="test-model",
+    )
+    hub = Hub(settings=settings, root=tmp_path, store=SessionStore())
+    app = create_app(hub, TOKEN)
+
+    skin_body = json.dumps(
+        {
+            "schemaVersion": 1,
+            "kind": "skin",
+            "id": "ocean-night",
+            "name": "深海夜色",
+            "mode": "dark",
+            "tokens": {"bg": "#08121e", "primary": "#38bdf8", "radius": 10},
+        }
+    ).encode()
+
+    with TestClient(app) as client:
+        # Unauthenticated writes & export rejected
+        assert client.post("/api/presets/import", content=skin_body).status_code == 401
+        assert client.get("/api/presets/skin/nebula/export").status_code == 401
+        assert client.delete("/api/presets/skin/nebula").status_code == 401
+
+        login = client.post(
+            "/login",
+            data={"token": TOKEN},
+            headers={"origin": "http://testserver"},
+            follow_redirects=False,
+        )
+        assert login.status_code == 303
+
+        # Cross-origin write rejected with 403
+        cross = client.post(
+            "/api/presets/import",
+            content=skin_body,
+            headers={"content-type": "application/json", "origin": "https://evil.example"},
+        )
+        assert cross.status_code == 403
+
+        # Unsupported content type -> 415
+        bad_ct = client.post(
+            "/api/presets/import",
+            content=b"hello",
+            headers={"content-type": "text/plain", "origin": "http://testserver"},
+        )
+        assert bad_ct.status_code == 415
+
+        # Valid JSON skin import -> 201
+        ok = client.post(
+            "/api/presets/import",
+            content=skin_body,
+            headers={"content-type": "application/json", "origin": "http://testserver"},
+        )
+        assert ok.status_code == 201
+        assert ok.json()["id"] == "ocean-night"
+
+        # Duplicate import -> 409
+        dup = client.post(
+            "/api/presets/import",
+            content=skin_body,
+            headers={"content-type": "application/json", "origin": "http://testserver"},
+        )
+        assert dup.status_code == 409
+
+        # Export skin -> 200 attachment JSON
+        exp = client.get("/api/presets/skin/ocean-night/export")
+        assert exp.status_code == 200
+        assert 'filename="ocean-night.skin.json"' in exp.headers["content-disposition"]
+        assert exp.headers["x-content-type-options"] == "nosniff"
+        assert exp.json()["id"] == "ocean-night"
+
+        # Avatar export must not be caught by the dynamic asset route.
+        avatar_export = client.get("/api/presets/avatars/github/export")
+        assert avatar_export.status_code == 200
+        assert avatar_export.content.startswith(b"PK")
+
+        # Builtin delete -> 403
+        del_builtin = client.delete(
+            "/api/presets/skin/nebula",
+            headers={"origin": "http://testserver"},
+        )
+        assert del_builtin.status_code == 403
+
+        # User delete -> 200, repeat -> 404
+        del_ok = client.delete(
+            "/api/presets/skin/ocean-night",
+            headers={"origin": "http://testserver"},
+        )
+        assert del_ok.status_code == 200
+        del_again = client.delete(
+            "/api/presets/skin/ocean-night",
+            headers={"origin": "http://testserver"},
+        )
+        assert del_again.status_code == 404
+
+    # Active avatar & identity untouched
+    assert active_avatar.exists()
+    assert identity_file.read_text(encoding="utf-8") == '{"userName":"Alice"}'
+
+
+def _skin_body(preset_id: str = "test-theme") -> bytes:
+    return json.dumps(
+        {
+            "schemaVersion": 1,
+            "kind": "skin",
+            "id": preset_id,
+            "name": "Test Skin",
+            "mode": "dark",
+            "variant": "comic",
+            "tokens": {"bg": "#121314", "line": {"rgb": [1, 2, 3], "alpha": 0.3}},
+        }
+    ).encode()
+
+
+def test_rgba_and_builtin_palette_portable_export(tmp_path: Path) -> None:
+    root = tmp_path / "presets"
+    imported = import_preset_json(_skin_body(), user_root=root)
+    catalog = load_preset_catalog(user_root=root)
+    assert imported.revision == catalog.revision
+    skin = next(s for s in catalog.skins if s.id == imported.id)
+    assert skin.tokens["line"] == "rgba(1, 2, 3, 0.3)"
+    exported, _, _ = export_preset("skin", imported.id, user_root=root)
+    assert json.loads(exported)["tokens"]["line"] == {"rgb": [1, 2, 3], "alpha": 0.3}
+    assert (
+        import_preset_json(exported, user_root=tmp_path / "another").revision == imported.revision
+    )
+    for skin in catalog.skins:
+        if skin.origin != "builtin":
+            continue
+        data, _, _ = export_preset("skin", skin.id, user_root=root)
+        manifest = json.loads(data)
+        assert "primary" in manifest["tokens"]
+        manifest["id"] = f"clone-{skin.id}"
+        import_preset_json(json.dumps(manifest).encode(), user_root=root)
+
+
+@pytest.mark.parametrize("dir_name", ["root", "skins", ".staging", ".trash"])
+def test_mutation_rejects_redirected_storage(tmp_path: Path, dir_name: str) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "sentinel.txt"
+    sentinel.write_text("unchanged", encoding="utf-8")
+    root = tmp_path / "presets"
+    if dir_name != "root":
+        root.mkdir()
+    redirected = root if dir_name == "root" else root / dir_name
+    try:
+        redirected.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("filesystem does not permit directory symlinks")
+    with pytest.raises(PresetError):
+        import_preset_json(_skin_body(), user_root=root)
+    if dir_name == ".trash":
+        redirected.unlink()
+        import_preset_json(_skin_body(), user_root=root)
+        redirected.symlink_to(outside, target_is_directory=True)
+        with pytest.raises(PresetError):
+            delete_preset("skin", "test-theme", user_root=root)
+        assert (root / "skins" / "test-theme").is_dir()
+    assert list(outside.iterdir()) == [sentinel]
+    assert sentinel.read_text(encoding="utf-8") == "unchanged"
+
+
+def test_duplicate_manifest_and_reserved_zip_names(tmp_path: Path) -> None:
+    root = tmp_path / "presets"
+    with pytest.raises(PresetValidationError):
+        import_preset_json(b'{"schemaVersion":1,"schemaVersion":1}', user_root=root)
+    with pytest.raises(PresetValidationError):
+        import_preset_zip(
+            _build_zip({"manifest.json": b'{"kind":"skin","kind":"skin"}'}), user_root=root
+        )
+    with pytest.raises(PresetValidationError):
+        import_preset_zip(
+            _build_zip({"manifest.json": _skin_body(), "con.foo.png": b"x"}), user_root=root
+        )
+    assert not (root / "skins" / "test-theme").exists()
+
+
+def test_builtin_svg_export_is_portable_static_png(tmp_path: Path) -> None:
+    root = tmp_path / "presets"
+    payload, _, _ = export_preset("avatars", "github", user_root=root)
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        entries = {n: zf.read(n) for n in zf.namelist()}
+    manifest = json.loads(entries["manifest.json"])
+    assert len(manifest["items"]) == 6
+    assert all(item["file"].endswith(".png") for item in manifest["items"])
+    manifest["id"] = "github-clone"
+    entries["manifest.json"] = json.dumps(manifest).encode()
+    assert import_preset_zip(_build_zip(entries), user_root=root).id == "github-clone"
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        {"bg": "#111111", "fg": "#111111"},
+        {"fg": {"rgb": [255, 255, 255], "alpha": 0}},
+        {"red": "#ffffff"},
+        {"primary": "#ffffff", "on-primary": "#ffffff"},
+    ],
+)
+def test_custom_skin_rejects_unreadable_or_semantic_override(tokens: dict[str, Any]) -> None:
+    manifest = json.loads(_skin_body())
+    manifest["tokens"] = tokens
+    with pytest.raises(PresetValidationError):
+        validate_skin_manifest(manifest, origin="user")
+
+
+def test_preset_cross_process_import_conflict(tmp_path: Path) -> None:
+    root = tmp_path / "presets"
+    manifest = tmp_path / "input.json"
+    manifest.write_bytes(_skin_body("cross-process"))
+    script = """
+import sys
+from pathlib import Path
+from xsgent.web.presets import import_preset_json, PresetConflictError
+try:
+    import_preset_json(Path(sys.argv[1]).read_bytes(), user_root=Path(sys.argv[2]))
+    print("ok")
+except PresetConflictError:
+    print("conflict")
+"""
+    commands = [sys.executable, "-c", script, str(manifest), str(root)]
+    with (
+        subprocess.Popen(commands, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as a,
+        subprocess.Popen(commands, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as b,
+    ):
+        try:
+            out_a, err_a = a.communicate(timeout=30)
+            out_b, err_b = b.communicate(timeout=30)
+        finally:
+            for proc in (a, b):
+                if proc.poll() is None:
+                    proc.kill()
+        assert a.returncode == b.returncode == 0, (err_a, err_b)
+    assert sorted([out_a.strip(), out_b.strip()]) == ["conflict", "ok"]
+    assert [p.name for p in (root / "skins").iterdir()] == ["cross-process"]
+    assert list((root / ".staging").iterdir()) == []
+
+
+def test_delete_does_not_follow_redirected_kind_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    target = outside / "test-theme"
+    target.mkdir(parents=True)
+    sentinel = target / "manifest.json"
+    sentinel.write_bytes(_skin_body())
+    root = tmp_path / "presets"
+    root.mkdir()
+    try:
+        (root / "skins").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("filesystem does not permit directory symlinks")
+    with pytest.raises(PresetForbiddenError):
+        delete_preset("skin", "test-theme", user_root=root)
+    assert sentinel.read_bytes() == _skin_body()

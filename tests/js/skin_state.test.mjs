@@ -19,6 +19,8 @@ const {
   reconcileActiveSkin,
   shouldAcceptCatalogReply,
   isComicVariant,
+  formatTokenCssValue,
+  buildCssVariables,
 } = await import("data:text/javascript;base64," + Buffer.from(skinStateSrc).toString("base64"));
 
 const SEVEN_SKINS = [
@@ -159,4 +161,67 @@ test("app.js and avatars.js wire into appearance.js instead of hardcoded arrays"
   assert.doesNotMatch(appSrc, /const SKINS\s*=/);
   assert.match(avatarsSrc, /from "\.\/appearance\.js"/);
   assert.doesNotMatch(avatarsSrc, /const presetGroups\s*=/);
+});
+
+test("formatTokenCssValue and buildCssVariables enforce strict token allowlist", () => {
+  assert.equal(formatTokenCssValue("bg", "#101114"), "#101114");
+  assert.equal(formatTokenCssValue("surface", "rgba(24, 25, 33, 0.9)"), "rgba(24, 25, 33, 0.9)");
+  assert.equal(formatTokenCssValue("radius", 0), "0px");
+  assert.equal(formatTokenCssValue("radius-card", 12), "12px");
+
+  // Reject unsafe CSS expressions, unknown keys, and out-of-range numbers
+  assert.equal(formatTokenCssValue("bg", "url(https://evil.example/x)"), null);
+  assert.equal(formatTokenCssValue("bg", "var(--other)"), null);
+  assert.equal(formatTokenCssValue("red", "#ffffff"), null);
+  assert.equal(formatTokenCssValue("radius", -1), null);
+  assert.equal(formatTokenCssValue("radius", 25), null);
+  assert.equal(formatTokenCssValue("radius", Number.NaN), null);
+
+  const vars = buildCssVariables({
+    bg: "#101114",
+    radius: 8,
+    red: "#000000",
+    primary: "calc(100%)",
+  });
+  assert.deepEqual(vars, { "--bg": "#101114", "--radius": "8px" });
+});
+
+test("buildApplyPlan always returns clearCssVars so dark->light switching leaks no stale tokens", () => {
+  const catalog = createCatalogState({
+    revision: "rev1",
+    skins: [
+      ...SEVEN_SKINS,
+      { id: "custom-dark", name: "Custom", mode: "dark", variant: "standard", tokens: { bg: "#101114", radius: 6 } },
+    ],
+    avatarGroups: [],
+  });
+  const darkPlan = buildApplyPlan("custom-dark", catalog);
+  assert.deepEqual(darkPlan.cssVars, { "--bg": "#101114", "--radius": "6px" });
+  assert.ok(darkPlan.clearCssVars.includes("--bg"));
+  assert.ok(darkPlan.clearCssVars.includes("--radius"));
+
+  const lightPlan = buildApplyPlan("prism", catalog, { previousFingerprint: darkPlan.fingerprint });
+  assert.deepEqual(lightPlan.cssVars, {});
+  assert.ok(lightPlan.clearCssVars.includes("--bg"));
+});
+
+test("41-C removes all hardcoded p5r skin checks from app/audit/chat/app.css", () => {
+  for (const rel of [
+    "../../src/xsgent/web/static/js/app.js",
+    "../../src/xsgent/web/static/js/audit.js",
+    "../../src/xsgent/web/static/js/chat.js",
+  ]) {
+    const content = fs.readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
+    assert.doesNotMatch(content, /dataset\.skin\s*===\s*["']p5r["']/);
+  }
+  const appCss = fs.readFileSync(
+    fileURLToPath(new URL("../../src/xsgent/web/static/app.css", import.meta.url)),
+    "utf8"
+  );
+  assert.doesNotMatch(appCss, /data-skin="p5r"/);
+  const comicCss = fs.readFileSync(
+    fileURLToPath(new URL("../../src/xsgent/web/static/variants/comic.css", import.meta.url)),
+    "utf8"
+  );
+  assert.match(comicCss, /:root\[data-variant="comic"\]/);
 });

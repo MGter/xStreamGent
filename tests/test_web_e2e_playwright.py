@@ -595,3 +595,93 @@ def test_web_e2e_preset_catalog_skin_and_avatars(tmp_path: Path, isolated_home: 
             browser.close()
     finally:
         server.stop()
+
+
+def test_web_e2e_custom_skin_tokens_and_delete_fallback(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """41-C/D: actual imported skin, shared comic renderer, persistence and deletion."""
+    del isolated_home
+    server = LiveWebE2EServer(tmp_path)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+            root = page.locator("html")
+            theme = page.locator('#topbar [data-hint="theme"]')
+
+            def select_skin(name: str, skin_id: str) -> None:
+                theme.click()
+                menu = page.locator(".skin-menu")
+                menu.get_by_role("menuitemradio", name=name, exact=False).click()
+                assert root.get_attribute("data-skin") == skin_id
+
+            def css(name: str) -> str:
+                return page.evaluate(
+                    "(key) => getComputedStyle(document.documentElement)"
+                    ".getPropertyValue(key).trim()", name
+                )
+
+            # Built-in baseline colors from 6266798, not from the new JSON itself.
+            for skin_id, name, bg, primary in [
+                ("nebula", "星云微光", "#0b0c10", "#63a4ff"),
+                ("aurora", "极光海雾", "#090c10", "#38bdf8"),
+                ("dusk", "暮色琥珀", "#0c0b0b", "#f59e0b"),
+                ("jade", "幽林薄雾", "#090c0a", "#10b981"),
+                ("amethyst", "紫晶星尘", "#0b0a0f", "#a855f7"),
+                ("p5r", "P5R 怪盗团", "#08080a", "#e60012"),
+                ("prism", "晨雾白昼", "#fafafa", "#4f46e5"),
+            ]:
+                select_skin(name, skin_id)
+                assert css("--bg") == bg
+                assert css("--primary") == primary
+                expected_variant = "comic" if skin_id == "p5r" else "standard"
+                assert root.get_attribute("data-variant") == expected_variant
+
+            # API is 41-D; management UI is intentionally not part of this slice.
+            headers = {"origin": server.base_url, "content-type": "application/json"}
+            manifest = {
+                "schemaVersion": 1, "kind": "skin", "id": "cyan-comic", "name": "Cyan Comic",
+                "mode": "dark", "variant": "comic",
+                "tokens": {"bg": "#101418", "primary": "#00e5ff", "radius": 13},
+            }
+            imported = page.request.post(
+                f"{server.base_url}/api/presets/import", data=json.dumps(manifest), headers=headers
+            )
+            assert imported.status == 201, imported.text()
+            select_skin("Cyan Comic", "cyan-comic")
+            assert root.get_attribute("data-variant") == "comic"
+            assert css("--primary") == "#00e5ff"
+            assert css("--radius") == "13px"
+            assert page.locator("#topbar").evaluate(
+                "(el) => getComputedStyle(el).borderBottomColor"
+            ) == "rgb(0, 229, 255)"
+            page.reload(wait_until="networkidle")
+            page.locator('html[data-variant="comic"][style*="--primary: #00e5ff"]').wait_for(
+                state="attached"
+            )
+            select_skin("晨雾白昼", "prism")
+            assert root.get_attribute("data-variant") == "standard"
+            assert css("--primary") == "#4f46e5"
+            assert css("--radius") != "13px"
+            select_skin("Cyan Comic", "cyan-comic")
+            deleted = page.request.delete(
+                f"{server.base_url}/api/presets/skin/cyan-comic", headers=headers
+            )
+            assert deleted.status == 200
+            theme.click()  # opening the menu performs authoritative reconciliation
+            page.locator("html[data-skin=nebula]").wait_for(state="attached")
+            assert root.get_attribute("data-variant") == "standard"
+            assert css("--primary") == "#63a4ff"
+            assert css("--radius") != "13px"
+            assert console_errors == []
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()

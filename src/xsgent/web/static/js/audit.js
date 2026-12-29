@@ -1,4 +1,5 @@
 // Web 端会话审计与统计图表模块（设计 0010 §7.1–§7.3）。
+import { isCurrentComicVariant } from "./appearance.js";
 // 外部 ES 模块加载，严格遵守 _CSP（无内联脚本、零外部依赖）。
 import { api } from "./api.js";
 import {
@@ -2338,7 +2339,7 @@ function renderMulti(multi, state) {
 
 /** 创建可挂载进 Layout 的「审计」侧边面板。 */
 function renderChoiceRadarSvg(directions) {
-  const isP5 = document.documentElement.dataset.skin === "p5r";
+  const isP5 = isCurrentComicVariant();
   const keys = ["execute", "deepen", "verify", "pivot", "expand"];
   const byKey = new Map((directions || []).map((d) => [d.key, d]));
   const counts = keys.map((k) => Number(byKey.get(k)?.count || 0));
@@ -2363,8 +2364,8 @@ function renderChoiceRadarSvg(directions) {
     const pts = keys.map((_, i) => pt(i, maxR * lv).map((v) => v.toFixed(1)).join(",")).join(" ");
     svg.append(svgEl("polygon", {
       points: pts,
-      fill: isP5 && idx === 2 ? "rgba(230,0,18,0.12)" : "none",
-      stroke: isP5 ? (idx === 2 ? "#ffffff" : "rgba(230,0,18,0.55)") : "var(--line)",
+      fill: isP5 && idx === 2 ? "color-mix(in srgb, var(--primary, #e60012) 12%, transparent)" : "none",
+      stroke: isP5 ? (idx === 2 ? "#ffffff" : "color-mix(in srgb, var(--primary, #e60012) 55%, transparent)") : "var(--line)",
       "stroke-width": isP5 && idx === 2 ? "2" : "1",
     }));
   }
@@ -2383,7 +2384,7 @@ function renderChoiceRadarSvg(directions) {
       x: lx.toFixed(1),
       y: (ly + 4).toFixed(1),
       "text-anchor": "middle",
-      fill: isP5 ? "#ffd60a" : "var(--fg)",
+      fill: isP5 ? "var(--accent, #ffd60a)" : "var(--fg)",
       "font-size": "11.5",
       "font-weight": isP5 ? "800" : "600",
     });
@@ -2395,8 +2396,8 @@ function renderChoiceRadarSvg(directions) {
   const dataPts = counts.map((cnt, i) => pt(i, maxR * (cnt > 0 ? Math.max(0.2, cnt / maxVal) : 0.1)));
   svg.append(svgEl("polygon", {
     points: dataPts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" "),
-    fill: isP5 ? "rgba(255,214,10,0.28)" : "color-mix(in srgb, var(--primary) 22%, transparent)",
-    stroke: isP5 ? "#ffd60a" : "var(--primary)",
+    fill: isP5 ? "color-mix(in srgb, var(--accent, #ffd60a) 28%, transparent)" : "color-mix(in srgb, var(--primary) 22%, transparent)",
+    stroke: isP5 ? "var(--accent, #ffd60a)" : "var(--primary)",
     "stroke-width": "2.2",
   }));
   dataPts.forEach((p) => {
@@ -2404,7 +2405,7 @@ function renderChoiceRadarSvg(directions) {
       cx: p[0].toFixed(1),
       cy: p[1].toFixed(1),
       r: "4",
-      fill: isP5 ? "#e60012" : "var(--primary)",
+      fill: isP5 ? "var(--primary, #e60012)" : "var(--primary)",
       stroke: isP5 ? "#ffffff" : "var(--surface)",
       "stroke-width": "1.5",
     }));
@@ -2465,7 +2466,7 @@ function renderTraces(data, st) {
 }
 
 function renderChoices(data, st) {
-  const isP5 = document.documentElement.dataset.skin === "p5r";
+  const isP5 = isCurrentComicVariant();
   const root = h("div.audit-choices-root");
   const total = Number(data?.total || 0);
   const dirs = Array.isArray(data?.directions) ? data.directions : [];

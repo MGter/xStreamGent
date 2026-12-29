@@ -14,6 +14,99 @@ export const LEGACY_SKIN_MAP = Object.freeze({
   celadon: "prism",
 });
 
+/** @type {ReadonlySet<string>} */
+export const ALLOWED_COLOR_TOKENS = Object.freeze(new Set([
+  "bg",
+  "sidebar",
+  "surface",
+  "card-inner",
+  "boost",
+  "raised",
+  "inset",
+  "fg",
+  "dim",
+  "primary",
+  "on-primary",
+  "accent",
+  "blue",
+  "purple",
+  "avatar-bg-user",
+  "bubble-assistant-bg",
+  "bubble-user-bg",
+  "bubble-user-fg",
+  "line",
+  "line-soft",
+  "surface-2",
+  "git-lane-0",
+  "git-lane-1",
+  "git-lane-2",
+  "git-lane-3",
+  "git-lane-4",
+  "git-lane-5",
+  "git-lane-6",
+  "git-lane-7",
+]));
+
+/** @type {ReadonlySet<string>} */
+export const ALLOWED_RADIUS_TOKENS = Object.freeze(new Set([
+  "radius-xs",
+  "radius",
+  "radius-md",
+  "radius-card",
+  "radius-lg",
+]));
+
+/** @type {readonly string[]} */
+export const ALL_ALLOWED_TOKEN_CSS_PROPS = Object.freeze([
+  ...[...ALLOWED_COLOR_TOKENS].map((k) => `--${k}`),
+  ...[...ALLOWED_RADIUS_TOKENS].map((k) => `--${k}`),
+]);
+
+const OPAQUE_COLOR_TOKENS = new Set(["bg", "fg", "dim", "primary", "on-primary", "accent", "blue", "purple", "bubble-user-fg"]);
+const SAFE_HEX_RE = /^#[0-9a-fA-F]{6}$/;
+const SAFE_RGBA_RE = /^rgba\(\s*(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\s*,\s*(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\s*,\s*(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\s*,\s*(0(?:\.\d{1,4})?|1(?:\.0{1,4})?)\s*\)$/;
+
+/**
+ * 校验并格式化单个受控 token 值，拒绝任何非法 CSS 表达式。
+ * @param {string} key
+ * @param {any} rawValue
+ * @returns {string | null}
+ */
+export function formatTokenCssValue(key, rawValue) {
+  if (ALLOWED_COLOR_TOKENS.has(key)) {
+    if (typeof rawValue !== "string") return null;
+    const trimmed = rawValue.trim();
+    if (SAFE_HEX_RE.test(trimmed)) return trimmed.toLowerCase();
+    if (!OPAQUE_COLOR_TOKENS.has(key) && SAFE_RGBA_RE.test(trimmed)) return trimmed;
+    return null;
+  }
+  if (ALLOWED_RADIUS_TOKENS.has(key)) {
+    if (typeof rawValue !== "number" || !Number.isFinite(rawValue)) return null;
+    if (rawValue < 0 || rawValue > 24) return null;
+    const rounded = Number.isInteger(rawValue) ? rawValue : Math.round(rawValue * 100) / 100;
+    return `${rounded}px`;
+  }
+  return null;
+}
+
+/**
+ * 将皮肤的受控 tokens 映射为安全的 CSS 变量字典（仅白名单键）。
+ * @param {Record<string, string | number> | null | undefined} tokens
+ * @returns {Record<string, string>}
+ */
+export function buildCssVariables(tokens) {
+  /** @type {Record<string, string>} */
+  const cssVars = {};
+  if (!tokens || typeof tokens !== "object" || Array.isArray(tokens)) return cssVars;
+  for (const [key, value] of Object.entries(tokens)) {
+    const formatted = formatTokenCssValue(key, value);
+    if (formatted !== null) {
+      cssVars[`--${key}`] = formatted;
+    }
+  }
+  return cssVars;
+}
+
 /**
  * @typedef {"dark" | "light"} SkinMode
  * @typedef {"standard" | "comic"} SkinVariant
@@ -347,6 +440,8 @@ export function skinFingerprint(skin, revision) {
  *   fingerprint: string,
  *   changed: boolean,
  *   dataset: { skin: string, theme: SkinMode, variant: SkinVariant },
+ *   cssVars: Record<string, string>,
+ *   clearCssVars: readonly string[],
  *   storageUpdates: Record<string, string>,
  * }}
  */
@@ -367,6 +462,8 @@ export function buildApplyPlan(
       theme: skin.mode,
       variant: skin.variant,
     },
+    cssVars: buildCssVariables(skin.tokens),
+    clearCssVars: ALL_ALLOWED_TOKEN_CSS_PROPS,
     storageUpdates: {
       skin: skin.id,
       theme: skin.mode,

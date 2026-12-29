@@ -1,19 +1,28 @@
-"""Web 外观预设包（皮肤与头像组）Schema 校验、目录发现与受控资产读取（0041 41-B）。"""
+"""Web 外观预设 Schema、目录发现、受控资产读取及原子包事务（0041 41-B–D）。"""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import math
 import os
 import re
+import secrets
+import shutil
 import stat
-from collections.abc import Mapping
+import struct
+import time
+import zipfile
+import zlib
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from typing import Any, Literal
 
+from xsgent.agent.storage.locks import hold_io_lock
 from xsgent.attachments import probe_image_size, sniff_image_media_type
 from xsgent.config import xsgent_home
 
@@ -36,6 +45,12 @@ MAX_DIRECTORY_ENTRIES = 512
 MAX_PACKS_PER_KIND = 128
 MAX_WARNINGS = 64
 MAX_WARNING_MESSAGE_CHARS = 240
+MAX_IMPORT_ZIP_BYTES = 16 * 1024 * 1024
+MAX_IMPORT_UNPACKED_BYTES = 24 * 1024 * 1024
+MAX_ZIP_COMPRESSION_RATIO = 100
+MAX_ZIP_DIRECTORY_BYTES = 128 * 1024
+PRESET_LOCK_TIMEOUT_SECONDS = 5.0
+MAX_USER_PRESETS_TOTAL_BYTES = 256 * 1024 * 1024
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -109,6 +124,15 @@ COLOR_TOKEN_KEYS = frozenset(
         "bubble-user-fg",
         "line",
         "line-soft",
+        "surface-2",
+        "git-lane-0",
+        "git-lane-1",
+        "git-lane-2",
+        "git-lane-3",
+        "git-lane-4",
+        "git-lane-5",
+        "git-lane-6",
+        "git-lane-7",
     }
 )
 RADIUS_TOKEN_KEYS = frozenset(
@@ -121,6 +145,19 @@ RADIUS_TOKEN_KEYS = frozenset(
     }
 )
 ALLOWED_TOKEN_KEYS = COLOR_TOKEN_KEYS | RADIUS_TOKEN_KEYS
+OPAQUE_COLOR_KEYS = frozenset(
+    {
+        "bg",
+        "fg",
+        "dim",
+        "primary",
+        "on-primary",
+        "accent",
+        "blue",
+        "purple",
+        "bubble-user-fg",
+    }
+)
 
 _EXT_TO_USER_MIME: dict[str, str] = {
     ".png": "image/png",
@@ -135,12 +172,77 @@ _DEFAULT_SWATCHES_BY_MODE: dict[str, tuple[str, ...]] = {
 }
 
 
-class PresetValidationError(ValueError):
-    """预设包 manifest 或资产不符合 v1 契约。"""
+class PresetError(ValueError):
+    """外观预设操作错误基类，携带受控 HTTP 状态码与错误码。"""
 
-    def __init__(self, message: str, *, field: str | None = None) -> None:
+    status_code: int = 400
+    code: str = "preset_error"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        field: str | None = None,
+        status_code: int | None = None,
+        code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.field = field
+        if status_code is not None:
+            self.status_code = status_code
+        if code is not None:
+            self.code = code
+
+
+class PresetValidationError(PresetError):
+    """预设包 manifest 或资产不符合 v1 契约。"""
+
+    status_code = 400
+    code = "invalid_preset"
+
+
+class PresetConflictError(PresetError):
+    """目标预设 ID 已存在，拒绝静默覆盖。"""
+
+    status_code = 409
+    code = "preset_exists"
+
+
+class PresetForbiddenError(PresetError):
+    """试图修改或删除受保护的内置预设。"""
+
+    status_code = 403
+    code = "preset_forbidden"
+
+
+class PresetNotFoundError(PresetError):
+    """找不到目标预设包。"""
+
+    status_code = 404
+    code = "preset_not_found"
+
+
+class PresetPayloadTooLargeError(PresetError):
+    """上传体积、解压体积或用户预设总存储配额超出上限。"""
+
+    status_code = 413
+    code = "preset_too_large"
+
+
+class PresetUnsupportedMediaTypeError(PresetError):
+    """上传格式不是受支持的 JSON 或 ZIP。"""
+
+    status_code = 415
+    code = "unsupported_media_type"
+
+
+@dataclass(frozen=True)
+class PresetMutationResult:
+    """预设导入或删除事务成功结果。"""
+
+    kind: PresetKind
+    id: str
+    revision: str
 
 
 @dataclass(frozen=True)
@@ -389,6 +491,8 @@ def _validate_tokens(raw: Any) -> dict[str, str | int | float]:
         if not isinstance(key, str) or key not in ALLOWED_TOKEN_KEYS:
             raise PresetValidationError(f"不支持的 token 键：{key!r}", field=f"tokens.{key}")
         if key in COLOR_TOKEN_KEYS:
+            if key in OPAQUE_COLOR_KEYS and not isinstance(value, str):
+                raise PresetValidationError(f"tokens.{key} 必须为不透明颜色", field=f"tokens.{key}")
             result[key] = _validate_color_token(value, field=f"tokens.{key}")
         else:
             if not _is_number(value) or not (0 <= value <= 24):
@@ -399,6 +503,103 @@ def _validate_tokens(raw: Any) -> dict[str, str | int | float]:
             num = float(value)
             result[key] = int(num) if num.is_integer() else round(num, 2)
     return result
+
+
+def _rgb(value: str, background: tuple[float, float, float]) -> tuple[float, float, float]:
+    if value.startswith("#"):
+        return (float(int(value[1:3], 16)), float(int(value[3:5], 16)), float(int(value[5:7], 16)))
+    r, g, b, alpha = map(float, value[5:-1].split(","))
+    return (
+        alpha * r + (1 - alpha) * background[0],
+        alpha * g + (1 - alpha) * background[1],
+        alpha * b + (1 - alpha) * background[2],
+    )
+
+
+def _contrast(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    def luminance(rgb: tuple[float, float, float]) -> float:
+        linear = [
+            (x / 255 / 12.92) if x / 255 <= 0.04045 else ((x / 255 + 0.055) / 1.055) ** 2.4
+            for x in rgb
+        ]
+        return sum(x * w for x, w in zip(linear, (0.2126, 0.7152, 0.0722), strict=True))
+
+    a_l, b_l = luminance(a), luminance(b)
+    return (max(a_l, b_l) + 0.05) / (min(a_l, b_l) + 0.05)
+
+
+def _validate_user_contrast(
+    tokens: dict[str, str | int | float], mode: SkinMode, variant: SkinVariant
+) -> None:
+    # Existing CSS base values; only validate explicit custom combinations.
+    defaults = (
+        {
+            "bg": "#fafafa",
+            "surface": "#ffffff",
+            "fg": "#181a20",
+            "dim": "#5c6373",
+            "primary": "#4f46e5",
+            "on-primary": "#ffffff",
+            "bubble-user-bg": "#eff2f7",
+            "bubble-user-fg": "#181a20",
+        }
+        if mode == "light"
+        else {
+            "bg": "#0b0c10",
+            "surface": "#12141a",
+            "fg": "#e6e8ee",
+            "dim": "#8d95a6",
+            "primary": "#63a4ff",
+            "on-primary": "#08101c",
+            "bubble-user-bg": "#1b1e26",
+            "bubble-user-fg": "#eceff5",
+        }
+    )
+    if variant == "comic":
+        defaults.update(
+            bg="#08080a",
+            surface="#111114",
+            fg="#fafafa",
+            dim="#a1a1aa",
+            primary="#e60012",
+            accent="#ffd60a",
+        )
+
+    def value(key: str) -> str:
+        return str(tokens.get(key, defaults[key]))
+
+    bg = _rgb(value("bg"), (0, 0, 0))
+    surface = _rgb(value("surface"), bg)
+    checks = [
+        ("fg", "bg", bg, 4.5),
+        ("fg", "surface", surface, 4.5),
+        ("dim", "bg", bg, 3.0),
+        ("dim", "surface", surface, 3.0),
+        ("bubble-user-fg", "bubble-user-bg", _rgb(value("bubble-user-bg"), surface), 4.5),
+    ]
+    for key in ("sidebar", "card-inner", "boost", "raised", "inset", "bubble-assistant-bg"):
+        if key in tokens:
+            checks.append(("fg", key, _rgb(str(tokens[key]), surface), 4.5))
+    # Comic's foreground is derived from its primary color below, not inherited blindly.
+    if variant != "comic" or "on-primary" in tokens:
+        checks.append(("on-primary", "primary", _rgb(value("primary"), bg), 4.5))
+    for fg_key, bg_key, background, minimum in checks:
+        if fg_key not in tokens and bg_key not in tokens:
+            continue
+        if _contrast(_rgb(value(fg_key), background), background) < minimum:
+            raise PresetValidationError(
+                f"tokens.{fg_key} 与 {bg_key} 对比度不足（至少 {minimum}:1）",
+                field=f"tokens.{fg_key}",
+            )
+
+    if variant == "comic":
+        if "accent" in tokens and _contrast(_rgb(value("accent"), bg), (9, 9, 11)) < 4.5:
+            raise PresetValidationError("comic 强调色与深色文字对比度不足", field="tokens.accent")
+        primary = _rgb(value("primary"), bg)
+        if "on-primary" not in tokens:
+            light = _contrast((255, 255, 255), primary)
+            dark = _contrast((0, 0, 0), primary)
+            tokens["on-primary"] = "#ffffff" if light >= dark else "#000000"
 
 
 def _derive_swatches(mode: SkinMode, tokens: Mapping[str, Any]) -> tuple[str, ...]:
@@ -483,8 +684,12 @@ def validate_skin_manifest(
     if not isinstance(raw_variant, str) or raw_variant not in SKIN_VARIANTS:
         raise PresetValidationError("variant 必须是 standard 或 comic", field="variant")
     variant: SkinVariant = "comic" if raw_variant == "comic" else "standard"
+    if variant == "comic" and mode != "dark":
+        raise PresetValidationError("comic 变体目前仅支持深色模式", field="mode")
 
     tokens = _validate_tokens(data.get("tokens"))
+    if origin == "user":
+        _validate_user_contrast(tokens, mode, variant)
 
     raw_swatches = data.get("swatches")
     if raw_swatches is None:
@@ -760,6 +965,8 @@ def _validate_avatar_group_dir(
                 field=f"items[{idx}]",
             )
         item_id = validate_preset_id(entry.get("id"), field=f"items[{idx}].id")
+        if item_id == "export":
+            raise PresetValidationError("头像条目 ID export 为保留路由", field=f"items[{idx}].id")
         if item_id in seen_ids:
             raise PresetValidationError(f"组内存在重复头像 ID：{item_id}", field=f"items[{idx}].id")
         seen_ids.add(item_id)
@@ -1093,3 +1300,552 @@ def read_preset_avatar_asset(
     except PresetValidationError:
         return None
     return data, media_type, group.origin, digest
+
+
+def _kind_dirname(kind: str) -> tuple[PresetKind, str]:
+    if kind == "skin":
+        return "skin", "skins"
+    if kind == "avatars":
+        return "avatars", "avatars"
+    raise PresetValidationError(f"不支持的预设类型：{kind!r}", field="kind")
+
+
+def _presets_lock_path(user_root: Path) -> Path:
+    return user_root / ".presets.lock"
+
+
+def _ensure_safe_directory(path: Path) -> None:
+    """Refuse redirected writable folders; parent home is operator-owned."""
+    try:
+        if not os.path.lexists(path):
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if _is_reparse_or_symlink(path) or not path.is_dir():
+            raise PresetForbiddenError("预设存储目录不是独立常规目录")
+    except OSError as exc:
+        raise PresetError("预设存储目录不可用", status_code=503) from exc
+
+
+@contextlib.contextmanager
+def _locked_presets(user_root: Path, *, exclusive: bool) -> Iterator[None]:
+    _ensure_safe_directory(user_root)
+    lock = _presets_lock_path(user_root)
+    if os.path.lexists(lock):
+        try:
+            st = lock.lstat()
+            if _is_reparse_or_symlink(lock) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise PresetForbiddenError("预设锁不是独立常规文件")
+        except OSError as exc:
+            raise PresetError("预设锁不可用", status_code=503) from exc
+    deadline = time.monotonic() + PRESET_LOCK_TIMEOUT_SECONDS
+    while True:
+        with hold_io_lock(lock, exclusive=exclusive, blocking=False) as locked:
+            if locked:
+                yield
+                return
+        if time.monotonic() >= deadline:
+            raise PresetError("无法获取预设目录锁，请稍后重试", status_code=503, code="lock_busy")
+        time.sleep(0.05)
+
+
+def _bounded_children(path: Path) -> list[Path]:
+    entries = list(islice(path.iterdir(), MAX_DIRECTORY_ENTRIES + 1))
+    if len(entries) > MAX_DIRECTORY_ENTRIES:
+        raise PresetPayloadTooLargeError("预设目录条目超过上限")
+    return entries
+
+
+def _dir_size_bytes(root: Path) -> int:
+    # Quota includes all direct pack files plus crash leftovers, not just valid catalog rows.
+    total = 0
+    for kind_dir in ("skins", "avatars", ".staging", ".trash"):
+        base = root / kind_dir
+        if not os.path.lexists(base):
+            continue
+        _ensure_safe_directory(base)
+        for pack in _bounded_children(base):
+            if _is_reparse_or_symlink(pack) or not pack.is_dir():
+                raise PresetForbiddenError("预设存储含非常规包目录")
+            for child in _bounded_children(pack):
+                st = child.lstat()
+                if (
+                    _is_reparse_or_symlink(child)
+                    or not stat.S_ISREG(st.st_mode)
+                    or st.st_nlink != 1
+                ):
+                    raise PresetForbiddenError("预设存储含非常规文件")
+                total += st.st_size
+                if total > MAX_USER_PRESETS_TOTAL_BYTES:
+                    return total
+    return total
+
+
+@contextlib.contextmanager
+def _staged_pack(user_root: Path, *, kind: PresetKind, size: int) -> Iterator[Path]:
+    # Serialize staging too: no concurrent imports can consume unreserved disk space.
+    with _locked_presets(user_root, exclusive=True):
+        if _dir_size_bytes(user_root) + size > MAX_USER_PRESETS_TOTAL_BYTES:
+            raise PresetPayloadTooLargeError("用户预设存储空间已超出配额上限（256 MiB）")
+        staging_root = user_root / ".staging"
+        _ensure_safe_directory(staging_root)
+        stage_dir = staging_root / f"{kind}-{secrets.token_hex(8)}"
+        stage_dir.mkdir(exist_ok=False, mode=0o700)
+        try:
+            yield stage_dir
+        finally:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _manifest_tokens(skin: SkinPreset) -> dict[str, Any]:
+    # Catalog values are CSS-ready; portable manifests must use the structured RGBA contract.
+    tokens: dict[str, Any] = {}
+    for key, value in skin.tokens.items():
+        if isinstance(value, str) and value.startswith("rgba("):
+            r, g, b, alpha = value[5:-1].split(",")
+            tokens[key] = {"rgb": [int(r), int(g), int(b)], "alpha": float(alpha)}
+        else:
+            tokens[key] = value
+    return tokens
+
+
+def _canonical_skin_manifest_dict(skin: SkinPreset) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "schemaVersion": PRESET_SCHEMA_VERSION,
+        "kind": "skin",
+        "id": skin.id,
+        "name": skin.name,
+        "mode": skin.mode,
+        "variant": skin.variant,
+        "order": skin.order,
+        "swatches": list(skin.swatches),
+    }
+    if skin.description:
+        payload["description"] = skin.description
+    if skin.tokens:
+        payload["tokens"] = _manifest_tokens(skin)
+    if skin.version is not None:
+        payload["version"] = skin.version
+    if skin.author is not None:
+        payload["author"] = skin.author
+    if skin.license is not None:
+        payload["license"] = skin.license
+    return payload
+
+
+def _canonical_avatar_manifest_dict(group: AvatarGroupPreset) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "schemaVersion": PRESET_SCHEMA_VERSION,
+        "kind": "avatars",
+        "id": group.id,
+        "name": group.name,
+        "order": group.order,
+        "items": [{"id": item.id, "label": item.label, "file": item.file} for item in group.items],
+    }
+    if group.description:
+        payload["description"] = group.description
+    if group.version is not None:
+        payload["version"] = group.version
+    if group.author is not None:
+        payload["author"] = group.author
+    if group.license is not None:
+        payload["license"] = group.license
+    return payload
+
+
+def _publish_staged_pack(
+    stage_dir: Path,
+    *,
+    kind: PresetKind,
+    preset_id: str,
+    staged_bytes: int,
+    builtin_root: Path,
+    user_root: Path,
+) -> PresetMutationResult:
+    """在跨进程排他锁内复核冲突与配额，并原子发布到正式用户目录。"""
+    _, kind_dir = _kind_dirname(kind)
+    builtin_target = builtin_root / kind_dir / preset_id
+    reserved = RESERVED_SKIN_IDS if kind == "skin" else BUILTIN_AVATAR_IDS
+    if os.path.lexists(builtin_target) or preset_id in reserved:
+        raise PresetForbiddenError(f"不能占用内置或保留预设 ID：{preset_id}", field="id")
+
+    dest_parent = user_root / kind_dir
+    _ensure_safe_directory(dest_parent)
+    existing_dirs = _bounded_children(dest_parent)
+    if len(existing_dirs) >= MAX_PACKS_PER_KIND:
+        raise PresetPayloadTooLargeError(f"用户 {kind} 预设包数量已达上限")
+    if any(entry.name.casefold() == preset_id.casefold() for entry in existing_dirs):
+        raise PresetConflictError(f"预设 ID 已存在：{preset_id}", field="id")
+    # The stage is already counted by _dir_size_bytes under the same lock.
+    if (
+        staged_bytes > MAX_IMPORT_UNPACKED_BYTES
+        or _dir_size_bytes(user_root) > MAX_USER_PRESETS_TOTAL_BYTES
+    ):
+        raise PresetPayloadTooLargeError("用户预设存储空间或包大小已超出上限")
+
+    dest = dest_parent / preset_id
+    if os.path.lexists(dest):
+        raise PresetConflictError(f"预设 ID 已存在：{preset_id}", field="id")
+    try:
+        os.rename(stage_dir, dest)
+    except OSError as exc:
+        raise PresetConflictError(f"无法发布预设包：{preset_id}") from exc
+    catalog = load_preset_catalog(builtin_root=builtin_root, user_root=user_root)
+    return PresetMutationResult(kind=kind, id=preset_id, revision=catalog.revision)
+
+
+def import_preset_json(
+    raw_bytes: bytes,
+    *,
+    builtin_root: Path | None = None,
+    user_root: Path | None = None,
+) -> PresetMutationResult:
+    """导入单个纯 JSON 皮肤预设（事务化暂存 + 跨进程锁原子发布）。"""
+    if len(raw_bytes) > MAX_MANIFEST_BYTES:
+        raise PresetPayloadTooLargeError(f"皮肤 JSON 超过上限（{MAX_MANIFEST_BYTES} 字节）")
+    parsed = _decode_manifest(raw_bytes)
+
+    skin = validate_skin_manifest(parsed, origin="user")
+    b_root = builtin_root if builtin_root is not None else default_builtin_presets_root()
+    u_root = user_root if user_root is not None else default_user_presets_root()
+
+    manifest_bytes = (
+        json.dumps(_canonical_skin_manifest_dict(skin), ensure_ascii=False, indent=2) + "\n"
+    ).encode()
+    if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+        raise PresetPayloadTooLargeError("规范 manifest 超过上限")
+    with _staged_pack(u_root, kind="skin", size=len(manifest_bytes)) as stage_dir:
+        (stage_dir / "manifest.json").write_bytes(manifest_bytes)
+        return _publish_staged_pack(
+            stage_dir,
+            kind="skin",
+            preset_id=skin.id,
+            staged_bytes=len(manifest_bytes),
+            builtin_root=b_root,
+            user_root=u_root,
+        )
+
+
+def _validate_zip_entry_name(name: str) -> str:
+    if name == "manifest.json":
+        return name
+    return _validate_avatar_filename(name, origin="user", field="zip.entry")
+
+
+def _check_zip_directory_bounds(raw_zip: bytes) -> None:
+    # Limit central directory before ZipFile allocates a ZipInfo per entry. v1 packs
+    # have no need for ZIP64, split archives, self-extracting headers or huge metadata.
+    offset = raw_zip.rfind(b"PK\x05\x06", max(0, len(raw_zip) - 65557))
+    if offset < 0 or len(raw_zip) - offset < 22:
+        raise PresetValidationError("ZIP 缺少结束目录")
+    _, disk, directory_disk, disk_count, count, size, start, comment = struct.unpack_from(
+        "<4s4H2LH", raw_zip, offset
+    )
+    if disk or directory_disk or disk_count != count or offset + 22 + comment != len(raw_zip):
+        raise PresetValidationError("ZIP 目录格式不受支持")
+    if count > MAX_AVATAR_ITEMS_PER_GROUP + 1 or size > MAX_ZIP_DIRECTORY_BYTES:
+        raise PresetPayloadTooLargeError("ZIP 目录条目或元数据超过上限")
+    if start + size != offset:
+        raise PresetValidationError("ZIP 目录偏移不合法")
+
+
+def _read_zip_entries_bounded(raw_zip: bytes) -> dict[str, bytes]:
+    """安全流式读取 ZIP 根层常规文件，严格防御路径穿越、符号链接与 ZIP 炸弹。"""
+    if len(raw_zip) > MAX_IMPORT_ZIP_BYTES:
+        raise PresetPayloadTooLargeError(f"ZIP 压缩包超过上限（{MAX_IMPORT_ZIP_BYTES} 字节）")
+    _check_zip_directory_bounds(raw_zip)
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_zip), "r")
+    except (zipfile.BadZipFile, OSError, UnicodeError, ValueError) as exc:
+        raise PresetValidationError("不是有效的 ZIP 压缩包") from exc
+
+    with zf:
+        infos = zf.infolist()
+        if not infos:
+            raise PresetValidationError("ZIP 压缩包为空")
+        if len(infos) > MAX_AVATAR_ITEMS_PER_GROUP + 1:
+            raise PresetValidationError(
+                f"ZIP 文件数量超过上限（最多 {MAX_AVATAR_ITEMS_PER_GROUP + 1} 个文件）"
+            )
+
+        entries: dict[str, bytes] = {}
+        seen_casefold: set[str] = set()
+        total_unpacked = 0
+
+        for info in infos:
+            if info.is_dir() or info.external_attr & 0x410:
+                raise PresetValidationError(f"ZIP 不允许包含子目录：{info.filename!r}")
+            if info.flag_bits & 0x1:
+                raise PresetValidationError("不支持加密 ZIP 压缩包")
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode and not stat.S_ISREG(unix_mode):
+                raise PresetValidationError(f"ZIP 包含非常规文件或符号链接：{info.filename!r}")
+
+            if info.orig_filename != info.filename:
+                raise PresetValidationError("ZIP 条目名称被截断")
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise PresetValidationError("仅支持 ZIP store/deflate 压缩")
+            name = _validate_zip_entry_name(info.filename)
+            lower = name.lower()
+            if lower in seen_casefold:
+                raise PresetValidationError(f"ZIP 包含重复或大小写冲突的条目：{name}")
+            seen_casefold.add(lower)
+
+            file_limit = MAX_MANIFEST_BYTES if name == "manifest.json" else MAX_AVATAR_IMAGE_BYTES
+            if (
+                info.file_size > file_limit
+                or total_unpacked + info.file_size > MAX_IMPORT_UNPACKED_BYTES
+            ):
+                raise PresetPayloadTooLargeError("ZIP 文件声明大小超出上限")
+            chunks: list[bytes] = []
+            entry_size = 0
+            try:
+                with zf.open(info, "r") as stream:
+                    while True:
+                        chunk = stream.read(65536)
+                        if not chunk:
+                            break
+                        entry_size += len(chunk)
+                        total_unpacked += len(chunk)
+                        if entry_size > file_limit:
+                            raise PresetPayloadTooLargeError(f"ZIP 内文件超过大小上限：{name}")
+                        if total_unpacked > MAX_IMPORT_UNPACKED_BYTES:
+                            raise PresetPayloadTooLargeError("ZIP 解压总大小超过上限（24 MiB）")
+                        if (
+                            info.compress_size > 0
+                            and entry_size >= 4096
+                            and (entry_size / info.compress_size) > MAX_ZIP_COMPRESSION_RATIO
+                        ):
+                            raise PresetPayloadTooLargeError(f"ZIP 压缩比异常，已拒绝：{name}")
+                        chunks.append(chunk)
+            except (
+                zipfile.BadZipFile,
+                RuntimeError,
+                zlib.error,
+                EOFError,
+                OSError,
+                NotImplementedError,
+            ) as exc:
+                raise PresetValidationError(f"ZIP 条目解压失败：{name}") from exc
+
+            entries[name] = b"".join(chunks)
+
+    if "manifest.json" not in entries:
+        raise PresetValidationError("ZIP 根层缺少 manifest.json")
+    return entries
+
+
+def import_preset_zip(
+    raw_zip: bytes,
+    *,
+    builtin_root: Path | None = None,
+    user_root: Path | None = None,
+) -> PresetMutationResult:
+    """导入 ZIP 预设包（支持 skin 与 avatars），零 extractall、全量校验后原子发布。"""
+    entries = _read_zip_entries_bounded(raw_zip)
+    parsed = _decode_manifest(entries["manifest.json"])
+
+    if not isinstance(parsed, Mapping):
+        raise PresetValidationError("manifest.json 必须是 JSON 对象")
+    kind, _ = _kind_dirname(str(parsed.get("kind", "")))
+
+    b_root = builtin_root if builtin_root is not None else default_builtin_presets_root()
+    u_root = user_root if user_root is not None else default_user_presets_root()
+    with _staged_pack(u_root, kind=kind, size=sum(map(len, entries.values()))) as stage_dir:
+        if kind == "skin":
+            extra = sorted(name for name in entries if name != "manifest.json")
+            if extra:
+                raise PresetValidationError(
+                    f"皮肤 ZIP 只能包含 manifest.json，发现多余文件：{', '.join(extra[:4])}"
+                )
+            skin = validate_skin_manifest(parsed, origin="user")
+            manifest_bytes = (
+                json.dumps(_canonical_skin_manifest_dict(skin), ensure_ascii=False, indent=2) + "\n"
+            ).encode()
+            if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+                raise PresetPayloadTooLargeError("规范 manifest 超过上限")
+            (stage_dir / "manifest.json").write_bytes(manifest_bytes)
+            return _publish_staged_pack(
+                stage_dir,
+                kind="skin",
+                preset_id=skin.id,
+                staged_bytes=len(manifest_bytes),
+                builtin_root=b_root,
+                user_root=u_root,
+            )
+
+        # kind == "avatars": 写出全部条目并用 _validate_avatar_group_dir 做完全一致的校验
+        raw_items = parsed.get("items")
+        if not isinstance(raw_items, list) or not (
+            1 <= len(raw_items) <= MAX_AVATAR_ITEMS_PER_GROUP
+        ):
+            raise PresetValidationError(
+                f"items 必须是 1–{MAX_AVATAR_ITEMS_PER_GROUP} 项的数组",
+                field="items",
+            )
+        declared_files = {
+            item.get("file")
+            for item in raw_items
+            if isinstance(item, Mapping) and isinstance(item.get("file"), str)
+        }
+        actual_files = {name for name in entries if name != "manifest.json"}
+        undeclared = sorted(actual_files - declared_files)
+        if undeclared:
+            raise PresetValidationError(
+                f"ZIP 包含 manifest 未声明的多余文件：{', '.join(undeclared[:4])}"
+            )
+
+        preset_id = validate_preset_id(parsed.get("id"), field="id")
+        for name, content in entries.items():
+            (stage_dir / name).write_bytes(content)
+
+        group = _validate_avatar_group_dir(stage_dir, origin="user", expected_id=preset_id)
+        canonical_bytes = (
+            json.dumps(_canonical_avatar_manifest_dict(group), ensure_ascii=False, indent=2) + "\n"
+        ).encode()
+        if len(canonical_bytes) > MAX_MANIFEST_BYTES:
+            raise PresetPayloadTooLargeError("规范 manifest 超过上限")
+        (stage_dir / "manifest.json").write_bytes(canonical_bytes)
+        total_staged = len(canonical_bytes) + sum(len(entries[item.file]) for item in group.items)
+        return _publish_staged_pack(
+            stage_dir,
+            kind="avatars",
+            preset_id=group.id,
+            staged_bytes=total_staged,
+            builtin_root=b_root,
+            user_root=u_root,
+        )
+
+
+def export_preset(
+    kind: str,
+    preset_id: str,
+    *,
+    builtin_root: Path | None = None,
+    user_root: Path | None = None,
+) -> tuple[bytes, str, str]:
+    """导出单个已校验的预设包（skin 为规范 JSON，avatars 为规范 ZIP）。
+
+    返回 ``(payload_bytes, media_type, safe_download_filename)``。
+    """
+    clean_kind, _ = _kind_dirname(kind)
+    clean_id = validate_preset_id(preset_id, field="id")
+    b_root = builtin_root if builtin_root is not None else default_builtin_presets_root()
+    u_root = user_root if user_root is not None else default_user_presets_root()
+
+    with _locked_presets(u_root, exclusive=False):
+        catalog = load_preset_catalog(builtin_root=b_root, user_root=u_root)
+        if clean_kind == "skin":
+            skin = next((s for s in catalog.skins if s.id == clean_id), None)
+            if skin is None:
+                raise PresetNotFoundError(f"找不到皮肤预设：{clean_id}")
+            data = (
+                json.dumps(_canonical_skin_manifest_dict(skin), ensure_ascii=False, indent=2) + "\n"
+            ).encode()
+            if len(data) > MAX_MANIFEST_BYTES:
+                raise PresetPayloadTooLargeError("导出 manifest 超过大小上限")
+            return data, "application/json; charset=utf-8", f"{clean_id}.skin.json"
+
+        group = next((g for g in catalog.avatar_groups if g.id == clean_id), None)
+        if group is None:
+            raise PresetNotFoundError(f"找不到头像组预设：{clean_id}")
+
+        base_root = b_root if group.origin == "builtin" else u_root
+        pack_dir = base_root / "avatars" / group.id
+        if _is_reparse_or_symlink(pack_dir) or not pack_dir.is_dir():
+            raise PresetNotFoundError(f"找不到头像组目录：{clean_id}")
+
+        manifest = _canonical_avatar_manifest_dict(group)
+        # Built-in vector assets remain trusted display resources. Export only bundled raster
+        # equivalents so a portable pack always conforms to the user import format.
+        for entry in manifest["items"]:
+            if entry["file"].endswith(".svg"):
+                entry["file"] = entry["file"][:-4] + ".png"
+        if len({entry["file"].casefold() for entry in manifest["items"]}) != len(group.items):
+            raise PresetValidationError("导出资源文件名冲突")
+        buf = io.BytesIO()
+        fixed_date = (2026, 1, 1, 0, 0, 0)
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            manifest_info = zipfile.ZipInfo("manifest.json", date_time=fixed_date)
+            manifest_info.compress_type = zipfile.ZIP_STORED
+            manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode()
+            if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+                raise PresetPayloadTooLargeError("导出 manifest 超过大小上限")
+            total_unpacked = len(manifest_bytes)
+            zf.writestr(manifest_info, manifest_bytes)
+            for item in group.items:
+                img_bytes = _read_bounded_regular_file(
+                    pack_dir / item.file,
+                    MAX_AVATAR_IMAGE_BYTES,
+                    expected_parent=pack_dir,
+                )
+                _validate_avatar_image_bytes(img_bytes, filename=item.file, origin=group.origin)
+                if hashlib.sha256(img_bytes).hexdigest()[:16] != item.digest:
+                    raise PresetConflictError("头像资源已变化，请刷新后重试")
+                export_name = item.file
+                if item.media_type == "image/svg+xml":
+                    export_name = item.file[:-4] + ".png"
+                    img_bytes = _read_bounded_regular_file(
+                        pack_dir / export_name, MAX_AVATAR_IMAGE_BYTES, expected_parent=pack_dir
+                    )
+                    _validate_avatar_image_bytes(img_bytes, filename=export_name, origin="user")
+                total_unpacked += len(img_bytes)
+                if total_unpacked > MAX_IMPORT_UNPACKED_BYTES:
+                    raise PresetPayloadTooLargeError("导出包超过可重新导入的展开大小上限")
+                item_info = zipfile.ZipInfo(export_name, date_time=fixed_date)
+                compressor = zlib.compressobj(wbits=-15)
+                compressed = compressor.compress(img_bytes) + compressor.flush()
+                item_info.compress_type = (
+                    zipfile.ZIP_STORED
+                    if len(img_bytes) >= 4096
+                    and len(img_bytes) > len(compressed) * (MAX_ZIP_COMPRESSION_RATIO - 1)
+                    else zipfile.ZIP_DEFLATED
+                )
+                zf.writestr(item_info, img_bytes)
+        result = buf.getvalue()
+        if len(result) > MAX_IMPORT_ZIP_BYTES:
+            raise PresetPayloadTooLargeError("导出包超过可重新导入的 ZIP 大小上限")
+        return result, "application/zip", f"{clean_id}.xsgent-preset.zip"
+
+
+def delete_preset(
+    kind: str,
+    preset_id: str,
+    *,
+    builtin_root: Path | None = None,
+    user_root: Path | None = None,
+) -> PresetMutationResult:
+    """删除单个用户预设包（仅限 user origin，跨进程排他锁 + 原子移入 .trash 后清理）。"""
+    clean_kind, kind_dir = _kind_dirname(kind)
+    clean_id = validate_preset_id(preset_id, field="id")
+    b_root = builtin_root if builtin_root is not None else default_builtin_presets_root()
+    u_root = user_root if user_root is not None else default_user_presets_root()
+
+    with _locked_presets(u_root, exclusive=True):
+        reserved = RESERVED_SKIN_IDS if clean_kind == "skin" else BUILTIN_AVATAR_IDS
+        if os.path.lexists(b_root / kind_dir / clean_id) or clean_id in reserved:
+            raise PresetForbiddenError(f"内置或保留预设不可删除：{clean_id}", field="id")
+
+        kind_root = u_root / kind_dir
+        if os.path.lexists(kind_root):
+            _ensure_safe_directory(kind_root)
+        target = kind_root / clean_id
+        if not os.path.lexists(target) or _is_reparse_or_symlink(target) or not target.is_dir():
+            raise PresetNotFoundError(f"找不到用户预设：{clean_id}")
+        if target.resolve(strict=True).parent != kind_root.resolve(strict=True):
+            raise PresetNotFoundError(f"找不到用户预设：{clean_id}")
+
+        trash_root = u_root / ".trash"
+        _ensure_safe_directory(trash_root)
+        trashed = trash_root / f"del-{clean_kind}-{clean_id}-{secrets.token_hex(6)}"
+        try:
+            os.rename(target, trashed)
+        except OSError as exc:
+            raise PresetError(
+                f"删除预设失败：{clean_id}",
+                status_code=500,
+                code="delete_failed",
+            ) from exc
+
+        shutil.rmtree(trashed, ignore_errors=True)
+        catalog = load_preset_catalog(builtin_root=b_root, user_root=u_root)
+        return PresetMutationResult(kind=clean_kind, id=clean_id, revision=catalog.revision)

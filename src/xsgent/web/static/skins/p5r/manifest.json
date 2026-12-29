@@ -12,5 +12,15 @@
     "#111114",
     "#e60012",
     "#ffd60a"
-  ]
+  ],
+  "tokens": {
+    "bg": "#08080a",
+    "surface": "#111114",
+    "card-inner": "#0c0c0f",
+    "fg": "#fafafa",
+    "dim": "#a1a1aa",
+    "primary": "#e60012",
+    "accent": "#ffd60a",
+    "blue": "#fafafa"
+  }
 }

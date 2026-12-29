@@ -12,5 +12,49 @@
     "#10b981",
     "#06b6d4",
     "#a3e635"
-  ]
+  ],
+  "tokens": {
+    "bg": "#090c0a",
+    "sidebar": "#070908",
+    "surface": "#111613",
+    "card-inner": "#161d19",
+    "boost": "#1e2822",
+    "raised": "#151c18",
+    "inset": "#060807",
+    "line": {
+      "rgb": [
+        220,
+        255,
+        235
+      ],
+      "alpha": 0.085
+    },
+    "line-soft": {
+      "rgb": [
+        220,
+        255,
+        235
+      ],
+      "alpha": 0.05
+    },
+    "fg": "#e5ede8",
+    "dim": "#8c9d93",
+    "primary": "#10b981",
+    "on-primary": "#041911",
+    "blue": "#38bdf8",
+    "accent": "#06b6d4",
+    "purple": "#9e95e6",
+    "bubble-assistant-bg": "#111613",
+    "bubble-user-bg": "#18211c",
+    "bubble-user-fg": "#ebf3ee",
+    "avatar-bg-user": "#1d2b24",
+    "git-lane-0": "#10b981",
+    "git-lane-1": "#06b6d4",
+    "git-lane-2": "#a3e635",
+    "git-lane-3": "#9e95e6",
+    "git-lane-4": "#eb7f78",
+    "git-lane-5": "#34d399",
+    "git-lane-6": "#38bdf8",
+    "git-lane-7": "#d9c15c"
+  }
 }

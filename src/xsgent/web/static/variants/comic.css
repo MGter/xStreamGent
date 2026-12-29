@@ -1,0 +1,496 @@
+/* ==================== Comic 变体（由 P5R 怪盗团抽象，任何 variant="comic" 皮肤均可复用） ==================== */
+/* ==================== Persona 5 Royal (P5R 怪盗团) 皮肤 ==================== */
+:root[data-variant="comic"] {
+  --bg: #08080a;
+  --surface: #111114;
+  --surface-2: #19191e;
+  --card-inner: #0c0c0f;
+  --fg: #fafafa;
+  --dim: #a1a1aa;
+  --line: rgba(255, 255, 255, 0.18);
+  --line-soft: rgba(255, 255, 255, 0.1);
+  --boost: color-mix(in srgb, var(--primary) 16%, transparent);
+  --primary: #e60012;
+  --on-primary: #ffffff;
+  --accent: #ffd60a;
+  --blue: #fafafa;
+  --yellow: #ffd60a;
+}
+
+:root[data-variant="comic"] body {
+  background:
+    repeating-linear-gradient(
+      -24deg,
+      color-mix(in srgb, var(--primary, #e60012) 9%, transparent) 0px,
+      color-mix(in srgb, var(--primary, #e60012) 9%, transparent) 24px,
+      transparent 24px,
+      transparent 56px
+    ),
+    var(--bg, #08080a);
+}
+
+:root[data-variant="comic"] .suggestions-title {
+  display: inline-block;
+  background: var(--primary, #e60012);
+  color: var(--on-primary, #ffffff);
+  padding: 2px 9px;
+  font-weight: 800;
+  transform: skewX(-10deg);
+  box-shadow: 2px 2px 0 #ffffff;
+}
+
+:root[data-variant="comic"] .suggestions-list {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px 10px;
+  padding: 4px 0 6px;
+}
+
+:root[data-variant="comic"] .suggestions-list:has(.suggestion-chip:hover) .suggestion-chip:not(:hover) {
+  opacity: 0.54;
+}
+
+:root[data-variant="comic"] .suggestions .suggestion-chip {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  width: calc(33.33% - 8px);
+  min-width: 180px;
+  max-width: 260px;
+  padding: 11px 14px;
+  border-radius: 3px;
+  border: 2px solid #ffffff;
+  background: #09090b;
+  color: #ffffff;
+  box-shadow: 5px 5px 0 var(--primary, #e60012);
+  clip-path: polygon(1% 4%, 99% 0%, 97% 95%, 0% 100%);
+  will-change: transform, opacity;
+  animation: p5-cloud-float var(--p5-dur, 5s) ease-in-out var(--p5-delay, 0s) infinite;
+  transition: opacity 180ms ease, background 180ms ease, box-shadow 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-variant="comic"] .suggestions .suggestion-chip[data-dir="execute"] { --p5-tilt: -1.4deg; --p5-dur: 5.0s; --p5-delay: 0s; }
+:root[data-variant="comic"] .suggestions .suggestion-chip[data-dir="deepen"]  { --p5-tilt: 1.1deg;  --p5-dur: 5.6s; --p5-delay: -1.2s; }
+:root[data-variant="comic"] .suggestions .suggestion-chip[data-dir="verify"]  { --p5-tilt: -1.0deg; --p5-dur: 5.3s; --p5-delay: -2.4s; }
+:root[data-variant="comic"] .suggestions .suggestion-chip[data-dir="pivot"]   { --p5-tilt: 1.5deg;  --p5-dur: 5.8s; --p5-delay: -0.8s; }
+:root[data-variant="comic"] .suggestions .suggestion-chip[data-dir="expand"]  { --p5-tilt: -1.2deg; --p5-dur: 5.1s; --p5-delay: -3.1s; }
+
+@keyframes p5-cloud-float {
+  0%, 100% { transform: translate3d(0, 0px, 0) rotate(var(--p5-tilt, -1deg)); }
+  50% { transform: translate3d(0, -5px, 0) rotate(var(--p5-tilt, -1deg)); }
+}
+
+:root[data-variant="comic"] .suggestions .suggestion-chip:hover,
+:root[data-variant="comic"] .suggestions .suggestion-chip:focus-visible {
+  animation-play-state: paused;
+  background: var(--primary, #e60012);
+  color: var(--on-primary, #ffffff);
+  border-color: #ffffff;
+  transform: translate3d(-2px, -6px, 0) rotate(0deg) scale(1.03);
+  box-shadow: 7px 7px 0 #ffffff;
+}
+
+:root[data-variant="comic"] .suggestions .suggestion-dir {
+  border-radius: 2px;
+  border: 0;
+  background: #ffffff;
+  color: #09090b;
+  font-weight: 800;
+  transform: skewX(-10deg);
+  box-shadow: 2px 2px 0 var(--primary, #e60012);
+}
+
+:root[data-variant="comic"] .suggestions .suggestion-chip:hover .suggestion-dir {
+  background: var(--accent, #ffd60a);
+  color: #09090b;
+  box-shadow: 2px 2px 0 #09090b;
+}
+
+/* === P5R 怪盗团全界面皮肤适配 === */
+:root[data-variant="comic"] #topbar {
+  background: linear-gradient(108deg, var(--bg, #08080a) 0%, #111115 74%, color-mix(in srgb, var(--primary) 13.2%, #090508) 100%);
+  border-bottom: 2px solid var(--primary, #e60012);
+  box-shadow: 0 3px 0 color-mix(in srgb, var(--primary, #e60012) 25%, transparent);
+}
+:root[data-variant="comic"] .breadcrumb .bc-title,
+:root[data-variant="comic"] #topbar .top-pill {
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+:root[data-variant="comic"] #left-sidebar {
+  background:
+    repeating-linear-gradient(-45deg, color-mix(in srgb, var(--primary) 4%, transparent) 0 1px, transparent 1px 16px),
+    #0b0b0e;
+  border-right: 2px solid var(--primary, #e60012);
+}
+:root[data-variant="comic"] #right-sidebar {
+  background:
+    repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.025) 0 1px, transparent 1px 16px),
+    #0b0b0e;
+  border-left: 2px solid var(--primary, #e60012);
+}
+:root[data-variant="comic"] #left-sidebar .new-session,
+:root[data-variant="comic"] .side-action-btn {
+  border: 1.5px solid #fafafa;
+  border-radius: 2px;
+  transform: skewX(-6deg);
+  background: #141418;
+  box-shadow: 3px 3px 0 var(--primary, #e60012);
+  font-weight: 700;
+}
+:root[data-variant="comic"] #left-sidebar .new-session > *,
+:root[data-variant="comic"] .side-action-btn > * {
+  transform: skewX(6deg);
+}
+:root[data-variant="comic"] #left-sidebar .new-session:hover,
+:root[data-variant="comic"] .side-action-btn:hover {
+  background: var(--primary, #e60012);
+  color: var(--on-primary, #ffffff);
+  box-shadow: 4px 4px 0 var(--accent, #ffd60a);
+}
+:root[data-variant="comic"] #left-sidebar .list .row.current {
+  background: var(--primary, #e60012);
+  color: var(--on-primary, #ffffff);
+  border-radius: 2px;
+  box-shadow: 3px 3px 0 #fafafa;
+  transform: skewX(-4deg);
+}
+:root[data-variant="comic"] #left-sidebar .list .row.current > * {
+  transform: skewX(4deg);
+}
+:root[data-variant="comic"] #left-sidebar .list .row.current .title,
+:root[data-variant="comic"] #left-sidebar .list .row.current .meta {
+  color: var(--on-primary, #ffffff);
+}
+:root[data-variant="comic"] .side-section-head,
+:root[data-variant="comic"] .ov-section-title,
+:root[data-variant="comic"] .ov-head {
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+:root[data-variant="comic"] .ov-tool,
+:root[data-variant="comic"] .ov-card,
+:root[data-variant="comic"] .ov-stat,
+:root[data-variant="comic"] .audit-kpi-card {
+  background: #121216;
+  border: 1.5px solid #2e2e36;
+  border-radius: 2px;
+  box-shadow: 3px 3px 0 color-mix(in srgb, var(--primary, #e60012) 55%, transparent);
+}
+:root[data-variant="comic"] .ov-tool:hover,
+:root[data-variant="comic"] .ov-card:hover {
+  border-color: #fafafa;
+  background: #1c1014;
+  box-shadow: 4px 4px 0 var(--primary, #e60012);
+}
+:root[data-variant="comic"] .ov-stat-value,
+:root[data-variant="comic"] .audit-kpi-val {
+  color: var(--accent, #ffd60a);
+  font-weight: 900;
+}
+
+/* 对话头像与名牌 */
+:root[data-variant="comic"] .chat-avatar {
+  border-radius: 2px;
+  border: 2px solid #fafafa;
+  transform: skewX(-6deg) rotate(-1.5deg);
+  box-shadow: 3px 3px 0 var(--primary, #e60012);
+  background: var(--bg, #08080a);
+  overflow: hidden;
+}
+:root[data-variant="comic"] article.user .chat-avatar {
+  border-color: var(--accent, #ffd60a);
+  transform: skewX(6deg) rotate(1.5deg);
+  box-shadow: -3px 3px 0 var(--primary, #e60012);
+}
+:root[data-variant="comic"] .chat-avatar img {
+  transform: scale(1.08);
+}
+:root[data-variant="comic"] article.assistant > .msg-col > header,
+:root[data-variant="comic"] article.user > .msg-col > header {
+  display: inline-block;
+  padding: 2px 10px;
+  margin: 0 6px 6px;
+  border-radius: 1px;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  transform: skewX(-10deg);
+}
+:root[data-variant="comic"] article.assistant > .msg-col > header {
+  background: #fafafa;
+  color: var(--bg, #08080a);
+  box-shadow: 3px 2px 0 var(--primary, #e60012);
+}
+:root[data-variant="comic"] article.user > .msg-col > header {
+  background: var(--accent, #ffd60a);
+  color: var(--bg, #08080a);
+  box-shadow: -3px 2px 0 var(--primary, #e60012);
+}
+
+/* 对话气泡：方案 A — 固定像素斜切角 + 笔直正文（任意高度均不左偏） */
+:root[data-variant="comic"] .bubble-tail {
+  display: none;
+}
+:root[data-variant="comic"] article.assistant .bubble-wrap {
+  filter: drop-shadow(5px 5px 0 var(--primary, #e60012));
+}
+:root[data-variant="comic"] article.assistant .bubble-wrap > .body {
+  background: #0f0f14;
+  color: #fafafa;
+  border: 2px solid #fafafa;
+  border-radius: 0;
+  padding: 13px 18px;
+  position: relative;
+  transform: none;
+  box-shadow: none;
+  clip-path: polygon(
+    0 0,
+    calc(100% - 14px) 0,
+    100% 14px,
+    100% 100%,
+    14px 100%,
+    0 calc(100% - 14px)
+  );
+}
+:root[data-variant="comic"] article.assistant .bubble-wrap::before {
+  content: "";
+  position: absolute;
+  left: -10px;
+  top: 14px;
+  width: 0;
+  height: 0;
+  border-top: 6px solid transparent;
+  border-bottom: 10px solid transparent;
+  border-right: 11px solid #fafafa;
+  pointer-events: none;
+  z-index: 2;
+}
+:root[data-variant="comic"] article.assistant .bubble-wrap::after {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 16px;
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 8px solid transparent;
+  border-right: 8px solid #0f0f14;
+  pointer-events: none;
+  z-index: 3;
+}
+:root[data-variant="comic"] article.assistant .bubble-wrap > .body::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  background: var(--primary, #e60012);
+  pointer-events: none;
+}
+:root[data-variant="comic"] article.user .bubble-wrap {
+  filter: drop-shadow(-5px 5px 0 #fafafa);
+}
+:root[data-variant="comic"] article.user .bubble-wrap > .body {
+  background: var(--primary, #e60012);
+  color: var(--on-primary, #ffffff);
+  border: 2px solid #fafafa;
+  border-radius: 0;
+  padding: 12px 18px;
+  position: relative;
+  transform: none;
+  box-shadow: none;
+  font-weight: 600;
+  clip-path: polygon(
+    14px 0,
+    100% 0,
+    100% calc(100% - 14px),
+    calc(100% - 14px) 100%,
+    0 100%,
+    0 14px
+  );
+}
+:root[data-variant="comic"] article.user .bubble-wrap::before {
+  content: "";
+  position: absolute;
+  right: -10px;
+  top: 14px;
+  width: 0;
+  height: 0;
+  border-top: 6px solid transparent;
+  border-bottom: 10px solid transparent;
+  border-left: 11px solid #fafafa;
+  pointer-events: none;
+  z-index: 2;
+}
+:root[data-variant="comic"] article.user .bubble-wrap::after {
+  content: "";
+  position: absolute;
+  right: -6px;
+  top: 16px;
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 8px solid transparent;
+  border-left: 8px solid var(--primary, #e60012);
+  pointer-events: none;
+  z-index: 3;
+}
+
+/* 底部输入命令框：固定像素切角 + 笔直输入（多行也不斜偏） */
+:root[data-variant="comic"] .composer-box {
+  background: #0d0d12;
+  border: 2px solid #fafafa;
+  border-radius: 0;
+  box-shadow: 5px 5px 0 var(--primary, #e60012);
+  transform: none;
+}
+:root[data-variant="comic"] .composer-box:focus-within {
+  border-color: var(--accent, #ffd60a);
+  box-shadow: 6px 6px 0 var(--primary, #e60012);
+}
+:root[data-variant="comic"] .composer-bar .chip {
+  border-radius: 2px;
+  border: 1px solid #3c3c46;
+  background: #16161c;
+  font-weight: 700;
+}
+:root[data-variant="comic"] .composer-bar .chip:hover {
+  border-color: var(--accent, #ffd60a);
+  color: var(--accent, #ffd60a);
+}
+:root[data-variant="comic"] .send-btn,
+:root[data-variant="comic"] .composer-send,
+:root[data-variant="comic"] button[data-action="send"] {
+  background: var(--primary, #e60012);
+  color: var(--on-primary, #ffffff);
+  border: 1.5px solid #fafafa;
+  border-radius: 2px;
+  box-shadow: 2px 2px 0 #fafafa;
+  transform: skewX(-8deg);
+}
+:root[data-variant="comic"] .send-btn:hover,
+:root[data-variant="comic"] .composer-send:hover,
+:root[data-variant="comic"] button[data-action="send"]:hover {
+  background: var(--accent, #ffd60a);
+  color: var(--bg, #08080a);
+  box-shadow: 3px 3px 0 var(--primary, #e60012);
+}
+:root[data-variant="comic"] .segments {
+  background: #121216;
+  border: 1.5px solid #32323c;
+  border-radius: 2px;
+}
+:root[data-variant="comic"] .segments button.active {
+  background: var(--primary, #e60012);
+  color: var(--on-primary, #ffffff);
+  border-radius: 1px;
+  font-weight: 800;
+}
+:root[data-variant="comic"] .transcript-wrap::-webkit-scrollbar-thumb,
+:root[data-variant="comic"] #left-sidebar ::-webkit-scrollbar-thumb,
+:root[data-variant="comic"] #right-sidebar ::-webkit-scrollbar-thumb {
+  background: var(--primary, #e60012);
+  border-radius: 0;
+}
+
+/* 新建会话页（Welcome）：仪表盘卡片与底部快捷开局选择支同款 P5R 漫画卡 */
+:root[data-variant="comic"] .welcome-card {
+  background: #0d0d12;
+  border: 2px solid #fafafa;
+  border-radius: 2px;
+  box-shadow: 5px 5px 0 var(--primary, #e60012);
+}
+:root[data-variant="comic"] .welcome-starters,
+:root[data-variant="comic"] .starters {
+  gap: 12px;
+}
+:root[data-variant="comic"] .starters button,
+:root[data-variant="comic"] .welcome-starters button {
+  position: relative;
+  background: #0e0e13;
+  color: #fafafa;
+  border: 2px solid #fafafa;
+  border-radius: 2px;
+  padding: 13px 16px 13px 18px;
+  font-weight: 700;
+  text-align: left;
+  box-shadow: 4px 4px 0 var(--primary, #e60012);
+  transform: skewX(-5deg) rotate(var(--p5-tilt, -1deg));
+  transition: transform 180ms cubic-bezier(.22, 1, .36, 1), background 160ms ease, color 160ms ease, box-shadow 160ms ease, border-color 160ms ease;
+}
+:root[data-variant="comic"] .starters button:nth-child(1),
+:root[data-variant="comic"] .welcome-starters button:nth-child(1) { --p5-tilt: -1.4deg; }
+:root[data-variant="comic"] .starters button:nth-child(2),
+:root[data-variant="comic"] .welcome-starters button:nth-child(2) { --p5-tilt: 1.1deg; }
+:root[data-variant="comic"] .starters button:nth-child(3),
+:root[data-variant="comic"] .welcome-starters button:nth-child(3) { --p5-tilt: -0.9deg; }
+:root[data-variant="comic"] .starters button:nth-child(4),
+:root[data-variant="comic"] .welcome-starters button:nth-child(4) { --p5-tilt: 1.3deg; }
+:root[data-variant="comic"] .starters button::before,
+:root[data-variant="comic"] .welcome-starters button::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 5px;
+  background: var(--primary, #e60012);
+  transition: background 160ms ease, width 160ms ease;
+}
+:root[data-variant="comic"] .starters button:hover,
+:root[data-variant="comic"] .welcome-starters button:hover,
+:root[data-variant="comic"] .starters button:focus-visible,
+:root[data-variant="comic"] .welcome-starters button:focus-visible {
+  background: var(--primary, #e60012);
+  color: var(--on-primary, #ffffff);
+  border-color: var(--accent, #ffd60a);
+  box-shadow: 6px 6px 0 var(--accent, #ffd60a);
+  transform: skewX(-5deg) rotate(0deg) translate3d(0, -3px, 0) scale(1.02);
+  z-index: 2;
+}
+:root[data-variant="comic"] .starters button:hover::before,
+:root[data-variant="comic"] .welcome-starters button:hover::before {
+  background: var(--accent, #ffd60a);
+  width: 7px;
+}
+
+:root[data-variant="comic"] .toast {
+  border-radius: 2px;
+  border: 2px solid #ffffff;
+  background: #09090b;
+  color: var(--accent, #ffd60a);
+  font-weight: 700;
+  box-shadow: 5px 5px 0 var(--primary, #e60012);
+}
+
+@media (max-width: 720px) {
+  :root[data-variant="comic"] .suggestions .suggestion-chip {
+    width: 100%;
+    max-width: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-variant="comic"] .suggestions .suggestion-chip {
+    animation: none !important;
+  }
+}
+
+
+/* 审计与环形图 Comic 变体覆盖 */
+:root[data-variant="comic"] .audit-choice-funnel-item {
+  border-color: #fafafa;
+  border-radius: 0;
+}
+:root[data-variant="comic"] .audit-choice-funnel-num {
+  color: var(--accent, #ffd60a);
+}
+
+:root[data-variant="comic"] .donut-center-val {
+  fill: var(--accent, #ffd60a);
+}

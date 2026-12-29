@@ -89,10 +89,11 @@ def test_audit_js_has_three_orthogonal_pillars_and_default_avg_radar() -> None:
     assert 'q.set("session_only", "1")' in audit_js
 
 
-def test_p5r_bubble_uses_fixed_chamfer_without_skewx() -> None:
-    app_css = Path("src/xsgent/web/static/app.css").read_text(encoding="utf-8")
-    idx = app_css.index(':root[data-skin="p5r"] article.assistant .bubble-wrap > .body {')
-    block = app_css[idx : idx + 450]
-    assert "transform: none;" in block
-    assert "clip-path: polygon(" in block
-    assert "skewX(" not in block
+def test_comic_bubbles_use_fixed_chamfer_without_skewx() -> None:
+    comic_css = Path("src/xsgent/web/static/variants/comic.css").read_text(encoding="utf-8")
+    for role in ("assistant", "user"):
+        selector = f':root[data-variant="comic"] article.{role} .bubble-wrap > .body {{'
+        block = comic_css.split(selector, 1)[1].split("}", 1)[0]
+        assert "transform: none;" in block
+        assert "clip-path: polygon(" in block
+        assert "skewX(" not in block

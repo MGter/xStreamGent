@@ -82,6 +82,7 @@ async def handle_hello(hub: Any, client: Client, req: HelloRequest) -> Any:
             static_dir / "index.html",
             *static_dir.glob("*.css"),
             *(static_dir / "js").glob("*.js"),
+            *(static_dir / "variants").glob("*.css"),
         ):
             latest_mtime = max(latest_mtime, path.stat().st_mtime_ns)
     return {
