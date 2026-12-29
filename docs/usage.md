@@ -206,6 +206,7 @@ xsgent web --no-open --host 127.0.0.1 --host 192.168.1.10   # 同时监听本机
 
 - **外观预设**：顶栏主题菜单 →「管理外观预设…」，或「设置头像与角色身份…」→「管理预设…」。导入皮肤 JSON / 预设 ZIP 后手动应用；从图片创建头像组时可多选图片，自动居中裁剪为不超过 256×256 的静态图片。每组最多 128 图，ZIP 最多 16 MiB。用户包可导出、删除，内置包只能导出；内置包导出后请改为新的合法 ID 再导入。同 ID 不自动覆盖。删除当前皮肤回退同明暗模式默认值，已选用户/助手头像独立保存，不随预设包删除。也可直接维护 `XSGENT_HOME/presets/skins/<id>/manifest.json` 或 `XSGENT_HOME/presets/avatars/<id>/`（manifest 和静态 PNG/JPEG/WebP），点「刷新」重新扫描。写入结果未知时先核对目录，不重复提交。格式、安全限制详见 [0041 手册](designs/0041-web-appearance-preset-packs-implementation-PLAN.md)。
 - **多客户端设置**：设置读取和保存携带不透明 revision 与 operationId，跨窗口旧版本保存会显式冲突；独立的非敏感标量改动可以重新核对，重叠字段与密钥修改保留草稿供用户处理，不盲目覆盖。RPC 直接调用 `settings.save` 必须携带读取到的 revision。若返回 `SETTINGS_RECOVERY_REQUIRED`，先停止各客户端写入并核对本机设置，不能删除事务状态文件绕过恢复。可用 `python -c "from xsgent.app.settings_cas import settings_recovery_status; print(settings_recovery_status())"` 本地查看待恢复状态与变更文件名；私有备份可能包含原有密钥，禁止分享。只有完整恢复到原始版本才能安全解除未结算状态；不自动覆盖未知的外部改动。
+- **审计作用域导出**：在审计页打开「作用域审计导出」，按时间窗筛选，明确勾选会话，默认仅统计 / strict。运行脱敏预审后确认下载同一份已验证 ZIP，句柄限时且只使用一次；会话或脱敏规则变化时按界面要求重新预审。全文需要明确选择并确认风险，只含允许的逻辑消息文本，不附原始命令参数、附件和任意原始日志。仅统计档位省略未完成专用白名单的 choices、traces、RSI 和费用字段，并明确覆盖缺失。关键词规则在本机管理，Web 不接受任意正则或替换原文。安全 ZIP 不支持关闭脱敏；绝不承诺完全匿名化。
 - **下载**：目录面板每一行悬停出现下载按钮（目录打成 zip，不含 `.git` 与软链接，上限 20 000 个文件 / 2 GiB）；
   对话里提到的工作区文件（行内代码、相对链接）和读写文件的工具行后面也有；代码块可以存成文件，
   整条回答可以存成 Markdown。`/download [序号|路径]` 三端通用：网页走浏览器，TUI 与行模式走 ZMODEM 的
@@ -271,6 +272,21 @@ xsgent tui --remote user@host:~/proj
 - `xsgent branch --help`、`xsgent worktree --help`、`xsgent audit --help`、`xsgent schedule --help` 查看真实控制面参数。Worktree 应用与恢复会改变工作区，操作前检查差异与目标范围。
 
 详见 [0017 统一分支引擎](designs/0017-unified-branch-engine.md)、[0034 验收与运行时审核](designs/0034-delivery-verification-runtime-audit.md)。
+
+### 工作树异常恢复
+
+`xsgent worktree status <id> --json` 显示写者 phase、generation、run ID 与阻断状态。
+存在未结算写者时不能删除、重开、提交或交付该工作树；心跳超时不是退出证据。
+`xsgent worktree recovery <id> --json` 是只读诊断。仅在返回 `recoverable: true`
+（可证明同一 Linux boot/PID namespace 的原写者在启动前退出，且 HEAD、工作区证据一致）时，
+允许以返回的完整预期事实执行：
+
+```bash
+xsgent worktree recovery <id> --expected-generation <n> --expected-head <sha> --expected-workspace-digest <digest> --json
+```
+
+恢复后重新建立分支运行并重新验证。已启动、取消未结算、远端脱离、旧记录或无法证明退出的写者保持阻断；
+不得手工改写 lease JSON 解锁。Windows/macOS 不假装拥有 Linux 进程身份能力。
 
 ## 权限预设
 

@@ -172,9 +172,9 @@ uv run python evals/run.py --dry-run
 - [0033](docs/designs/0033-cross-platform-implementation-review.md)、[0034](docs/designs/0034-delivery-verification-runtime-audit.md)：平台与交付质量的未关闭边界。
 - [0035 核心职责收敛与渐进重构](docs/designs/0035-core-responsibility-refactor-plan.md)、[0036 安全与沙箱加固](docs/designs/0036-process-environment-and-sandbox-hardening.md)：已部分实施，严格策略主要接线及 Linux 原生验收已通过；兼容/严格语义及首批内部 Git 收口已实施，完整安全边界和核心职责仍待完善。
 - [0037 加固与拆解阶段记录](docs/designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md)：网络状态、内部 Git、首批内核与外围拆解已落地。
-- [0042 稳定化与证据闭环 PLAN](docs/designs/0042-stabilization-and-evidence-closure-PLAN.md)：真实模型评测、Web 并发及 CAS、Core 恢复、视觉和性能验收。
-- [0043 真实运行经济性与审计可信度 PLAN](docs/designs/0043-runtime-economics-and-audit-correctness-PLAN.md)：脱敏审计驱动的 A01–A18 实施路线，修正计量、缩减固定 Schema、长任务止损、可配模型窗口与编排预设及单因素评测；待实施。
-- [0044 审计分层导出与统一脱敏 PLAN](docs/designs/0044-scoped-audit-export-and-redaction-PLAN.md)：限定会话/时间范围、统计白名单、包内一致别名、统一导出与本机规则管理；待实施。
+- [0042 稳定化与证据闭环 PLAN](docs/designs/0042-stabilization-and-evidence-closure-PLAN.md)：真实模型评测、Web 并发及 CAS、Core 恢复、视觉和性能验收；设置 CAS 与受控 Core 恢复已进入生产链路。
+- [0043 真实运行经济性与审计可信度 PLAN](docs/designs/0043-runtime-economics-and-audit-correctness-PLAN.md)：脱敏审计驱动的 A01–A18 实施路线，修正计量、缩减固定 Schema、长任务止损、可配模型窗口与编排预设及单因素评测；窗口、工具递延、进度通知及裁剪统计已接线，编排与真实评测仍待验证。
+- [0044 审计分层导出与统一脱敏 PLAN](docs/designs/0044-scoped-audit-export-and-redaction-PLAN.md)：限定会话/时间范围、统计白名单、包内一致别名、统一导出与本机规则管理；安全作用域导出及 Web 预审下载已接线，统计覆盖仍分阶段补齐。
 - [0038 Core 收敛 PLAN](docs/designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)：证据驱动的核心职责收敛、Web 稳定性与真实模型对照基线。
 - [0044 练习服务退役](docs/decisions/0044-retire-reference-http-service.md)：此前独立的 HTTP/SSE 练习服务及其部署不再随正式 Harness 发行。Web/Desktop 的正式入口不受影响。
 

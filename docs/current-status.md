@@ -6,7 +6,10 @@
 
 [e6b2545 / GitHub Actions 52502613455](https://github.com/MGter/xStreamGent/actions/runs/52502613455) 五项全绿：Linux 2869 passed / 25 skipped（4 collection warnings），Windows 322 passed / 16 skipped，Linux 原生严格 bwrap 1 passed，真实 Chromium 14 passed；Ruff、Pyright（0 errors）、JS 55 项、局部 checkJs、协议生成及 eval fake/dry-run 均通过。实际 wheel 安装态验证见 41-E/F 记录。**不代表真实模型评测或 Windows Desktop 实机安装已完成。**
 
-下一阶段以 [0042 合并版 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md) 为执行索引：真实模型 E1（12 次试点 + 48 次续跑；待作者授权及评测器暂停/恢复门禁）、W2 剩余竞态和跨客户端设置 CAS、Core 写者/崩溃/交付恢复、七套皮肤视觉基线和性能实测。新增 [0043 真实运行经济性与审计可信度 PLAN](designs/0043-runtime-economics-and-audit-correctness-PLAN.md)（待实施）：先校准裁剪、验证和费用口径，再试验 Schema/读取/辅助链路减法。仅发布脱敏汇总及合成验收设计，未引入生产代码修改，不改变 E1 冻结与预算。以下旧记录保留各自历史证据，不将当时待实施项误作当前缺口。
+当前增量以 [0042–0044 集成审查](research/0042-0044-integration-review.md) 为入口。已接入跨客户端设置 CAS、分支写者租约/交付版本校验及可证明的启动前恢复、256K 用户窗口上限与可配比例、工具递延与阶段进度、统计白名单和 Web 作用域导出预审下载。仅在证明启动前本地写者已不存在且快照一致时允许恢复；未知/运行中的写者继续阻断交付。设置多文件发生部分写入时保留私有备份并拒绝覆盖，不承诺自动回滚。审计全文不是绝对匿名化，尚无专用白名单的统计分区显式省略。
+
+下一阶段仍按 [0042 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)、[0043 PLAN](designs/0043-runtime-economics-and-audit-correctness-PLAN.md) 与 [0044 PLAN](designs/0044-scoped-audit-export-and-redaction-PLAN.md) 逐项验收：真实模型 E1（12 次试点 + 48 次续跑，待模型及预算授权）、剩余浏览器竞态、真实跨平台/远端恢复、外观截图和性能基线、角色编排和真实 ROI、审计专用统计白名单。历史数据和合成回归不能替代实际模型实测。
+
 
 ## 历史基准（0038 首批，03c4a79）
 
@@ -154,8 +157,8 @@ token 与 comic 迁移、41-D/E/F 导入导出删除、分发与安全事务仍�
 - 近期实现/审核：0033 [平台适配](designs/0033-cross-platform-implementation-review.md)、0034 [交付与运行时](designs/0034-delivery-verification-runtime-audit.md)（看 §15 整改记录，不把早期探针当现状）；0035 [核心职责重构](designs/0035-core-responsibility-refactor-plan.md)、0036 [安全边界](designs/0036-process-environment-and-sandbox-hardening.md)（看当前实施补记）。
 - 阶段记录：[0037 PLAN](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md)，首批网络/Git、PR2/PR3 已实施，其余边界保留。
 - 当前收尾执行计划：[0042 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，集中列出当前尚未闭环项目、PR 顺序及验收。
-- 运行效率补充计划：[0043 PLAN](designs/0043-runtime-economics-and-audit-correctness-PLAN.md)，计量校准、工具暴露、辅助开销、模型画像/可选编排、256K 新增模型默认与按比例压缩（设计目标）及真实评测；待实施，不含真实日志。
-- 审计数据分享安全：[0044 PLAN](designs/0044-scoped-audit-export-and-redaction-PLAN.md)，规范选中会话/时间窗、统计及全文边界、统一脱敏与规则 CAS；待实施。
+- 运行效率补充计划：[0043 PLAN](designs/0043-runtime-economics-and-audit-correctness-PLAN.md)，计量校准、工具暴露、辅助开销、模型画像/可选编排、256K 默认与按比例压缩已接入配置/请求链，真实 ROI 与编排预设仍待验收，不含真实日志。
+- 审计数据分享安全：[0044 PLAN](designs/0044-scoped-audit-export-and-redaction-PLAN.md)，规范选中会话/时间窗、统计及全文边界、统一脱敏与规则 CAS 已接入；余项见集成审查。
 - 历史实施计划：[0038 PLAN](designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)，核心构造与事务收敛、Web 状态和真实 E2E、真实模型证据，关键安全边界持续保持。其他平台 strict 暂缓专项。
 - 历史脉络：[需求台账](requirements.md)、`decisions/`、`research/`、较早设计稿。历史完成状态指该时点的实现，不自动证明当前全部系统组合均通过，也不应照搬已退役的命令。
 
