@@ -261,11 +261,12 @@ def test_stop_stale_web_processes_sigterm_then_clean_exit(
 ) -> None:
     """优先发送 SIGTERM；进程在超时内退出时不发 SIGKILL，并清理对应 PID 文件。"""
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    fake_pid = os.getpid() + 10_001
     pid_path = server._pid_file_path(5080)
     pid_path.parent.mkdir(parents=True, exist_ok=True)
-    pid_path.write_text(json.dumps({"pid": 3001, "port": 5080}), "utf-8")
+    pid_path.write_text(json.dumps({"pid": fake_pid, "port": 5080}), "utf-8")
 
-    alive = {3001}
+    alive = {fake_pid}
     sent: list[tuple[int, int]] = []
 
     def fake_kill(pid: int, sig: int) -> None:
@@ -278,11 +279,11 @@ def test_stop_stale_web_processes_sigterm_then_clean_exit(
     monkeypatch.setattr(server.time, "sleep", lambda _s: None)
 
     stopped = server.stop_stale_web_processes(
-        5080, timeout=1.0, pids=[os.getpid(), -1, 0, 3001, 3002]
+        5080, timeout=1.0, pids=[os.getpid(), -1, 0, fake_pid, fake_pid + 1]
     )
 
-    assert stopped == [3001]
-    assert sent == [(3001, signal.SIGTERM)]
+    assert stopped == [fake_pid]
+    assert sent == [(fake_pid, signal.SIGTERM)]
     assert not pid_path.exists()
 
 
@@ -291,11 +292,12 @@ def test_stop_stale_web_processes_escalates_to_sigkill_on_timeout(
 ) -> None:
     """SIGTERM 超时后仍存活的进程必须升级为 SIGKILL。"""
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    fake_pid = os.getpid() + 10_001
     pid_path = server._pid_file_path(5080)
     pid_path.parent.mkdir(parents=True, exist_ok=True)
-    pid_path.write_text(json.dumps({"pid": 4001, "port": 5080}), "utf-8")
+    pid_path.write_text(json.dumps({"pid": fake_pid, "port": 5080}), "utf-8")
 
-    alive = {4001}
+    alive = {fake_pid}
     sent: list[tuple[int, int]] = []
     kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
     clock = [0.0]
@@ -313,10 +315,10 @@ def test_stop_stale_web_processes_escalates_to_sigkill_on_timeout(
     monkeypatch.setattr(server.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(server.time, "sleep", fake_sleep)
 
-    stopped = server.stop_stale_web_processes(5080, timeout=0.2, pids=[4001])
+    stopped = server.stop_stale_web_processes(5080, timeout=0.2, pids=[fake_pid])
 
-    assert stopped == [4001]
-    assert sent == [(4001, signal.SIGTERM), (4001, kill_sig)]
+    assert stopped == [fake_pid]
+    assert sent == [(fake_pid, signal.SIGTERM), (fake_pid, kill_sig)]
     assert not pid_path.exists()
 
 
@@ -324,13 +326,14 @@ def test_stop_stale_web_processes_handles_race_process_lookup_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """发送 SIGTERM 时进程恰好已退出（ProcessLookupError）应安全跳过。"""
-    monkeypatch.setattr(server, "_pid_alive", lambda pid: pid == 5001)
+    fake_pid = os.getpid() + 10_001
+    monkeypatch.setattr(server, "_pid_alive", lambda pid: pid == fake_pid)
 
     def fake_kill(_pid: int, _sig: int) -> None:
         raise ProcessLookupError
 
     monkeypatch.setattr(server.os, "kill", fake_kill)
-    assert server.stop_stale_web_processes(5080, pids=[5001]) == []
+    assert server.stop_stale_web_processes(5080, pids=[fake_pid]) == []
 
 
 # ---- _bind_listeners / serve(replace_existing=...) ---------------------------------
