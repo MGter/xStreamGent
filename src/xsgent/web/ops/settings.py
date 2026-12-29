@@ -457,15 +457,16 @@ async def _settings_save(hub: Any, req: SettingsSaveRequest) -> Any:
         "judge_model": text_arg(args, "judgeModel"),
         "user_name": text_arg(args, "userName"),
         "agent_name": text_arg(args, "agentName"),
-        "suggest_next": bool(args.get("suggestNext")),
-        "suggest_count": args.get("suggestCount", hub.settings.suggest_count),
-        "experts": args.get("experts", []),
-        "hooks": args.get("hooks", []),
+        "suggest_next": bool(args["suggestNext"]) if "suggestNext" in args else None,
+        "experts": args.get("experts"),
+        "hooks": args.get("hooks"),
         "keys": args.get("keys"),
-        "disabled_skills": args.get("disabledSkills", []),
-        "soul": text_arg(args, "soul"),
-        "user_profile": text_arg(args, "userProfile"),
+        "disabled_skills": args.get("disabledSkills"),
+        "soul": text_arg(args, "soul") if "soul" in args else None,
+        "user_profile": text_arg(args, "userProfile") if "userProfile" in args else None,
     }
+    if "suggestCount" in args:
+        request_kwargs["suggest_count"] = args["suggestCount"]
     if "api" in args:
         request_kwargs["api"] = args["api"]
     if "reasoningEffort" in args:

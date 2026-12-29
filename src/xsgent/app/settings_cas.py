@@ -127,6 +127,8 @@ def _load_or_init_state_unlocked(state_path: Path, *, allow_create: bool) -> dic
         except (OSError, ValueError, TypeError):
             pass
         raise SettingsRecoveryRequired("设置事务状态损坏，需人工核查，禁止继续写入")
+    if (state_path.parent / _CAS_BACKUP_FILENAME).exists():
+        raise SettingsRecoveryRequired("存在恢复备份但事务状态缺失，请人工核查")
     state = {
         "generation": 0,
         "hmac_secret": secrets.token_hex(32),
