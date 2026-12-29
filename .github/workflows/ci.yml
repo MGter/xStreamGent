@@ -109,8 +109,28 @@ jobs:
             tests/test_named_keys.py `
             tests/test_model_catalog.py `
             tests/test_pytest_workflow_hygiene.py `
+            tests/test_38_x1_ipc_diagnostics.py `
+            tests/test_38_a1_agent_runtime_inversion.py `
+            tests/test_agent_runtime.py::test_session_ipc_roundtrip `
+            tests/test_agent_runtime.py::test_session_ipc_wraps_handler_errors `
             --junitxml=pytest-windows-results.xml
       - name: Annotate failed tests
         if: failure()
         continue-on-error: true
         run: uv run python scripts/ci_pytest_annotations.py pytest-windows-results.xml
+
+  web-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Sync dependencies
+        run: uv sync --frozen --dev --extra web
+      - name: Install Playwright Chromium
+        run: uv run --with playwright==1.52.0 playwright install chromium --with-deps
+      - name: Web browser E2E smoke
+        env:
+          XSGENT_E2E_REQUIRE: "1"
+        run: uv run --with playwright==1.52.0 pytest -q tests/test_web_e2e_playwright.py

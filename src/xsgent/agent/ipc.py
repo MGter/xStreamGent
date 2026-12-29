@@ -117,6 +117,50 @@ def _encode_json(payload: dict[str, Any]) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
+# Only protocol names known to the control plane may appear in diagnostics.
+# Unknown op is untrusted JSON and can itself contain credentials or line breaks.
+_LOGGED_IPC_OPS = frozenset(
+    {
+        "branch.list",
+        "branch.status",
+        "branch.logs",
+        "branch.signals",
+        "branch.graph",
+        "branch.send",
+        "branch.wait",
+        "branch.stop",
+        "agent.list",
+        "agent.status",
+        "agent.logs",
+        "agent.send",
+        "agent.wait",
+        "agent.stop",
+        "<parse>",
+    }
+)
+
+
+def _diagnostic_op(op: str) -> str:
+    return op if op in _LOGGED_IPC_OPS else ("<unknown>" if op else "-")
+
+
+def _encode_response_safe(
+    payload: dict[str, Any], *, op: str, transport: str, req_id: str
+) -> bytes:
+    """安全序列化响应；遇到不可序列化对象时记录最小诊断并回退为 INTERNAL_ERROR 信封。"""
+    try:
+        return _encode_json(payload)
+    except (TypeError, ValueError) as exc:
+        _log.warning(
+            "会话 IPC 响应序列化失败 transport=%s req_id=%s op=%s err=%s",
+            transport,
+            req_id,
+            _diagnostic_op(op),
+            type(exc).__name__,
+        )
+        return _encode_json(_error_response(f"响应序列化失败：{type(exc).__name__}"))
+
+
 def _parse_request(raw: bytes) -> tuple[str, dict[str, Any]] | dict[str, Any]:
     """解析 JSON 请求体；格式不合规时直接返回 ``INTERNAL_ERROR`` 信封。"""
     try:
@@ -150,12 +194,26 @@ class SessionIpcServer:
         self._pipe_lock = threading.Lock()
         self._pipe_futures: set[concurrent.futures.Future[dict[str, Any]]] = set()
 
-    async def _invoke(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
+    async def _invoke(
+        self,
+        op: str,
+        args: dict[str, Any],
+        *,
+        req_id: str = "",
+        transport: str = "",
+    ) -> dict[str, Any]:
         try:
             return await self._handler(op, args)
         except BranchControlError as exc:
             return exc.to_envelope()
         except Exception as exc:
+            _log.warning(
+                "会话 IPC 处理器异常 transport=%s req_id=%s op=%s err=%s",
+                transport or self._transport,
+                req_id or "-",
+                _diagnostic_op(op),
+                type(exc).__name__,
+            )
             return _error_response(str(exc))
 
     async def start(self) -> None:
@@ -285,6 +343,9 @@ class SessionIpcServer:
     ) -> None:
         """按“一连接一请求”处理单个命名管道连接，载荷为 UTF-8 JSON 字节帧。"""
         future: concurrent.futures.Future[dict[str, Any]] | None = None
+        req_id = secrets.token_hex(4)
+        op = ""
+        response_started = False
         try:
             if stop.is_set() or not conn.poll(_PIPE_READ_TIMEOUT):
                 return
@@ -292,10 +353,16 @@ class SessionIpcServer:
             parsed = _parse_request(raw)
             if isinstance(parsed, dict):
                 if not stop.is_set():
-                    conn.send_bytes(_encode_json(parsed))
+                    wire = _encode_response_safe(
+                        parsed, op="<parse>", transport="pipe", req_id=req_id
+                    )
+                    response_started = True
+                    conn.send_bytes(wire)
                 return
             op, args = parsed
-            future = asyncio.run_coroutine_threadsafe(self._invoke(op, args), loop)
+            future = asyncio.run_coroutine_threadsafe(
+                self._invoke(op, args, req_id=req_id, transport="pipe"), loop
+            )
             with self._pipe_lock:
                 if stop.is_set():
                     future.cancel()
@@ -303,13 +370,28 @@ class SessionIpcServer:
                 self._pipe_futures.add(future)
             resp = future.result()
             if not stop.is_set():
-                conn.send_bytes(_encode_json(resp))
-        except (concurrent.futures.CancelledError, EOFError, OSError):
-            pass
+                wire = _encode_response_safe(resp, op=op, transport="pipe", req_id=req_id)
+                response_started = True
+                conn.send_bytes(wire)
+        except (concurrent.futures.CancelledError, EOFError, OSError) as exc:
+            _log.debug(
+                "会话 IPC 管道连接正常结束或断开 req_id=%s op=%s err=%s",
+                req_id,
+                _diagnostic_op(op),
+                type(exc).__name__,
+            )
         except Exception as exc:
-            if not stop.is_set():
+            _log.warning(
+                "会话 IPC 管道处理异常 transport=pipe req_id=%s op=%s err=%s",
+                req_id,
+                _diagnostic_op(op),
+                type(exc).__name__,
+            )
+            if not stop.is_set() and not response_started:
                 with contextlib.suppress(Exception):
-                    conn.send_bytes(_encode_json(_error_response(str(exc))))
+                    conn.send_bytes(
+                        _encode_json(_error_response(f"IPC 处理失败：{type(exc).__name__}"))
+                    )
         finally:
             if future is not None:
                 with self._pipe_lock:
@@ -320,6 +402,9 @@ class SessionIpcServer:
     async def _serve_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        req_id = secrets.token_hex(4)
+        op = ""
+        response_started = False
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=15.0)
             if not raw:
@@ -327,13 +412,34 @@ class SessionIpcServer:
             parsed = _parse_request(raw)
             if isinstance(parsed, dict):
                 resp = parsed
+                op = "<parse>"
             else:
                 op, args = parsed
-                resp = await self._invoke(op, args)
-            writer.write(_encode_json(resp) + b"\n")
+                resp = await self._invoke(op, args, req_id=req_id, transport="unix")
+            wire = _encode_response_safe(resp, op=op, transport="unix", req_id=req_id)
+            response_started = True
+            writer.write(wire + b"\n")
             await writer.drain()
-        except Exception:
-            pass
+        except (TimeoutError, ConnectionError, EOFError, OSError) as exc:
+            _log.debug(
+                "会话 IPC 客户端连接结束或超时 transport=unix req_id=%s op=%s err=%s",
+                req_id,
+                _diagnostic_op(op),
+                type(exc).__name__,
+            )
+        except Exception as exc:
+            _log.warning(
+                "会话 IPC 服务端处理异常 transport=unix req_id=%s op=%s err=%s",
+                req_id,
+                _diagnostic_op(op),
+                type(exc).__name__,
+            )
+            if not response_started:
+                with contextlib.suppress(Exception):
+                    writer.write(
+                        _encode_json(_error_response(f"IPC 处理失败：{type(exc).__name__}")) + b"\n"
+                    )
+                    await writer.drain()
         finally:
             writer.close()
             with contextlib.suppress(Exception):

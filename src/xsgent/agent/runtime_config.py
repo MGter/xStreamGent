@@ -2,7 +2,8 @@
 
 将 87 个散落的关键字参数与 BranchEngine 的 23 个参数收敛为内聚、不可变的
 dataclass 边界对象，由 ``Agent.from_runtime(...)`` 与 ``BranchEngine.from_runtime(...)``
-作为唯一强类型生产装配入口，原 ``__init__`` 保持向后兼容转发。
+作为唯一强类型生产装配入口；Agent 直接进入 typed 初始化，原 ``__init__``
+单向归一化，BranchEngine 仍待 0038 A3 收敛。
 """
 
 from __future__ import annotations
@@ -55,7 +56,13 @@ if TYPE_CHECKING:
     from xsgent.agent.branch import BranchEngine, BranchHandle, BranchRunner
     from xsgent.agent.branch.engine import RouterHook
     from xsgent.agent.instruction_cleaning import InstructionCleaning
-    from xsgent.agent.loop import ModelPool, OnStepStart, OnStepUpdate, OnStepUsage
+    from xsgent.agent.loop import (
+        ModelPool,
+        OnStepStart,
+        OnStepUpdate,
+        OnStepUsage,
+        OnToolCall,
+    )
     from xsgent.agent.session import Session
     from xsgent.agent.tools import ToolRegistry
     from xsgent.agent.worktrees import WorktreeStore
@@ -154,7 +161,7 @@ class AgentDependencies:
     llm_effort_factory: Callable[[str, str | None], LLM] | None = None
     effort_resolver: Callable[[str | None, str | None], tuple[str | None, str | None]] | None = None
     live_effort_getter: Callable[[Session], tuple[str | None, str | None]] | None = None
-    context_budget_for: Callable[[str], int] | None = None
+    context_budget_for: Callable[[str | None], int] | None = None
 
     def __post_init__(self) -> None:
         if self.llm is None:
@@ -171,7 +178,7 @@ class AgentCallbacks:
 
     on_text: Callable[[str], None] | None = None
     on_reasoning: Callable[[str], None] | None = None
-    on_tool_call: Callable[[str, str], None] | None = None
+    on_tool_call: OnToolCall | None = None
     on_tool_result: Callable[[ToolCall, str], None] | None = None
     on_usage: Callable[[TokenUsage, TokenUsage], None] | None = None
     on_notice: Callable[[str], None] | None = None

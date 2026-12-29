@@ -1170,17 +1170,249 @@ class Agent:
         callbacks: AgentCallbacks | None = None,
         branch_context: BranchContext | None = None,
     ) -> Agent:
-        """0035 PR1 canonical 工厂：用强类型依赖、静态选项、回调与分支上下文构造 Agent。"""
-        from xsgent.agent.runtime_config import AgentOptions, agent_kwargs_from_runtime
+        """0038 A1 canonical 工厂：直接走强类型内部初始化，不再经由 88 参 kwargs 转发。"""
+        from xsgent.agent.runtime_config import AgentCallbacks, AgentOptions, BranchContext
 
-        opts = options if options is not None else AgentOptions()
-        kwargs = agent_kwargs_from_runtime(
+        inst = cls.__new__(cls)
+        inst._init_from_runtime(
             deps=deps,
-            options=opts,
-            callbacks=callbacks,
-            branch_context=branch_context,
+            options=options if options is not None else AgentOptions(),
+            callbacks=callbacks if callbacks is not None else AgentCallbacks(),
+            branch_context=branch_context if branch_context is not None else BranchContext(),
         )
-        return cls(**kwargs)
+        return inst
+
+    def _init_from_runtime(
+        self,
+        *,
+        deps: AgentDependencies,
+        options: AgentOptions,
+        callbacks: AgentCallbacks,
+        branch_context: BranchContext,
+    ) -> None:
+        """Agent 唯一权威内部初始化体：直接消费强类型值对象。"""
+        limits = options.limits
+        ctx = options.context
+        br = options.branch
+        cb = callbacks
+        bc = branch_context
+
+        llm = deps.llm
+        registry = deps.registry
+        approval_service = deps.approval_service
+
+        if limits.goal_max_rounds <= 0:
+            raise ValueError("goal_max_rounds 必须大于 0")
+        if limits.max_parallel_tools < 1:
+            raise ValueError("max_parallel_tools 必须是正整数")
+        if limits.structured_max_attempts < 1:
+            raise ValueError("structured_max_attempts 必须是正整数")
+
+        self._llm = llm
+        self._registry = registry
+        self._approval = approval_service
+        self._auto_review = deps.auto_review
+        self._ask = deps.ask_service
+        self._asks_in_turn = 0  # 本回合已发起的提问次数（上限 MAX_ASKS_PER_TURN）
+        self._max_turns = limits.max_turns
+        self._max_budget_usd = limits.max_budget_usd
+        self._model_price = limits.model_price
+        self._turns_used = 0
+        self._turn_cost_usd = 0.0
+        from xsgent.agent.branch.shared_reads import SharedReadRegistry
+
+        self._shared_reads = SharedReadRegistry()
+        self._subagent_max_turns = br.branch_max_turns
+        self._max_context_tokens = ctx.max_context_tokens
+        self._compact_keep_tokens = ctx.compact_keep_tokens
+        self._auto_compact = ctx.auto_compact
+        self._compact_llm = deps.compact_llm if deps.compact_llm is not None else llm
+        self._context_budget_for = deps.context_budget_for
+        self._judge_llm = deps.judge_llm if deps.judge_llm is not None else llm
+        self._instruction_cleaning = deps.instruction_cleaning
+        self._cleaning_llm = deps.cleaning_llm if deps.cleaning_llm is not None else llm
+        self._web_digest_llm = deps.web_digest_llm if deps.web_digest_llm is not None else llm
+        self._web_digest_model = deps.web_digest_model
+        self._supports_vision = ctx.supports_vision
+        self._goal_max_rounds = limits.goal_max_rounds
+
+        self._max_branch_depth = br.max_branch_depth
+        self._max_active_branches = br.max_active_branches
+        self._max_idle_branches = br.max_idle_branches
+        self._branch_timeout_seconds = float(
+            br.branch_timeout_seconds
+            if br.branch_timeout_seconds is not None
+            else DEFAULT_SUBAGENT_TIMEOUT_SECONDS
+        )
+        self._subagent_model = br.branch_model
+        self._subagent_reasoning_effort = br.branch_reasoning_effort
+        self._subagent_inherit_mcp = br.branch_inherit_mcp
+        self._branch_default_context: ContextMode = br.branch_default_context
+        self._branch_router_enabled = br.branch_router_enabled
+        self._branch_router_model = br.branch_router_model
+        self._branch_router_effort = br.branch_router_effort
+        self._branch_max_active_routers = br.branch_max_active_routers
+        self._branch_router_debounce_ms = br.branch_router_debounce_ms
+        self._branch_prune_policy: PrunePolicy = br.branch_prune_policy
+        self._branch_verifier_timeout_seconds = float(br.branch_verifier_timeout_seconds)
+        self._branch_verifier_max_turns = br.branch_verifier_max_turns
+        effective_token_limit = (
+            br.branch_verifier_token_limit
+            if br.branch_verifier_token_limit is not None
+            else DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT
+        )
+        self._branch_verifier_token_limit: int | None = (
+            effective_token_limit if effective_token_limit > 0 else None
+        )
+        self._branch_require_review_items = br.branch_require_review_items
+        self._policy = options.policy if options.policy is not None else RuntimePolicy()
+        self._registry.context = replace(
+            self._registry.context,
+            read_budget_mode=self._policy.mode("read_budget_mode"),
+        )
+        self._worktree_post_apply_cmd = options.worktree_post_apply_cmd
+        self._branch_engine: BranchEngine | None = bc.branch_engine
+        self._owns_branch_engine = bc.branch_engine is None
+        self._branch_id = bc.branch_id
+        self._context_soft_limit = ctx.context_soft_limit
+        self._branch_role_kind: RoleKind = bc.branch_role_kind
+        self._last_system_prompt = ""
+        self._worktree_store = WorktreeStore(registry.root)
+        self._ipc_server: Any = None
+        self._agent_label = options.agent_label
+        self._model = options.model
+        self._reasoning_effort = options.reasoning_effort
+        self._effort_resolver = deps.effort_resolver
+        self._live_effort_getter = deps.live_effort_getter
+        self._on_effort_changed = cb.on_effort_changed
+        self._max_parallel_tools = limits.max_parallel_tools
+        self._defer_builtin_tools = options.defer_builtin_tools
+        self._defer_tool_groups = tuple(options.defer_tool_groups)
+        self._permission_rules = tuple(options.permission_rules)
+        self._security = SecurityGate(
+            approval_service=approval_service,
+            permission_rules=self._permission_rules,
+            workspace_root=registry.root,
+            additional_writable_roots=registry.additional_roots,
+            readonly_roots=registry.readonly_roots,
+        )
+        self._output_schema = (
+            dict(limits.output_schema) if limits.output_schema is not None else None
+        )
+        self._structured_max_attempts = limits.structured_max_attempts
+        self._extra_prompt_notes = tuple(ctx.extra_prompt_notes)
+        self._mcp_prompt_notes: dict[str, str] = (
+            dict(ctx.mcp_prompt_notes) if ctx.mcp_prompt_notes else {}
+        )
+        self._take_interjections = cb.take_interjections
+        self._buffered_interjections: list[str | InboxEnvelope] = []
+        self._hard_steer_event = bc.hard_steer_event
+        self._web_async: Any | None = None
+        self._web_env_seq = 0
+        self._active_request_id = ""
+        self._on_envelope_injected = cb.on_envelope_injected
+        self._on_step_action = cb.on_step_action
+        self._checkpoints = options.checkpoints
+        self._features = deps.features if deps.features is not None else AgentFeatures()
+        # 模块化内核组件（遵循 docs/architecture/kernel-contract.md）：
+        self._workspace = WorkspaceState(
+            root=registry.root, remote=registry.remote, tracker=registry.files
+        )
+        self._tool_runtime = ToolRuntime(workspace=self._workspace, security=self._security)
+        self._context_pipeline = ContextPipeline(rolling_keep_recent_tools=6)
+        self._budget = BudgetController()
+        if deps.model_pool is not None:
+            self._model_pool: ModelPool | None = deps.model_pool
+            self._owns_model_pool = False
+        elif deps.llm_effort_factory is not None or deps.llm_factory is not None:
+            self._model_pool = ModelPool(
+                deps.llm_factory,
+                default_model=options.model,
+                default_llm=llm,
+                default_effort=options.reasoning_effort,
+                effort_factory=deps.llm_effort_factory,
+            )
+            self._owns_model_pool = True
+        else:
+            self._model_pool = None
+            self._owns_model_pool = False
+
+        on_status = cb.on_status if cb.on_status is not None else _ignore_status
+        self._on_text: OnText = cb.on_text if cb.on_text is not None else _ignore_text
+        self._on_reasoning: OnReasoning = (
+            cb.on_reasoning if cb.on_reasoning is not None else _ignore_reasoning
+        )
+        self._on_tool_call: OnToolCall = (
+            cb.on_tool_call if cb.on_tool_call is not None else _ignore_tool_call
+        )
+        self._on_tool_result: OnToolResult = (
+            cb.on_tool_result if cb.on_tool_result is not None else _ignore_tool_result
+        )
+        self._on_usage: OnUsage = cb.on_usage if cb.on_usage is not None else _ignore_usage
+        self._on_notice: OnNotice = cb.on_notice if cb.on_notice is not None else _ignore_notice
+        self._on_status: OnStatus = on_status
+        self._last_status: tuple[StatusPhase, str] | None = None
+        self._last_call_timings: dict[str, int | None] = {}
+        self._last_finish_reason: str | None = None
+        self._last_activity: tuple[StatusActivity, str] | None = None
+        # 未显式传活动/每步回调时，自动探测绑定在 on_status 上的渲染器宿主对象
+        # （如 TerminalRenderer：实现 activity/step_start/step_update/step_usage）
+        renderer_host = getattr(on_status, "__self__", None)
+        bound_activity = _bind_activity(renderer_host) if renderer_host is not None else None
+        bound_start = _bind_step_start(renderer_host) if renderer_host is not None else None
+        bound_update = _bind_step_update(renderer_host) if renderer_host is not None else None
+        bound_usage = _bind_step_usage(renderer_host) if renderer_host is not None else None
+        self._on_activity: OnActivity = (
+            cb.on_activity if cb.on_activity is not None else (bound_activity or _ignore_activity)
+        )
+        self._on_step_start: OnStepStart = (
+            cb.on_step_start
+            if cb.on_step_start is not None
+            else (bound_start or _ignore_step_start)
+        )
+        self._on_step_update: OnStepUpdate = (
+            cb.on_step_update
+            if cb.on_step_update is not None
+            else (bound_update or _ignore_step_update)
+        )
+        self._on_step_usage: OnStepUsage = (
+            cb.on_step_usage
+            if cb.on_step_usage is not None
+            else (bound_usage or _ignore_step_usage)
+        )
+        self._on_schedules_changed = cb.on_schedules_changed
+        self._visible_registry = registry
+        # 设计 0010 遥测状态（仅内存，单回合结束后落盘 turn/completed）
+        self._turn_seq = 0
+        self._active_turn: TurnAccumulator | None = None
+        self._current_step = 0
+        self._turn_start_step = 0
+        self._spawn_batches: dict[str, str] = {}
+        self._last_context_sig: tuple[str, str] | None = None
+        self._turn_context_sig: tuple[str, str] | None = None
+        self._last_turn_summary: dict[str, Any] | None = None
+        self._last_goal_masked_failure: str | None = None
+        # 工具 Schema 序列化与哈希缓存（按 tools 集合版本复用）
+        self._tools_cache_key: tuple[Any, ...] | None = None
+        self._worktrees_exposed: bool = False
+        self._cached_tools_list: list[ChatCompletionToolParam] | None = None
+        self._cached_tools_json: str = ""
+        self._cached_tools_hash: str = ""
+        self._cached_tools_tokens: int = 0
+        # 设计 0013 遥测状态（仅内存）
+        self._last_llm_done_mono: dict[str, float] = {}
+        self._pending_discovery: dict[str, dict[str, Any]] = {}
+        self._turn_did_edit = False
+        # 设计 0030：分支 run 追踪与取消归因（仅内存）
+        self._cancel_trace: RunTrace | None = None
+        self._branch_run_id: str | None = None
+        self._cancel_reason: str | None = None
+        self._cancel_source: str | None = None
+        self._remaining_budget_provider: Callable[[], float | None] | None = None
+        self._file_hints = FileHintProjector()
+        self._turn_edited_paths: list[str] = []
+        self._last_edit_at: float | None = None
+        self._last_verify_at: float | None = None
 
     def __init__(
         self,
@@ -1274,40 +1506,18 @@ class Agent:
         on_step_usage: OnStepUsage | None = None,  # 模型调用结束：真实用量与本步耗时
         on_schedules_changed: Callable[[], None] | None = None,  # schedule 工具变更后即时通知
     ) -> None:
-        # 开头的 * 表示后面的参数都必须按名字传（如 Agent(llm=..., registry=...)）
-        self._llm = llm
-        self._registry = registry
-        self._approval = approval_service
-        self._auto_review = auto_review
-        self._ask = ask_service
-        self._asks_in_turn = 0  # 本回合已发起的提问次数（上限 MAX_ASKS_PER_TURN）
-        self._max_turns = max_turns
-        self._max_budget_usd = max_budget_usd
-        self._model_price = model_price
-        self._turns_used = 0
-        self._turn_cost_usd = 0.0
-        from xsgent.agent.branch.shared_reads import SharedReadRegistry
-
-        self._shared_reads = SharedReadRegistry()
-        self._subagent_max_turns = (
-            branch_max_turns if branch_max_turns is not None else subagent_max_turns
+        """旧关键字构造兼容层：单向归一化为强类型对象后委托给 ``_init_from_runtime``。"""
+        from xsgent.agent.runtime_config import (
+            AgentCallbacks,
+            AgentDependencies,
+            AgentOptions,
+            BranchContext,
+            BranchOptions,
+            ContextOptions,
+            TurnLimits,
         )
-        self._max_context_tokens = max_context_tokens
-        self._compact_keep_tokens = compact_keep_tokens
-        self._auto_compact = auto_compact
-        self._compact_llm = compact_llm if compact_llm is not None else llm
-        self._context_budget_for = context_budget_for
-        self._judge_llm = judge_llm if judge_llm is not None else llm
-        self._instruction_cleaning = instruction_cleaning
-        self._cleaning_llm = cleaning_llm if cleaning_llm is not None else llm
-        self._web_digest_llm = web_digest_llm if web_digest_llm is not None else llm
-        self._web_digest_model = web_digest_model
-        self._supports_vision = supports_vision
-        if goal_max_rounds <= 0:
-            raise ValueError("goal_max_rounds 必须大于 0")
-        self._goal_max_rounds = goal_max_rounds
-        # 统一分支引擎参数（兼容旧 subagent_* 别名，避免未迁移调用方报错）
-        self._max_branch_depth = (
+
+        resolved_branch_depth = (
             max_branch_depth
             if max_branch_depth is not None
             else (
@@ -1316,7 +1526,7 @@ class Agent:
                 else max(DEFAULT_MAX_BRANCH_DEPTH, DEFAULT_MAX_SUBAGENT_DEPTH)
             )
         )
-        self._max_active_branches = (
+        resolved_active_branches = (
             max_active_branches
             if max_active_branches is not None
             else (
@@ -1325,8 +1535,7 @@ class Agent:
                 else max(DEFAULT_MAX_ACTIVE_BRANCHES, DEFAULT_MAX_ACTIVE_SUBAGENTS)
             )
         )
-        self._max_idle_branches = max_idle_branches
-        self._branch_timeout_seconds = float(
+        resolved_timeout = float(
             branch_timeout_seconds
             if branch_timeout_seconds is not None
             else (
@@ -1335,13 +1544,7 @@ class Agent:
                 else DEFAULT_SUBAGENT_TIMEOUT_SECONDS
             )
         )
-        self._subagent_model = branch_model if branch_model is not None else subagent_model
-        self._subagent_reasoning_effort = (
-            branch_reasoning_effort
-            if branch_reasoning_effort is not None
-            else subagent_reasoning_effort
-        )
-        self._subagent_inherit_mcp = (
+        resolved_inherit_mcp = (
             branch_inherit_mcp
             if branch_inherit_mcp is not None
             else (
@@ -1350,168 +1553,118 @@ class Agent:
                 else DEFAULT_SUBAGENT_INHERIT_MCP
             )
         )
-        self._branch_default_context: ContextMode = branch_default_context
-        self._branch_router_enabled = branch_router_enabled
-        self._branch_router_model = branch_router_model
-        self._branch_router_effort = branch_router_effort
-        self._branch_max_active_routers = branch_max_active_routers
-        self._branch_router_debounce_ms = branch_router_debounce_ms
-        self._branch_prune_policy: PrunePolicy = branch_prune_policy
-        self._branch_verifier_timeout_seconds = float(
+        resolved_verifier_timeout = float(
             branch_verifier_timeout_seconds
             if branch_verifier_timeout_seconds is not None
             else DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS
         )
-        self._branch_verifier_max_turns = (
+        resolved_verifier_turns = (
             branch_verifier_max_turns
             if branch_verifier_max_turns is not None
             else DEFAULT_BRANCH_VERIFIER_MAX_TURNS
         )
-        effective_token_limit = (
-            branch_verifier_token_limit
-            if branch_verifier_token_limit is not None
-            else DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT
+        self._init_from_runtime(
+            deps=AgentDependencies(
+                llm=llm,
+                registry=registry,
+                approval_service=approval_service,
+                ask_service=ask_service,
+                auto_review=auto_review,
+                compact_llm=compact_llm,
+                judge_llm=judge_llm,
+                cleaning_llm=cleaning_llm,
+                web_digest_llm=web_digest_llm,
+                web_digest_model=web_digest_model,
+                instruction_cleaning=instruction_cleaning,
+                features=features,
+                model_pool=model_pool,
+                llm_factory=llm_factory,
+                llm_effort_factory=llm_effort_factory,
+                effort_resolver=effort_resolver,
+                live_effort_getter=live_effort_getter,
+                context_budget_for=context_budget_for,
+            ),
+            options=AgentOptions(
+                model=model,
+                reasoning_effort=reasoning_effort,
+                agent_label=agent_label,
+                limits=TurnLimits(
+                    max_turns=max_turns,
+                    goal_max_rounds=goal_max_rounds,
+                    max_budget_usd=max_budget_usd,
+                    model_price=model_price,
+                    max_parallel_tools=max_parallel_tools,
+                    structured_max_attempts=structured_max_attempts,
+                    output_schema=output_schema,
+                ),
+                context=ContextOptions(
+                    max_context_tokens=max_context_tokens,
+                    compact_keep_tokens=compact_keep_tokens,
+                    auto_compact=auto_compact,
+                    supports_vision=supports_vision,
+                    context_soft_limit=context_soft_limit,
+                    extra_prompt_notes=extra_prompt_notes,
+                    mcp_prompt_notes=mcp_prompt_notes if mcp_prompt_notes is not None else {},
+                ),
+                branch=BranchOptions(
+                    max_branch_depth=resolved_branch_depth,
+                    max_active_branches=resolved_active_branches,
+                    max_idle_branches=max_idle_branches,
+                    branch_max_turns=(
+                        branch_max_turns if branch_max_turns is not None else subagent_max_turns
+                    ),
+                    branch_timeout_seconds=resolved_timeout,
+                    branch_model=branch_model if branch_model is not None else subagent_model,
+                    branch_reasoning_effort=(
+                        branch_reasoning_effort
+                        if branch_reasoning_effort is not None
+                        else subagent_reasoning_effort
+                    ),
+                    branch_default_context=branch_default_context,
+                    branch_inherit_mcp=resolved_inherit_mcp,
+                    branch_router_enabled=branch_router_enabled,
+                    branch_router_model=branch_router_model,
+                    branch_router_effort=branch_router_effort,
+                    branch_max_active_routers=branch_max_active_routers,
+                    branch_router_debounce_ms=branch_router_debounce_ms,
+                    branch_prune_policy=branch_prune_policy,
+                    branch_verifier_timeout_seconds=resolved_verifier_timeout,
+                    branch_verifier_max_turns=resolved_verifier_turns,
+                    branch_verifier_token_limit=branch_verifier_token_limit,
+                    branch_require_review_items=branch_require_review_items,
+                ),
+                policy=policy,
+                worktree_post_apply_cmd=worktree_post_apply_cmd,
+                defer_builtin_tools=defer_builtin_tools,
+                defer_tool_groups=defer_tool_groups,
+                permission_rules=permission_rules,
+                checkpoints=checkpoints,
+            ),
+            callbacks=AgentCallbacks(
+                on_text=on_text,
+                on_reasoning=on_reasoning,
+                on_tool_call=on_tool_call,
+                on_tool_result=on_tool_result,
+                on_usage=on_usage,
+                on_notice=on_notice,
+                on_status=on_status,
+                on_activity=on_activity,
+                on_step_start=on_step_start,
+                on_step_update=on_step_update,
+                on_step_usage=on_step_usage,
+                on_effort_changed=on_effort_changed,
+                on_schedules_changed=on_schedules_changed,
+                take_interjections=take_interjections,
+                on_envelope_injected=on_envelope_injected,
+                on_step_action=on_step_action,
+            ),
+            branch_context=BranchContext(
+                branch_engine=branch_engine,
+                branch_id=branch_id,
+                branch_role_kind=branch_role_kind,
+                hard_steer_event=hard_steer_event,
+            ),
         )
-        self._branch_verifier_token_limit: int | None = (
-            effective_token_limit if effective_token_limit > 0 else None
-        )
-        self._branch_require_review_items = branch_require_review_items
-        self._policy = policy if policy is not None else RuntimePolicy()
-        self._registry.context = replace(
-            self._registry.context,
-            read_budget_mode=self._policy.mode("read_budget_mode"),
-        )
-        self._worktree_post_apply_cmd = worktree_post_apply_cmd
-        self._branch_engine: BranchEngine | None = branch_engine
-        self._owns_branch_engine = branch_engine is None
-        self._branch_id = branch_id
-        self._context_soft_limit = context_soft_limit
-        self._branch_role_kind: RoleKind = branch_role_kind
-        self._last_system_prompt = ""
-        self._worktree_store = WorktreeStore(registry.root)
-        self._ipc_server: Any = None
-        self._agent_label = agent_label
-        self._model = model
-        self._reasoning_effort = reasoning_effort
-        self._effort_resolver = effort_resolver
-        self._live_effort_getter = live_effort_getter
-        self._on_effort_changed = on_effort_changed
-        if max_parallel_tools < 1:
-            raise ValueError("max_parallel_tools 必须是正整数")
-        if structured_max_attempts < 1:
-            raise ValueError("structured_max_attempts 必须是正整数")
-        self._max_parallel_tools = max_parallel_tools
-        self._defer_builtin_tools = defer_builtin_tools
-        self._defer_tool_groups = tuple(defer_tool_groups)
-        self._permission_rules = tuple(permission_rules)
-        self._security = SecurityGate(
-            approval_service=approval_service,
-            permission_rules=self._permission_rules,
-            workspace_root=registry.root,
-            additional_writable_roots=registry.additional_roots,
-            readonly_roots=registry.readonly_roots,
-        )
-        self._output_schema = dict(output_schema) if output_schema is not None else None
-        self._structured_max_attempts = structured_max_attempts
-        self._extra_prompt_notes = tuple(extra_prompt_notes)
-        self._mcp_prompt_notes: dict[str, str] = (
-            dict(mcp_prompt_notes) if mcp_prompt_notes is not None else {}
-        )
-        self._take_interjections = take_interjections
-        self._buffered_interjections: list[str | InboxEnvelope] = []
-        self._hard_steer_event = hard_steer_event
-        self._web_async: Any | None = None
-        self._web_env_seq = 0
-        self._active_request_id = ""
-        self._on_envelope_injected = on_envelope_injected
-        self._on_step_action = on_step_action
-        self._checkpoints = checkpoints
-        self._features = features if features is not None else AgentFeatures()
-        # 模块化内核组件（遵循 docs/architecture/kernel-contract.md）：
-        self._workspace = WorkspaceState(
-            root=registry.root, remote=registry.remote, tracker=registry.files
-        )
-        self._tool_runtime = ToolRuntime(workspace=self._workspace, security=self._security)
-        self._context_pipeline = ContextPipeline(rolling_keep_recent_tools=6)
-        self._budget = BudgetController()
-        if model_pool is not None:
-            self._model_pool: ModelPool | None = model_pool
-            self._owns_model_pool = False
-        elif llm_effort_factory is not None or llm_factory is not None:
-            self._model_pool = ModelPool(
-                llm_factory,
-                default_model=model,
-                default_llm=llm,
-                default_effort=reasoning_effort,
-                effort_factory=llm_effort_factory,
-            )
-            self._owns_model_pool = True
-        else:
-            self._model_pool = None
-            self._owns_model_pool = False
-        self._on_text = on_text
-        self._on_reasoning = on_reasoning
-        self._on_tool_call = on_tool_call
-        self._on_tool_result = on_tool_result
-        self._on_usage = on_usage
-        self._on_notice = on_notice
-        self._on_status = on_status
-        self._last_status: tuple[StatusPhase, str] | None = None
-        self._last_call_timings: dict[str, int | None] = {}
-        self._last_finish_reason: str | None = None
-        self._last_activity: tuple[StatusActivity, str] | None = None
-        # 未显式传活动/每步回调时，自动探测绑定在 on_status 上的渲染器宿主对象
-        # （如 TerminalRenderer：实现 activity/step_start/step_update/step_usage）
-        renderer_host = getattr(on_status, "__self__", None)
-        bound_activity = _bind_activity(renderer_host) if renderer_host is not None else None
-        bound_start = _bind_step_start(renderer_host) if renderer_host is not None else None
-        bound_update = _bind_step_update(renderer_host) if renderer_host is not None else None
-        bound_usage = _bind_step_usage(renderer_host) if renderer_host is not None else None
-        self._on_activity: OnActivity = (
-            on_activity if on_activity is not None else (bound_activity or _ignore_activity)
-        )
-        self._on_step_start: OnStepStart = (
-            on_step_start if on_step_start is not None else (bound_start or _ignore_step_start)
-        )
-        self._on_step_update: OnStepUpdate = (
-            on_step_update if on_step_update is not None else (bound_update or _ignore_step_update)
-        )
-        self._on_step_usage: OnStepUsage = (
-            on_step_usage if on_step_usage is not None else (bound_usage or _ignore_step_usage)
-        )
-        self._on_schedules_changed = on_schedules_changed
-        self._visible_registry = registry
-        # 设计 0010 遥测状态（仅内存，单回合结束后落盘 turn/completed）
-        self._turn_seq = 0
-        self._active_turn: TurnAccumulator | None = None
-        self._current_step = 0
-        self._turn_start_step = 0
-        self._spawn_batches: dict[str, str] = {}
-        self._last_context_sig: tuple[str, str] | None = None
-        self._turn_context_sig: tuple[str, str] | None = None
-        self._last_turn_summary: dict[str, Any] | None = None
-        self._last_goal_masked_failure: str | None = None
-        # 工具 Schema 序列化与哈希缓存（按 tools 集合版本复用）
-        self._tools_cache_key: tuple[Any, ...] | None = None
-        self._worktrees_exposed: bool = False
-        self._cached_tools_list: list[ChatCompletionToolParam] | None = None
-        self._cached_tools_json: str = ""
-        self._cached_tools_hash: str = ""
-        self._cached_tools_tokens: int = 0
-        # 设计 0013 遥测状态（仅内存）
-        self._last_llm_done_mono: dict[str, float] = {}
-        self._pending_discovery: dict[str, dict[str, Any]] = {}
-        self._turn_did_edit = False
-        # 设计 0030：分支 run 追踪与取消归因（仅内存）
-        self._cancel_trace: RunTrace | None = None
-        self._branch_run_id: str | None = None
-        self._cancel_reason: str | None = None
-        self._cancel_source: str | None = None
-        self._remaining_budget_provider: Callable[[], float | None] | None = None
-        self._file_hints = FileHintProjector()
-        self._turn_edited_paths: list[str] = []
-        self._last_edit_at: float | None = None
-        self._last_verify_at: float | None = None
 
     def _record_llm_attempts(
         self,

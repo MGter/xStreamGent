@@ -7,6 +7,8 @@ WebSocket 连接、零控制台报错与会话内嵌卡片挂载槽。
 
 from __future__ import annotations
 
+import json
+import os
 import socket
 import threading
 import time
@@ -15,7 +17,11 @@ from pathlib import Path
 import pytest
 import uvicorn
 
-playwright_sync = pytest.importorskip("playwright.sync_api")
+_REQUIRE_E2E = os.environ.get("XSGENT_E2E_REQUIRE", "").strip().lower() in ("1", "true", "yes")
+if _REQUIRE_E2E:
+    import playwright.sync_api as playwright_sync  # type: ignore[import-not-found]
+else:
+    playwright_sync = pytest.importorskip("playwright.sync_api")
 
 from xsgent.agent.session import SessionStore  # noqa: E402
 from xsgent.config import Settings  # noqa: E402
@@ -48,11 +54,27 @@ def test_web_e2e_smoke_loads_with_zero_console_errors(tmp_path: Path) -> None:
 
     console_errors: list[str] = []
     page_errors: list[str] = []
+    hello_responses: list[dict[str, object]] = []
+
+    def record_frame(frame: str | bytes) -> None:
+        try:
+            payload = json.loads(frame)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(payload, dict) or "re" not in payload:
+            return
+        data = payload.get("data")
+        if isinstance(data, dict) and "keys" in data and "version" in data:
+            hello_responses.append(data)
+
     try:
+        assert server.started, "Web E2E 本地服务未启动"
         with playwright_sync.sync_playwright() as p:
             try:
                 browser = p.chromium.launch(headless=True)
             except Exception as exc:
+                if _REQUIRE_E2E:
+                    raise AssertionError(f"CI 强制 E2E 模式下 Chromium 不可用：{exc}") from exc
                 pytest.skip(f"Chromium 浏览器不可用：{exc}")
             page = browser.new_page()
             page.on(
@@ -60,11 +82,26 @@ def test_web_e2e_smoke_loads_with_zero_console_errors(tmp_path: Path) -> None:
                 lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
             )
             page.on("pageerror", lambda exc: page_errors.append(str(exc)))
-            page.goto(f"http://127.0.0.1:{port}/login", wait_until="networkidle")
+            page.on(
+                "websocket",
+                lambda ws: ws.on("framereceived", record_frame) if ws.url.endswith("/ws") else None,
+            )
+            response = page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
+            # GET / delivers login; /login is POST only.
+            assert response is not None and response.status == 401
             page.locator('input[name="token"]').fill(token)
-            page.locator('form[action="/login"] button[type="submit"]').click()
+            # The unauthenticated document intentionally returns 401.
+            console_errors[:] = [
+                msg for msg in console_errors
+                if not ("Failed to load resource" in msg and "401" in msg)
+            ]
+            page.get_by_role("button", name="登录").click()
             page.wait_for_url(f"http://127.0.0.1:{port}/")
             page.wait_for_load_state("networkidle")
+            deadline = time.monotonic() + 10.0
+            while not hello_responses and time.monotonic() < deadline:
+                page.wait_for_timeout(50)
+            assert hello_responses, "WebSocket 未收到真实 hello RPC 响应"
             assert page.locator(".session-prompt-dock").count() >= 1
             assert console_errors == []
             assert page_errors == []

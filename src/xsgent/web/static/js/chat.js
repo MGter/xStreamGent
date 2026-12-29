@@ -5,6 +5,15 @@ import { api, state } from "./api.js";
 import { getAvatarVersion, renderAvatarButton, syncAvatarsIn } from "./avatars.js";
 import { confirmBox } from "./dialogs.js";
 import { downloadPath } from "./download.js";
+import {
+  clearPendingSubmit,
+  reduceSnapshot,
+  reduceStreamEvent,
+  reduceUnchangedOpen,
+  resolvePendingSubmit,
+  shouldAcceptOpenReply,
+  shouldAcceptResyncSnapshot,
+} from "./chat_state.js";
 import { permissionNetworkLabel } from "./permission_view.js";
 import { $, attempt, codeView, copyText, diffView, formatElapsed, formatSize, h, icon, iconButton, keyLabel, localLinkCandidate, markdown, openMenu, saveFile, store, toast } from "./util.js";
 import { bindLocalMarkdownImages, markFileRef, openImageLightbox } from "./viewer.js";
@@ -764,7 +773,7 @@ export class ChatPane {
     this.session = pane.opts.session ?? "";
     this.version = 0;
     this.streamRev = 0;
-    this.resyncing = false;
+    this.resyncing = null;
     this.pendingSubmit = null;
     this.meta = null;
     this.nodes = new Map(); // 条目 id → {item, node}
@@ -941,9 +950,11 @@ export class ChatPane {
     this.transcript.classList.toggle("hide-thinking", this.hideThinking);
     this.transcript.classList.toggle("hide-process", this.hideProcess);
     this.#syncProcessGroups(this.transcript);
-    this.session = id;
-    this.version = cached.version;
-    this.streamRev = Number(cached.streamRev ?? 0);
+    this.#commitState(reduceSnapshot(this.#stateSnapshot(), {
+      meta: { ...cached.meta, id },
+      version: cached.version,
+      streamRev: cached.streamRev,
+    }).state);
     this.meta = cached.meta;
     this.nodes = cached.nodes;
     this.folded = cached.folded;
@@ -1528,6 +1539,8 @@ export class ChatPane {
   }
 
   destroy() {
+    ++this.openSeq; // invalidate all outstanding open/resync replies
+    this.resyncing = null;
     if (this._onSkinChange) window.removeEventListener("xsgent:skin-change", this._onSkinChange);
       if (this._syncSuggestDwell) {
         document.removeEventListener("visibilitychange", this._syncSuggestDwell);
@@ -1582,17 +1595,17 @@ export class ChatPane {
             knownVersion: cached.version,
             ...leaveArgs,
           });
-          if (seq !== this.openSeq) return;
+          if (!shouldAcceptOpenReply(this.openSeq, seq)) return;
           if (reply.unchanged) {
             this.applyUnchangedOpen(reply);
           } else {
             this.showSnapshot(reply, { previous: id, skipStash: true });
           }
         } catch (error) {
-          if (seq !== this.openSeq) return;
+          if (!shouldAcceptOpenReply(this.openSeq, seq)) return;
           this.sessionCache.delete(id);
           prefetchCache.delete(id);
-          await this.#handleOpenError(error, id, fallback);
+          await this.#handleOpenError(error, id, fallback, seq);
         }
         return;
       }
@@ -1608,16 +1621,16 @@ export class ChatPane {
             knownVersion: prefetched.snapshot.version,
             ...leaveArgs,
           });
-          if (seq !== this.openSeq) return;
+          if (!shouldAcceptOpenReply(this.openSeq, seq)) return;
           if (reply.unchanged) {
             this.applyUnchangedOpen(reply);
           } else {
             this.showSnapshot(reply, { previous: id, skipStash: true });
           }
         } catch (error) {
-          if (seq !== this.openSeq) return;
+          if (!shouldAcceptOpenReply(this.openSeq, seq)) return;
           prefetchCache.delete(id);
-          await this.#handleOpenError(error, id, fallback);
+          await this.#handleOpenError(error, id, fallback, seq);
         }
         return;
       }
@@ -1625,20 +1638,21 @@ export class ChatPane {
       // 常规路径：直接向服务端请求完整快照
       try {
         const snapshot = await api.call("session.open", { session: id, ...this.leaving() });
-        if (seq !== this.openSeq) return;
+        if (!shouldAcceptOpenReply(this.openSeq, seq)) return;
         this.showSnapshot(snapshot);
       } catch (error) {
-        if (seq !== this.openSeq) return;
-        await this.#handleOpenError(error, id, fallback);
+        if (!shouldAcceptOpenReply(this.openSeq, seq)) return;
+        await this.#handleOpenError(error, id, fallback, seq);
       }
     } finally {
-      if (seq === this.openSeq) this.hooks.opening?.(this, "");
+      if (shouldAcceptOpenReply(this.openSeq, seq)) this.hooks.opening?.(this, "");
     }
   }
 
-  async #handleOpenError(error, id, fallback) {
+  async #handleOpenError(error, id, fallback, seq) {
     if (error.extra?.remote) { // 远端会话：先连上它所在的机器
       const snapshot = await this.hooks.remote(this, error.extra);
+      if (!shouldAcceptOpenReply(this.openSeq, seq)) return;
       if (snapshot) this.showSnapshot(snapshot);
       else if (!this.meta) this.open("");
       return;
@@ -1650,13 +1664,30 @@ export class ChatPane {
   async newSession(cwd = "") {
     const seq = ++this.openSeq;
     const snapshot = await attempt(api.call("session.new", { cwd, session: this.session, ...this.leaving() }));
-    if (snapshot && seq === this.openSeq) this.showSnapshot(snapshot, { listDirty: true });
+    if (snapshot && shouldAcceptOpenReply(this.openSeq, seq)) this.showSnapshot(snapshot, { listDirty: true });
   }
 
   /** 服务端确认已缓存版本未变：仅同步元信息、活动状态与审批，不碰消息流 DOM。 */
+  #stateSnapshot() {
+    return {
+      session: this.session,
+      version: this.version,
+      streamRev: this.streamRev,
+      openSeq: this.openSeq,
+      pendingSubmit: this.pendingSubmit,
+      running: Boolean(this.meta?.running),
+    };
+  }
+
+  #commitState(next) {
+    this.session = next.session;
+    this.version = next.version;
+    this.streamRev = next.streamRev;
+    this.pendingSubmit = next.pendingSubmit;
+  }
+
   applyUnchangedOpen(reply) {
-    this.version = reply.version ?? this.version;
-    this.streamRev = Number(reply.streamRev ?? this.streamRev ?? 0);
+    this.#commitState(reduceUnchangedOpen(this.#stateSnapshot(), reply));
     this.meta = reply.meta;
     this.showStatus(reply.status);
     this.refreshChat();
@@ -1673,10 +1704,8 @@ export class ChatPane {
       this.sessionCache.delete(snapshot.meta.id);
     }
     this.#activateFreshTranscript();
-    this.session = snapshot.meta.id;
-    this.version = snapshot.version ?? 0;
-    this.streamRev = Number(snapshot.streamRev ?? 0);
-    if (previous && previous !== snapshot.meta.id) this.pendingSubmit = null;
+    const reduced = reduceSnapshot(this.#stateSnapshot(), snapshot, { previous });
+    this.#commitState(reduced.state);
     this.meta = snapshot.meta;
     this.showTranscript(snapshot.items);
     this.showStatus(snapshot.status);
@@ -1685,24 +1714,25 @@ export class ChatPane {
   }
 
   async resyncStream() {
-    if (this.resyncing || !this.session) return;
-    const targetSession = this.session;
-    this.resyncing = true;
+    if (!this.session) return;
+    const request = { session: this.session, openSeq: this.openSeq };
+    // A pending resync for a previous open generation cannot block the new one.
+    if (this.resyncing?.session === request.session && this.resyncing.openSeq === request.openSeq) return;
+    this.resyncing = request;
     try {
-      const snapshot = await api.call("session.open", { session: targetSession });
-      if (this.session === targetSession && Array.isArray(snapshot?.items)) {
-        this.showSnapshot(snapshot, { previous: targetSession, skipStash: true });
+      const snapshot = await api.call("session.open", { session: request.session });
+      if (shouldAcceptResyncSnapshot(this.#stateSnapshot(), request, snapshot)) {
+        this.showSnapshot(snapshot, { previous: request.session, skipStash: true });
       }
     } catch {
       // 暂不可用时等待后续帧或连接恢复
     } finally {
-      this.resyncing = false;
+      if (this.resyncing === request) this.resyncing = null;
     }
   }
 
-  applyMeta(meta) {
+  applyMeta(meta, finished) {
     const same = this.meta?.id === meta.id;
-    const finished = this.meta?.running && !meta.running;
     this.meta = meta;
     this.refreshChat();
     if (same) this.refreshWelcome();
@@ -1712,28 +1742,25 @@ export class ChatPane {
 
   /** 服务端推来的本会话事件。 */
   handle(event) {
-    if ((event.type === "item" || event.type === "delta") && typeof event.rev === "number") {
-      if (event.rev <= this.streamRev) return; // 丢弃重复/过期帧
-      if (this.streamRev > 0 && event.rev > this.streamRev + 1) {
-        this.resyncStream();
-        return;
-      }
-      this.streamRev = event.rev;
+    const prevSession = this.session;
+    const step = reduceStreamEvent(this.#stateSnapshot(), event);
+    if (step.action === "drop_stale") return; // 丢弃重复/过期帧
+    if (step.action === "resync") {
+      this.resyncStream();
+      return;
     }
-    if (event.type === "item" || event.type === "delta" || event.type === "switch") {
-      this.version += 1;
-      if (this.session) prefetchCache.delete(this.session);
-    }
+    this.#commitState(step.state);
+    if (step.invalidatePrefetch && prevSession) prefetchCache.delete(prevSession);
     const actions = {
       item: ({ item }) => this.upsertItem(item),
       delta: ({ id, text }) => this.appendDelta(id, text),
       status: ({ status }) => this.showStatus(status),
-      meta: ({ meta }) => this.applyMeta(meta),
+      meta: ({ meta }) => this.applyMeta(meta, step.finished),
       switch: ({ snapshot }) => this.showSnapshot(snapshot, { skipStash: true }),
       closed: ({ text }) => {
         toast(text, "warning");
-        this.sessionCache.delete(this.session);
-        this.session = "";
+        this.sessionCache.delete(prevSession);
+        prefetchCache.delete(prevSession);
         this.meta = null;
         this.open("");
       },
@@ -2949,10 +2976,9 @@ export class ChatPane {
         : `i:${item.name}:${item.size || 0}:${(item.dataUrl || "").slice(-32)}`
     ).join("|");
     const signature = `${session}\0${effectiveMode}\0${text}\0${attKeys}`;
-    const requestId = this.pendingSubmit?.signature === signature
-      ? this.pendingSubmit.requestId
-      : newRequestId();
-    this.pendingSubmit = { signature, requestId };
+    const nextPending = resolvePendingSubmit(this.pendingSubmit, signature, newRequestId);
+    const { requestId } = nextPending;
+    this.pendingSubmit = nextPending;
     payload.requestId = requestId;
     this.sending = true;
     let result;
@@ -2963,7 +2989,7 @@ export class ChatPane {
     } finally {
       this.sending = false;
     }
-    if (this.pendingSubmit?.requestId === requestId) this.pendingSubmit = null;
+    this.pendingSubmit = clearPendingSubmit(this.pendingSubmit, requestId);
     if (this.session === session) {
       if (this.prompt.value.trim() === text) this.prompt.value = "";
       this._pickedSuggestion = null;

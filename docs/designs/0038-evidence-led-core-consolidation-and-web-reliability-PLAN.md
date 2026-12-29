@@ -209,3 +209,20 @@ uv run python evals/paired_benchmark.py --fake --repeat 2
 先完成 38-0（golden trace、构造/状态台账和浏览器 CI）与 38-A1（反转构造适配），同时可独立做 W1 的纯状态测试；IPC 的小修 X1 随后。E1 在预算确认后用冻结旧 SHA 执行，不花钱等于不具备收益证据，不妨碍其他行为等价修复。A2/A3 不一次性重写整个 loop/engine；先逐回合事务迁移、再分支生命周期、最后删旧装配入口。W2 补实际浏览器关键路径，E2 用可比结果裁决减法。macOS PR1M 等独立平台专项暂缓，许可证等待作者决定。
 
 **阶段结束标准**：状态所有权唯一且初始化真实收口；核心行为与权限/验证/取消/恢复不回归，Web 的关键状态和 E2E 成为必过门禁；收益评测可重现并能支持保留或简化决定。没有证据时如实记录未完成，不用更多抽象或历史绿色 CI 替代现实验证。
+
+## 11. 首批实施记录（38-0 / A1 / W1 / X1）
+
+以 b78f146（文档）/ edcd9db（代码）为基准评审并合并首批四份补丁。以下为已接入的生产路径，非全部 0038 任务完成声明：
+
+| 切片 | 首批落地 | 尚未完成 |
+|---|---|---|
+| 38-0 | `test_38_0_core_baseline.py` 增加生产直接构造 AST 守卫及 fake LLM 推理/读改验收/权限拒绝/取消黄金轨迹；CI 增加独立 web-e2e，强制环境下缺 Playwright 或 Chromium 失败 | 更完整的事务取消落点、branch 生命周期和恢复黄金轨迹；真实评测预算/续跑 |
+| 38-A1 | `Agent.from_runtime` 直接调用唯一内部 `_init_from_runtime(deps, options, callbacks, branch_context)`；旧 88 参数 __init__ 单向归一化到 typed objects；保留别名优先级、回调与资源共享；修正 OnToolCall/context_budget_for 注解 | 旧签名、测试直接调用与过渡 kwargs helper 尚在，BranchEngine 装配与回合/分支状态所有权尚未迁移 |
+| 38-W1 | `chat_state.js` 纯 reducer 接入 ChatPane：版本和流修订号、快照、缓存切换、提交去重、关闭；重同步绑定真实会话与打开代次，拒绝 A→B→A 后的旧响应、旧修订、错误会话；远端迟到回复和销毁后的请求同样受代次保护 | 更完整的工具卡片、审批、取消、断线重连、跨面板的真实浏览器 E2E；audit/dialogs 的 W2 |
+| 38-X1 | IPC 已知/未知异常及连接超时分类，Unix/pipe 不可序列化响应回退错误信封，日志使用已知协议操作名（不可信 op 不直接输出）、类型与随机请求 ID；避免响应已经开始写出后再发送第二份错误；取消传播及 future 清理回归 | 对其余子进程/后台任务/验证和持久化逐点复核；其他平台 full strict 仍延后 |
+
+E2E 原有测试错误访问 GET /login（实际只有 POST），且定位不存在的 button[type=submit] 属性；修正为 GET / 返回 401 登录表单，按真实按钮语义提交登录并等待 WebSocket hello 响应，只忽略已确认的登录文档预期 401，不忽略登录后错误；不能只断言 DOM 存在。Windows CI 增加本批 IPC/typed 构造回归及原生 IPC roundtrip/异常信封用例。真实模型调用仍未授权，不启动付费任务。
+
+本地评审验证：强制 E2E 使用真实 Playwright 1.52.0 + Chromium（非 skip）1 passed；node --test 10 passed，最终定向 Python 49 passed。本批全量首次回归 2763 passed / 16 skipped / 10 failed（9 项既有 IPC/测试环境 Git 祖先限制，1 项 0.4s 分支阈值测试在并行负载中失败，最终定向复测 observe/enforce 均通过）。后续少量补充回归包含在最终定向结果，不用首次全量结果冒充最终版本官方 CI。
+
+下一步优先进入 A2 回合事务和 A3 分支生命周期，在 W1 基础补 W2；E1-preflight（累计预算/原子 checkpoint/实际被测 SHA）可以独立实现，获得费用授权后再跑真实配对。保留现有安全门禁和原始基线，不以 A1 工厂接线或 W1 单测数宣称核心/前端完整治理结束。
