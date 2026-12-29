@@ -217,6 +217,7 @@ export function openAvatarDialog(initialRole = "user") {
   let busy = false;
   let savingIdentity = false;
   let loaded = false;
+  let identityRevision = "";
 
   const draft = {
     userName: state.meta?.userName || "我",
@@ -414,19 +415,27 @@ export function openAvatarDialog(initialRole = "user") {
   };
 
   const saveIdentity = async () => {
-    if (!loaded || savingIdentity || busy) return;
+    if (!loaded || !identityRevision || savingIdentity || busy) return;
     savingIdentity = true;
     saveBtn.disabled = true;
     updatePersonaSampleChips();
     try {
       const res = await attempt(api.call("identity.save", {
         session: state.meta?.id ?? "",
+        expectedRevision: identityRevision,
+        operationId: Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join(""),
         userName: draft.userName,
         agentName: draft.agentName,
         userProfile: draft.userProfile,
         soul: draft.soul,
       }));
-      if (!res) return;
+      if (!res) {
+        // A rejected/unknown save must not retry the same stale draft blindly.
+        identityRevision = "";
+        toast("身份设置保存未确认，请重新打开后核对", "warning");
+        return;
+      }
+      identityRevision = res.settingsRevision ?? "";
       syncIdentityNames(res);
       toast("已保存身份与角色设定（人设下一轮生效）");
       box.close();
@@ -602,6 +611,7 @@ export function openAvatarDialog(initialRole = "user") {
   syncView();
   attempt(api.call("identity.load", { session: state.meta?.id ?? "" })).then((data) => {
     if (!data || !box.isConnected) return;
+    identityRevision = data.settingsRevision ?? "";
     draft.userName = data.userName ?? draft.userName;
     draft.agentName = data.agentName ?? draft.agentName;
     draft.userProfile = data.userProfile ?? "";

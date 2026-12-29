@@ -492,7 +492,7 @@ def _with_saved_providers(settings: Settings) -> Settings:
                 "api_key_name": default.get("api_key_name", settings.api_key_name),
             }
         )
-    if not saved:
+    if not saved and not (xsgent_home() / "providers.json").exists():
         return settings
     fixed = tuple(provider for provider in settings.providers if provider.source == "config")
     return settings.model_copy(update={"providers": merge_providers(fixed, saved)})

@@ -463,6 +463,7 @@ async def test_web_identity_load_save_and_hello_version(site: Site) -> None:
         saved = await browser.call(
             "identity.save",
             session=sid,
+            expectedRevision=loaded["settingsRevision"],
             userName="小明",
             agentName="小智",
             userProfile="偏好简洁中文回复",

@@ -120,6 +120,8 @@ export interface IdentityLoadRequest {
 
 export interface IdentitySaveRequest {
   session?: string;
+  expectedRevision?: string | null;
+  operationId?: string | null;
   userName?: string | null;
   agentName?: string | null;
   userProfile?: string | null;
@@ -316,6 +318,7 @@ export interface SessionsReorderPinnedRequest {
 
 export interface SettingsGetRequest {
   session?: string;
+  operationId?: string | null;
 }
 
 export interface SettingsModelsRequest {
@@ -358,6 +361,7 @@ export interface SettingsSaveRequest {
   webSearch?: unknown;
   webNetwork?: unknown;
   expectedRevision?: string | null;
+  settingsRevision?: string | null;
   operationId?: string | null;
 }
 
@@ -490,6 +494,7 @@ export interface GitStatusResponse {
 }
 
 export interface IdentityPayloadResponse {
+  settingsRevision: string;
   userName: string;
   agentName: string;
   userProfile: string;
@@ -518,6 +523,13 @@ export interface ServerRestartResponse {
 
 export interface SessionTreeResponse {
   events: { id: string; kind: "turn" | "spawn" | "decision" | "end" | "join" | "answer" | "resume" | "apply" | "signal"; branch: string; title: string; parent?: string; childId?: string; turn?: number; step?: number; status?: string; model?: string; context?: string; worktree?: string; worktreeOrigin?: string; modelLabel?: string; run?: number; durationMs?: number; attempts?: number; method?: string; summaries?: string[]; summary?: string; sources?: string[]; batch?: string }[];
+}
+
+export interface SettingsSaveResponse {
+  keys: Record<string, string>;
+  settingsRevision: string;
+  operationId?: string | null;
+  deduplicated?: boolean;
 }
 
 export interface WorkspacesStateResponse {
@@ -871,7 +883,7 @@ export interface OpResponseMap {
   "sessions.reorder_pinned": string[];
   "settings.get": unknown;
   "settings.models": string[];
-  "settings.save": Record<string, string>;
+  "settings.save": SettingsSaveResponse;
   "ssh.hosts": string[];
   "staged.inject": unknown;
   "staged.remove": unknown;

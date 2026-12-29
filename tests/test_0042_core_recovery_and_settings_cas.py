@@ -303,7 +303,7 @@ def test_r3_delivery_four_way_gate_and_reconcile() -> None:
 def test_w3_settings_cas_conflict_external_edit_and_idempotency(tmp_path: Path) -> None:
     cfg_dir = tmp_path / "xsgent_home"
     cfg_dir.mkdir(parents=True)
-    pref_file = cfg_dir / "preferences.json"
+    pref_file = cfg_dir / "tui-settings.json"
     pref_file.write_text('{"model": "m1"}\n', encoding="utf-8")
 
     rev0 = compute_settings_revision(cfg_dir)

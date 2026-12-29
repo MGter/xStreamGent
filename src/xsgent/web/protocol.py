@@ -151,8 +151,14 @@ class PermissionCycleRequest(SessionOpRequest):
 
 class PermissionUpdateRequest(SessionOpRequest):
     action: Literal[
-        "read-only", "workspace-write", "danger-full-access", "strict-on",
-        "strict-off", "network-allow", "network-deny", "forget-all",
+        "read-only",
+        "workspace-write",
+        "danger-full-access",
+        "strict-on",
+        "strict-off",
+        "network-allow",
+        "network-deny",
+        "forget-all",
     ]
     expected_preset: str = Field(alias="expectedPreset")
     expected_label: str = Field(alias="expectedLabel")
@@ -291,7 +297,7 @@ class GitDiffRequest(SessionOpRequest):
 
 
 class SettingsGetRequest(SessionOpRequest):
-    pass
+    operation_id: str | None = Field(default=None, alias="operationId")
 
 
 class SettingsModelsRequest(SessionOpRequest):
@@ -346,6 +352,7 @@ class SettingsSaveRequest(OpRequest):
     web_search: Any = Field(default=None, alias="webSearch")
     web_network: Any = Field(default=None, alias="webNetwork")
     expected_revision: str | None = Field(default=None, alias="expectedRevision")
+    settings_revision: str | None = Field(default=None, alias="settingsRevision")
     operation_id: str | None = Field(default=None, alias="operationId")
 
 
@@ -369,6 +376,8 @@ class IdentityLoadRequest(SessionOpRequest):
 
 
 class IdentitySaveRequest(SessionOpRequest):
+    expected_revision: str | None = Field(default=None, alias="expectedRevision")
+    operation_id: str | None = Field(default=None, alias="operationId")
     user_name: str | None = Field(default=None, alias="userName")
     agent_name: str | None = Field(default=None, alias="agentName")
     user_profile: str | None = Field(default=None, alias="userProfile")
@@ -531,6 +540,7 @@ class ProvidersModelsResponse(OpResponse):
 
 
 class IdentityPayloadResponse(OpResponse):
+    settings_revision: str = Field(alias="settingsRevision")
     user_name: str = Field(alias="userName")
     agent_name: str = Field(alias="agentName")
     user_profile: str = Field(alias="userProfile")
@@ -671,8 +681,11 @@ class ServerRestartResponse(BaseModel):
     running_sessions: int = Field(default=0, alias="runningSessions")
 
 
-class SettingsSaveResponse(RootModel[dict[str, str]]):
-    pass
+class SettingsSaveResponse(OpResponse):
+    keys: dict[str, str]
+    settings_revision: str = Field(alias="settingsRevision")
+    operation_id: str | None = Field(default=None, alias="operationId")
+    deduplicated: bool = False
 
 
 class SessionsListResponse(RootModel[list[dict[str, Any]]]):

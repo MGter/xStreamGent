@@ -24,6 +24,7 @@ import {
   isActiveSettingsDialog,
   isSettingsDirty,
   mountSettingsDialog,
+  planSettingsReapply,
   reconcileAfterUnknownOutcome,
   unmountSettingsDialog,
 } from "./settings_state.js";
@@ -1180,7 +1181,7 @@ export async function settingsDialog(options = null) {
     return;
   }
   const binding = openRes.binding;
-  const data = await attempt(
+  const data = options?.freshData ?? await attempt(
     api.call("settings.get", capturedSession ? { session: capturedSession } : {}),
   );
   if (!data) return;
@@ -1875,8 +1876,39 @@ export async function settingsDialog(options = null) {
     session: capturedSession,
   });
   let baselineComparable = buildCurrentSubmission().comparable;
+  if (options?.reapplyPatch) {
+    Object.assign(data, options.reapplyPatch);
+    select(initialTab);
+  }
+  let revision = data.settingsRevision;
   const isDirty = () => isSettingsDirty(baselineComparable, buildCurrentSubmission().comparable);
   let saveOutcomeUnknown = false;
+  const conflictBanner = h("div", { role: "alert", hidden: true },
+    h("p", {}, "设置已被其他客户端更新或需要恢复，草稿保留，不能再提交旧版本。"),
+    button("重新加载最新设置", async () => {
+      if (!await confirmBox("重新加载将放弃当前草稿，是否继续？", "重新加载")) return;
+      if (settingsCoord.saving || !isActiveSettingsDialog(settingsCoord, binding.dialogId)) return;
+      box.addEventListener("close", () => settingsDialog({ tab: initialTab }), { once: true });
+      box.close();
+    }),
+    button("在最新设置上重新应用我的修改", async () => {
+      if (settingsCoord.saving || !isActiveSettingsDialog(settingsCoord, binding.dialogId)) return;
+      const latest = await attempt(api.call("settings.get", capturedSession ? { session: capturedSession } : {}));
+      if (!latest?.settingsRevision || !isActiveSettingsDialog(settingsCoord, binding.dialogId)) return;
+      const proposed = planSettingsReapply(baselineComparable, buildCurrentSubmission().comparable, latest);
+      if (proposed.blocked.length) {
+        // Do not disclose any actual secret or replace the existing draft.
+        conflictDetails.textContent = "需要手动审核重叠修改或复合设置：" + proposed.blocked.join("、") + "。原草稿保留。";
+        return;
+      }
+      if (!await confirmBox("仅把独立、无冲突的修改应用到最新设置，尚不会保存。是否继续？", "重新应用")) return;
+      if (!isActiveSettingsDialog(settingsCoord, binding.dialogId)) return;
+      box.addEventListener("close", () => settingsDialog({ freshData: latest, reapplyPatch: proposed.patch, tab: initialTab }), { once: true });
+      box.close();
+    }),
+  );
+  const conflictDetails = h("p", { className: "dim" });
+  conflictBanner.append(conflictDetails);
   let saveBtn = null;
   let cancelBtn = null;
   const setSavingUi = (busy) => {
@@ -1886,8 +1918,8 @@ export async function settingsDialog(options = null) {
   };
   const save = async ({ close = true, silent = false, fromRestart = false } = {}) => {
     if (restarting && !fromRestart) return false;
-    if (saveOutcomeUnknown) {
-      toast("上次保存结果未知，请关闭并重新打开设置核对后再保存", "warning");
+    if (saveOutcomeUnknown || !revision) {
+      toast("设置版本已失效或上次保存结果未知，请关闭并重新打开设置核对后再保存", "warning");
       return false;
     }
     const lock = beginSettingsSave(settingsCoord, binding.dialogId);
@@ -1896,10 +1928,17 @@ export async function settingsDialog(options = null) {
     const submitId = lock.submitId;
     setSavingUi(true);
     let submission;
+    const operationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
     try {
       submission = buildCurrentSubmission();
       const { payload, comparable: submittedComparable, bindChanged } = submission;
-      await api.call("settings.save", payload);
+      const reply = await api.call("settings.save", { ...payload, expectedRevision: revision, operationId });
+      if (!reply?.settingsRevision || reply.operationId !== operationId) {
+        saveOutcomeUnknown = true;
+        toast("设置保存返回了无法核验的提交结果，请重新打开设置核对", "warning");
+        return false;
+      }
+      revision = reply.settingsRevision;
       baselineComparable = advanceBaselineToSubmitted(submittedComparable);
       if (close && !isDirty() && isActiveSettingsDialog(settingsCoord, binding.dialogId)) box.close();
       if (!silent) {
@@ -1918,8 +1957,15 @@ export async function settingsDialog(options = null) {
         try {
           const reloaded = await api.call(
             "settings.get",
-            capturedSession ? { session: capturedSession } : {},
+            { ...(capturedSession ? { session: capturedSession } : {}), operationId },
           );
+          if (reloaded?.committedOperation?.revision && reloaded.committedOperation.revision === reloaded.settingsRevision) {
+            revision = reloaded.settingsRevision;
+            baselineComparable = advanceBaselineToSubmitted(submission.comparable);
+            saveOutcomeUnknown = false;
+            toast("已核验本次保存已落盘；请再次检查后手动重启（如需要）");
+            return false;
+          }
           if (reloaded && typeof reloaded === "object") {
             const reloadedComparable = buildSettingsSubmission(reloaded, {
               wsInitialSerialized: wsBefore,
@@ -1944,6 +1990,12 @@ export async function settingsDialog(options = null) {
             : "保存结果未知（连接中断），草稿已保留，请在连接恢复后核对再保存",
           true,
         );
+        return false;
+      }
+      const errorCode = err?.extra?.code || err?.code;
+      if (["SETTINGS_CONFLICT", "SETTINGS_REVISION_REQUIRED", "SETTINGS_RECOVERY_REQUIRED", "SETTINGS_OPERATION_MISMATCH"].includes(errorCode)) {
+        saveOutcomeUnknown = true;
+        conflictBanner.hidden = false;
         return false;
       }
       toast(err instanceof Error ? err.message : String(err), true);
@@ -2009,7 +2061,7 @@ export async function settingsDialog(options = null) {
   cancelBtn = button("取消", () => box.leave());
   saveBtn = button("保存", () => save(), "primary");
   settingsCoord = mountSettingsDialog(settingsCoord, binding.dialogId);
-  const box = modal("设置", [bar, body, models], {
+  const box = modal("设置", [conflictBanner, bar, body, models], {
     className: "wide settings",
     guard,
     dismiss: true,

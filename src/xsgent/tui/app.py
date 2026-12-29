@@ -1651,17 +1651,19 @@ class XsgentApp(App[None]):
             self.screen.dismiss()
         elif not isinstance(self.screen, ModalScreen):
             # 运行中的回合用的是开始时的配置快照，改设置只影响之后的请求，所以不必拦
-            self.push_screen(
-                SettingsScreen(
+            try:
+                screen = SettingsScreen(
                     self._base_settings,
                     self._settings,
                     self._session.model,
                     self._keys,
                     title=self.key_label("settings"),
                     root=self._root,
-                ),
-                self._apply_settings,
-            )
+                )
+            except (ValueError, OSError) as exc:
+                self.notify(str(exc), severity="error")
+                return
+            self.push_screen(screen, self._apply_settings)
 
     def _prefetch_models(self) -> None:
         """后台刷新 /models 缓存（超过 10 分钟才真正请求），供 /model 补全使用。"""

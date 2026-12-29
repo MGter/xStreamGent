@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from typing import Any
 
 from pydantic import SecretStr
@@ -11,14 +12,18 @@ from pydantic import SecretStr
 from xsgent import model_catalog, persona
 from xsgent.app import providers as provider_service
 from xsgent.app.settings import SettingsSaveRequest as AppSettingsSaveRequest
-from xsgent.app.settings import save_all_settings, web_search_settings_payload
+from xsgent.app.settings import fresh_settings, save_all_settings, web_search_settings_payload
 from xsgent.app.settings_cas import (
     SettingsConflictError,
-    bump_settings_revision,
-    compute_settings_revision,
+    SettingsOperationMismatch,
+    SettingsRecoveryRequired,
+    lookup_committed_operation,
+    read_settings_snapshot,
+    run_settings_cas_transaction,
 )
 from xsgent.app.view.keymap import DEFAULT_KEYS, load_keymap
 from xsgent.config import (
+    ConfigError,
     normalize_display_name,
 )
 from xsgent.extensions import features as feat
@@ -33,7 +38,7 @@ from xsgent.web.hub_types import (
     text_arg,
 )
 from xsgent.web.network import (
-    WebNetworkPolicy,
+    load_web_network_config,
     save_web_network_config,
     validate_web_network_config,
 )
@@ -99,33 +104,85 @@ async def handle_avatar_set(hub: Any, client: Client, req: AvatarSetRequest) -> 
     return {"avatars": urls}
 
 
+def _fresh_identity_payload(hub: Any) -> dict[str, Any]:
+    _, current = fresh_settings(hub.base)
+    payload = hub.identity_payload()
+    payload.update(userName=current.user_name, agentName=current.agent_name)
+    return payload
+
+
 async def handle_identity_load(hub: Any, client: Client, req: IdentityLoadRequest) -> Any:
-    """读取全局身份名称与人设文件（USER.md / SOUL.md）及环境变量覆盖信息。"""
-    del client
-    return await asyncio.to_thread(hub.identity_payload)
+    del client, req
+    async with _settings_lock(hub):
+        try:
+            payload, revision = await asyncio.to_thread(
+                read_settings_snapshot, lambda: _fresh_identity_payload(hub)
+            )
+        except ValueError as exc:
+            raise _settings_error(exc) from exc
+    return {**payload, "settingsRevision": revision}
 
 
 async def handle_identity_save(hub: Any, client: Client, req: IdentitySaveRequest) -> Any:
-    """校验并保存全局身份名称与人设文件，并同步更新已打开会话与广播。"""
-    args = wire_args(req)
     del client
-    prev_user = hub.settings.user_name
-    prev_agent = hub.settings.agent_name
-    raw_user = args.get("userName")
-    raw_agent = args.get("agentName")
-    try:
+    async with _settings_lock(hub):
+        return await _identity_save(hub, req)
+
+
+async def _identity_save(hub: Any, req: IdentitySaveRequest) -> Any:
+    args = wire_args(req)
+    if not req.expected_revision:
+        raise HubError("请重新加载身份设置后保存", code="SETTINGS_REVISION_REQUIRED")
+
+    def prepare():
+        _, live = fresh_settings(hub.base)
+        prev_user, prev_agent = live.user_name, live.agent_name
         new_user = (
-            prev_user if raw_user is None else normalize_display_name(str(raw_user), "用户名称")
+            prev_user
+            if req.user_name is None
+            else normalize_display_name(req.user_name, "用户名称")
         )
         new_agent = (
-            prev_agent if raw_agent is None else normalize_display_name(str(raw_agent), "助手名称")
+            prev_agent
+            if req.agent_name is None
+            else normalize_display_name(req.agent_name, "助手名称")
+        )
+
+        def write():
+            if (new_user, new_agent) != (prev_user, prev_agent):
+                persona.save_identity(user_name=new_user, agent_name=new_agent)
+            if req.user_profile is not None:
+                persona.write_text(persona.user_profile_path(), req.user_profile)
+            if req.soul is not None:
+                persona.write_text(persona.soul_path(), req.soul)
+
+        return write
+
+    try:
+        _, _outcome = await asyncio.to_thread(
+            run_settings_cas_transaction,
+            lambda: None,
+            prepare_fn=prepare,
+            expected_revision=req.expected_revision,
+            operation_id=req.operation_id,
+            request_payload=json.dumps(
+                req.model_dump(mode="json", by_alias=True, exclude_unset=True), sort_keys=True
+            ),
+        )
+        payload, revision = await asyncio.to_thread(
+            read_settings_snapshot, lambda: _fresh_identity_payload(hub)
         )
     except ValueError as exc:
-        raise HubError(str(exc)) from exc
+        raise _settings_error(exc) from exc
+    except ConfigError as exc:
+        raise HubError("无法读取最新身份设置") from exc
+    except OSError as exc:
+        raise HubError("身份设置保存失败，请核查", code="SETTINGS_RECOVERY_REQUIRED") from exc
 
-    names_changed = new_user != prev_user or new_agent != prev_agent
+    prev_user, prev_agent = hub.settings.user_name, hub.settings.agent_name
+    new_user, new_agent = payload["userName"], payload["agentName"]
+    names_changed = (new_user, new_agent) != (prev_user, prev_agent)
     if names_changed:
-        await asyncio.to_thread(persona.save_identity, user_name=new_user, agent_name=new_agent)
         hub.base = hub.base.model_copy(update={"user_name": new_user, "agent_name": new_agent})
         hub.settings = hub.settings.model_copy(
             update={"user_name": new_user, "agent_name": new_agent}
@@ -150,14 +207,7 @@ async def handle_identity_save(hub: Any, client: Client, req: IdentitySaveReques
             hub.changed(view)
         hub.broadcast({"type": "identity", "userName": new_user, "agentName": new_agent})
 
-    user_profile = args.get("userProfile")
-    if isinstance(user_profile, str):
-        await asyncio.to_thread(persona.write_text, persona.user_profile_path(), user_profile)
-    soul = args.get("soul")
-    if isinstance(soul, str):
-        await asyncio.to_thread(persona.write_text, persona.soul_path(), soul)
-
-    return await asyncio.to_thread(hub.identity_payload)
+    return {**payload, "settingsRevision": revision}
 
 
 def _settings_with_form_proxy(hub: Any, args: dict[str, Any]) -> Any:
@@ -191,18 +241,58 @@ async def handle_providers_test(hub: Any, client: Client, req: ProvidersTestRequ
     return (await provider_service.test_provider(settings, provider, model)).payload()
 
 
+def _settings_error(exc: ValueError) -> HubError:
+    if isinstance(exc, SettingsConflictError):
+        return HubError(
+            str(exc),
+            code=exc.code,
+            currentRevision=exc.current_revision,
+            expectedRevision=exc.expected_revision,
+        )
+    if isinstance(exc, (SettingsRecoveryRequired, SettingsOperationMismatch)):
+        return HubError(str(exc), code=exc.code)
+    return HubError(str(exc))
+
+
+def _settings_lock(hub: Any) -> asyncio.Lock:
+    lock = getattr(hub, "_settings_rpc_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        hub._settings_rpc_lock = lock
+    return lock
+
+
 async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest) -> Any:
     args = wire_args(req)
-    policy = getattr(hub, "network_policy", None) or WebNetworkPolicy()
+    async with _settings_lock(hub):
+        try:
+            payload, revision = await asyncio.to_thread(
+                read_settings_snapshot,
+                lambda: _settings_payload(hub, client, args),
+            )
+            payload["settingsRevision"] = revision
+            if req.operation_id:
+                payload["committedOperation"] = await asyncio.to_thread(
+                    lookup_committed_operation,
+                    req.operation_id,
+                )
+            return payload
+        except ValueError as exc:
+            raise _settings_error(exc) from exc
+        except ConfigError as exc:
+            raise HubError("无法读取最新设置，请检查配置文件") from exc
+
+
+def _settings_payload(hub: Any, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+    network = load_web_network_config()
     active_hosts = tuple(getattr(hub, "runtime_bind_hosts", ()) or ())
     active_port = getattr(hub, "runtime_port", None)
     client_ip = getattr(client, "client_ip", "") or ""
     view = hub.views.get(text_arg(args, "session"))
-    current = hub.settings
+    _, current = fresh_settings(hub.base)
     root = view.root if view is not None and workspace_for(view.root) is None else None
     experts = [feat.ExpertConfig.from_spec(spec) for spec in feat.load_experts().values()]
     return {
-        "settingsRevision": compute_settings_revision(),
         "model": current.model,
         "baseUrl": current.base_url,
         "proxy": current.proxy or "",
@@ -219,7 +309,7 @@ async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest)
             "auto_review": current.aux_models.auto_review or "",
         },
         "webSearch": web_search_settings_payload(current),
-        "webNetwork": policy.config.to_payload(
+        "webNetwork": network.to_payload(
             active_hosts=active_hosts,
             active_port=active_port,
             client_ip=client_ip,
@@ -328,12 +418,37 @@ async def handle_settings_models(hub: Any, client: Client, req: SettingsModelsRe
 
 
 async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveRequest) -> Any:
-    """委托统一原子设置服务：先完整校验再落盘，任意一处不合法都零写入。"""
-    args = wire_args(req)
+    """Serialize Hub settings operations while the disk transaction runs off-loop."""
     del client
+    async with _settings_lock(hub):
+        return await _settings_save(hub, req)
+
+
+async def _settings_save(hub: Any, req: SettingsSaveRequest) -> Any:
+    args = wire_args(req)
+    expected = req.expected_revision or req.settings_revision
+    if not expected or (
+        req.expected_revision
+        and req.settings_revision
+        and req.expected_revision != req.settings_revision
+    ):
+        raise HubError(
+            "请先重新加载设置后保存（缺少或不一致的版本）", code="SETTINGS_REVISION_REQUIRED"
+        )
+    # Bind duplicate operation IDs to the exact submitted data, without storing secrets.
+    payload = json.dumps(
+        req.model_dump(mode="json", by_alias=True, exclude_unset=True),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     request_kwargs: dict[str, Any] = {
         "base": hub.base,
         "current": hub.settings,
+        "refresh_persisted": True,
+        "expected_revision": expected,
+        "request_payload": payload,
+        "operation_id": req.operation_id,
         "model": text_arg(args, "model"),
         "base_url": text_arg(args, "baseUrl"),
         "api_key": text_arg(args, "apiKey"),
@@ -382,10 +497,6 @@ async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveReques
         request_kwargs["worktree_post_apply_cmd"] = text_arg(args, "worktreePostApplyCmd")
     if "policyModes" in args and isinstance(args["policyModes"], dict):
         request_kwargs["policy_modes"] = args["policyModes"]
-    if "expectedRevision" in args and args["expectedRevision"] is not None:
-        request_kwargs["expected_revision"] = str(args["expectedRevision"])
-    if "operationId" in args and args["operationId"] is not None:
-        request_kwargs["operation_id"] = str(args["operationId"])
     if not isinstance(request_kwargs["keys"], dict):
         raise HubError("快捷键设置不合法")
     validated_network = None
@@ -394,24 +505,23 @@ async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveReques
             validated_network = validate_web_network_config(args["webNetwork"])
         except ValueError as exc:
             raise HubError(str(exc)) from exc
+    if validated_network is not None:
+        network = validated_network
+        request_kwargs["extra_write"] = lambda: save_web_network_config(network)
     try:
-        result = save_all_settings(AppSettingsSaveRequest(**request_kwargs))
-    except SettingsConflictError as exc:
-        raise HubError(
-            str(exc),
-            code=exc.code,
-            currentRevision=exc.current_revision,
-            expectedRevision=exc.expected_revision,
-        ) from exc
+        result = await asyncio.to_thread(
+            save_all_settings, AppSettingsSaveRequest(**request_kwargs)
+        )
     except ValueError as exc:
-        raise HubError(str(exc)) from exc
+        raise _settings_error(exc) from exc
+    except ConfigError as exc:
+        raise HubError("无法读取最新设置，请检查配置文件") from exc
+    except OSError as exc:
+        raise HubError("设置写入失败，请重新读取核查", code="SETTINGS_RECOVERY_REQUIRED") from exc
     committed_revision = result.settings_revision
-    if validated_network is not None and not result.deduplicated:
-        save_web_network_config(validated_network)
-        committed_revision = bump_settings_revision()
-        policy = getattr(hub, "network_policy", None)
-        if policy is not None:
-            policy.update(validated_network)
+    policy = getattr(hub, "network_policy", None)
+    if policy is not None:
+        policy.reload()
     hub.base = result.base
     hub.settings = result.settings
     hub.refresh_extensions()
@@ -433,12 +543,21 @@ async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveReques
             hub.cancel_suggestions(item)
         hub.publish(item, {"type": "meta", "meta": hub.meta_payload(item)})
     hub.broadcast({"type": "keys", "keys": result.keys, "settingsRevision": committed_revision})
-    return result.keys
+    return {
+        "keys": result.keys,
+        "settingsRevision": committed_revision,
+        "operationId": req.operation_id,
+        "deduplicated": result.deduplicated,
+    }
 
 
 async def handle_server_restart(hub: Any, client: Client, req: ServerRestartRequest) -> Any:
     """触发 Web 服务优雅重启：先返回响应，再延迟退出并原地重新拉起进程。"""
     del client, req
+    try:
+        await asyncio.to_thread(read_settings_snapshot, lambda: None)
+    except ValueError as exc:
+        raise _settings_error(exc) from exc
     callback = getattr(hub, "request_restart", None)
     if not callable(callback):
         raise HubError("当前运行环境不支持从网页重启服务，请在终端手动重启。")

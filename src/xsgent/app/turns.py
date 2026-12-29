@@ -1796,8 +1796,12 @@ async def handle_slash_command(
             renderer.info(f"名称未变化：用户 {session.user_name}；助手 {session.agent_name}")
         # 会话名没变也要保存：全局默认可能还是旧的
         try:
-            persona.update_identity(key, getattr(session, key))
-        except OSError as exc:
+            from xsgent.app.settings_cas import run_settings_cas_transaction
+
+            run_settings_cas_transaction(
+                lambda: persona.update_identity(key, getattr(session, key))
+            )
+        except (OSError, ValueError) as exc:
             renderer.error(f"未能保存为全局默认，仅当前会话生效：{exc}")
             return session, True
         if env_name := persona.identity_env_override(key):

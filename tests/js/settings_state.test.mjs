@@ -260,3 +260,19 @@ test("splitModelNames and normalizeProviderForms handle edge inputs safely", () 
   assert.deepEqual(splitModelNames("a, b\n c , "), ["a", "b", "c"]);
   assert.deepEqual(normalizeProviderForms(null), []);
 });
+
+test("CAS reapply copies only independent changed scalars and refuses overlapping and secret fields", async () => {
+  const { planSettingsReapply } = await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
+  const old = { userName: "Alice", agentName: "Bot", suggestCount: 3, apiKey: "", providers: [] };
+  const draft = { ...old, userName: "Bob", suggestCount: 0, apiKey: "write-only" };
+  const latest = { ...old, agentName: "Updated", userName: "Carol" };
+  assert.deepEqual(planSettingsReapply(old, draft, latest), {
+    patch: { suggestCount: 0 }, blocked: ["userName", "apiKey"],
+  });
+  assert.deepEqual(planSettingsReapply(old, { ...old, userName: "Bob" }, latest), {
+    patch: {}, blocked: ["userName"],
+  });
+  assert.deepEqual(planSettingsReapply(old, { ...old, userName: "Bob" }, { ...old, agentName: "Updated" }), {
+    patch: { userName: "Bob" }, blocked: [],
+  });
+});

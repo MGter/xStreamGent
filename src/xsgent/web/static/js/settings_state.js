@@ -410,3 +410,35 @@ export function reconcileAfterUnknownOutcome(submittedComparable, reloadedCompar
 export function advanceBaselineToSubmitted(submittedComparable) {
   return cloneJson(submittedComparable);
 }
+
+/**
+ * Three-way reapply of independent, non-secret scalar fields only.
+ * Compound settings (provider credentials, hooks, networks, lists) stay in the
+ * old draft for manual review; overlapping edits are never overwritten.
+ * @param {Record<string, unknown>} baseline
+ * @param {Record<string, unknown>} draft
+ * @param {Record<string, unknown>} latest
+ * @returns {{ patch: Record<string, unknown>, blocked: string[] }}
+ */
+export function planSettingsReapply(baseline, draft, latest) {
+  const safe = new Set(["userName", "agentName", "soul", "userProfile", "suggestNext",
+    "suggestCount", "subagentTimeoutSeconds", "maxSubagentDepth", "maxActiveSubagents"]);
+  /** @type {Record<string, unknown>} */
+  const patch = {};
+  /** @type {string[]} */
+  const blocked = [];
+  for (const key of new Set([...Object.keys(baseline), ...Object.keys(draft)])) {
+    if (canonicalStringify(baseline[key]) === canonicalStringify(draft[key])) continue;
+    if (!safe.has(key)) {
+      blocked.push(key);
+      continue;
+    }
+    if (canonicalStringify(latest[key]) === canonicalStringify(draft[key])) continue;
+    if (canonicalStringify(latest[key]) !== canonicalStringify(baseline[key])) {
+      blocked.push(key);
+      continue;
+    }
+    patch[key] = cloneJson(draft[key]);
+  }
+  return { patch, blocked };
+}

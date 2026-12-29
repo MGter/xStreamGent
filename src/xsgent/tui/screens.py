@@ -38,7 +38,8 @@ from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.ask import MAX_CUSTOM_CHARS, AskOutcome, AskRequest, AskResponse
 from xsgent.agent.session import Session, SessionError
 from xsgent.app import providers as provider_service
-from xsgent.app.settings import SettingsSaveRequest, save_all_settings
+from xsgent.app.settings import SettingsSaveRequest, fresh_settings, save_all_settings
+from xsgent.app.settings_cas import read_settings_snapshot
 from xsgent.app.turns import EFFORT_LABELS
 from xsgent.config import (
     API_DEFAULT_BASE_URLS,
@@ -64,6 +65,7 @@ from xsgent.tui.keymap import (
     DEFAULT_KEYS,
     FIXED_KEYS,
     key_display,
+    load_keymap,
     validate_key,
 )
 from xsgent.tui.provider_settings import ProvidersEditor, format_provider_test
@@ -396,9 +398,7 @@ class AskScreen(ModalScreen[AskResponse]):
             parts.append(option.description)
         desc.update(Text(" · ".join(parts), style="dim"))
 
-    def on_option_list_option_highlighted(
-        self, event: OptionList.OptionHighlighted
-    ) -> None:
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         if event.option_id:
             ids = [option.id for option in self.request.options]
             if event.option_id in ids:
@@ -451,16 +451,12 @@ class AskScreen(ModalScreen[AskResponse]):
         if custom is not None:
             text = custom.value.strip()
             if text:
-                self.dismiss(
-                    AskResponse(AskOutcome.CUSTOM, text=text[:MAX_CUSTOM_CHARS])
-                )
+                self.dismiss(AskResponse(AskOutcome.CUSTOM, text=text[:MAX_CUSTOM_CHARS]))
                 return
         picker = self.query_one("#ask-options", OptionList)
         index = picker.highlighted
         if index is not None and 0 <= index < len(self.request.options):
-            self.dismiss(
-                AskResponse(AskOutcome.ANSWERED, option_id=self.request.options[index].id)
-            )
+            self.dismiss(AskResponse(AskOutcome.ANSWERED, option_id=self.request.options[index].id))
 
     def action_focus_custom(self) -> None:
         custom = self._custom_input()
@@ -609,10 +605,11 @@ class SettingsScreen(ModalScreen[SettingsResult]):
     ) -> None:
         super().__init__(classes="floating")
         self.root = root
-        self.base = base
-        self.current = current
+        # Cross-client settings editing must start with a coherent disk snapshot.
+        (self.base, self.current, self.keys), self.settings_revision = read_settings_snapshot(
+            lambda: (*fresh_settings(base), load_keymap())
+        )
         self.override = override
-        self.keys = dict(keys or DEFAULT_KEYS)
         self.title_key = title
         self._last_api = self.current.api if self.current.api in API_KINDS else DEFAULT_API_KIND
 
@@ -994,6 +991,8 @@ class SettingsScreen(ModalScreen[SettingsResult]):
                 SettingsSaveRequest(
                     base=self.base,
                     current=self.current,
+                    expected_revision=self.settings_revision,
+                    refresh_persisted=True,
                     model=self.query_one("#model", Input).value,
                     base_url=self.query_one("#base-url", Input).value,
                     proxy=self.query_one("#proxy", Input).value,

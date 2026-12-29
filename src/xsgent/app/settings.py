@@ -14,8 +14,8 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -24,8 +24,9 @@ from pydantic import SecretStr
 
 from xsgent import persona
 from xsgent.app import providers as provider_service
-from xsgent.app.preferences import edited_settings, save_settings
+from xsgent.app.preferences import edited_settings, load_tui_settings, save_settings
 from xsgent.app.settings_cas import (
+    read_settings_snapshot,
     run_settings_cas_transaction,
 )
 from xsgent.app.view.keymap import DEFAULT_KEYS, load_keymap, save_keymap, validate_keymap
@@ -71,6 +72,7 @@ from xsgent.config import (
     WebSearchConfig,
     config_path,
     has_web_search_config_toml,
+    load_settings,
     load_web_search_store,
     merge_providers,
     normalize_display_name,
@@ -168,6 +170,9 @@ class SettingsSaveRequest:
     config_file_path: Path | None = None
     expected_revision: str | None = None
     operation_id: str | None = None
+    request_payload: str | None = field(default=None, repr=False)
+    refresh_persisted: bool = False
+    extra_write: Callable[[], Any] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -424,9 +429,7 @@ def web_search_settings_payload(
         (ws.model or "")
         if ws is not None
         else (
-            str(raw_source.get("model")).strip()
-            if isinstance(raw_source.get("model"), str)
-            else ""
+            str(raw_source.get("model")).strip() if isinstance(raw_source.get("model"), str) else ""
         )
     )
     base_url = (
@@ -648,9 +651,7 @@ def _validate_web_search_update(
             raise ValueError(f"网页搜索提供方只能是 {choices}：{provider_selected!r}")
         else:
             store["provider"] = provider_selected
-    provider_effective = (
-        str(store.get("provider") or DEFAULT_WEB_SEARCH_PROVIDER).strip().lower()
-    )
+    provider_effective = str(store.get("provider") or DEFAULT_WEB_SEARCH_PROVIDER).strip().lower()
     if provider_effective not in WEB_SEARCH_PROVIDERS:
         choices = "、".join(WEB_SEARCH_PROVIDERS)
         raise ValueError(f"网页搜索提供方只能是 {choices}：{provider_effective!r}")
@@ -783,8 +784,32 @@ def _validate_web_search_update(
     return store, effective
 
 
-def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
-    """两阶段校验并原子保存全部设置；任何校验失败都保证零磁盘写入。"""
+def fresh_settings(base: Settings) -> tuple[Settings, Settings]:
+    """Reload persistent configuration and UI overrides (caller holds settings lock)."""
+    if config_path().exists():
+        try:
+            base = load_settings(require_model=False)
+        except ConfigError as exc:
+            raise ValueError("无法读取最新配置文件，请修正配置后重试") from exc
+    current = persona.with_saved_identity(load_tui_settings(base))
+    if config_path().exists() or load_web_search_store():
+        try:
+            ws = resolve_web_search_config(
+                env=os.environ,
+                path=config_path(),
+                store_cfg=load_web_search_store(),
+                providers=current.providers,
+                default_api_key=current.api_key.get_secret_value(),
+                default_base_url=current.base_url,
+            )
+        except ConfigError:
+            ws = None
+        current = current.model_copy(update={"web_search": ws})
+    return base, current
+
+
+def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], SettingsSaveResult]:
+    """Validate all fields in memory and return a write-only callback."""
     base = request.base
     current = request.current if request.current is not None else base
 
@@ -965,9 +990,7 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
             )
             incoming_fields = _ws_editable_fields(request.web_search)
             current_fields = _ws_editable_fields(current_payload)
-            changed = any(
-                incoming_fields[k] != current_fields.get(k) for k in incoming_fields
-            )
+            changed = any(incoming_fields[k] != current_fields.get(k) for k in incoming_fields)
             if wants_key_change or changed:
                 raise ValueError(
                     "网页搜索当前由 config.toml 的 [web_search] 只读接管，界面保存无法覆盖；"
@@ -998,8 +1021,10 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
                     path=cfg_path,
                 )
                 ws_updated = True
-    if not ws_updated and not has_web_search_config_toml(cfg_path) and (
-        managed is not None or api_key is not None
+    if (
+        not ws_updated
+        and not has_web_search_config_toml(cfg_path)
+        and (managed is not None or api_key is not None)
     ):
         try:
             recomputed_ws = resolve_web_search_config(
@@ -1021,9 +1046,7 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
     settings = settings.model_copy(update=choices)
 
     # ---- 阶段 2：在共享锁 + CAS 保护下校验世代并依次原子落盘 ---------------------
-    cas_config_dir = cfg_path.parent
-
-    def _commit_writes() -> tuple[Settings, Settings, bool]:
+    def _commit_writes() -> SettingsSaveResult:
         nonlocal settings, managed
         if validated_keys is not None:
             save_keymap(validated_keys)
@@ -1059,41 +1082,67 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
             persona.write_text(persona.soul_path(), request.soul)
         if request.user_profile is not None:
             persona.write_text(persona.user_profile_path(), request.user_profile)
-        return committed_settings, committed_base, changed_names
-
-    written, cas_outcome = run_settings_cas_transaction(
-        _commit_writes,
-        expected_revision=request.expected_revision,
-        operation_id=request.operation_id,
-        config_dir=cas_config_dir,
-    )
-    if cas_outcome.deduplicated or written is None:
-        merged_keys = load_keymap() if validated_keys is not None else dict(DEFAULT_KEYS)
+        if request.extra_write is not None:
+            request.extra_write()
         return SettingsSaveResult(
-            settings=current,
-            base=base,
-            keys=merged_keys,
-            names_changed=False,
-            refresh_models=False,
-            settings_revision=cas_outcome.revision,
-            deduplicated=True,
+            settings=committed_settings,
+            base=committed_base,
+            keys=load_keymap(),
+            names_changed=changed_names,
+            refresh_models=(
+                committed_settings.base_url,
+                committed_settings.api_key,
+                committed_settings.providers,
+            )
+            != (current.base_url, current.api_key, current.providers),
         )
 
-    settings, new_base, names_changed = written
-    refresh_models = (settings.base_url, settings.api_key, settings.providers) != (
-        current.base_url,
-        current.api_key,
-        current.providers,
+    return _commit_writes
+
+
+def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
+    """Serialize actual validation, persistent writes and commit marker under one lock."""
+    # Preserve pure/no-write preflight for callers of the original local API.
+    if request.expected_revision is None:
+        _prepare_settings_save(request)
+
+    def prepare() -> Callable[[], SettingsSaveResult]:
+        if not request.refresh_persisted:
+            return _prepare_settings_save(request)
+        base, current = fresh_settings(request.base)
+        return _prepare_settings_save(
+            replace(
+                request,
+                base=base,
+                current=current,
+                provider_existing=current.providers,
+            )
+        )
+
+    def unreachable() -> SettingsSaveResult:
+        raise AssertionError("settings prepare callback missing")
+
+    written, outcome = run_settings_cas_transaction(
+        unreachable,
+        prepare_fn=prepare,
+        expected_revision=request.expected_revision,
+        operation_id=request.operation_id,
+        request_payload=request.request_payload,
     )
-    merged_keys = load_keymap() if validated_keys is not None else dict(DEFAULT_KEYS)
+    if written is not None:
+        return replace(written, settings_revision=outcome.revision)
+    # Deduplication never overwrites live Hub state with stale request values.
+    (base, current, keys), _ = read_settings_snapshot(
+        lambda: (*fresh_settings(request.base), load_keymap())
+    )
     return SettingsSaveResult(
-        settings=settings,
-        base=new_base,
-        keys=merged_keys,
-        names_changed=names_changed,
-        refresh_models=refresh_models,
-        settings_revision=cas_outcome.revision,
-        deduplicated=False,
+        settings=current,
+        base=base,
+        keys=keys,
+        names_changed=False,
+        refresh_models=False,
+        settings_revision=outcome.revision,
+        deduplicated=True,
     )
 
 
@@ -1114,6 +1163,22 @@ def _set_section_key(lines: list[str], start: int, end: int, key: str, literal: 
 
 
 def set_plugin_enabled(
+    name: str,
+    enabled: bool,
+    *,
+    workspace: str | Path | None = None,
+    path: Path | None = None,
+) -> Path:
+    target = config_path() if path is None else path
+    result, _ = run_settings_cas_transaction(
+        lambda: _set_plugin_enabled(name, enabled, workspace=workspace, path=target),
+        config_dir=target.parent,
+    )
+    assert result is not None
+    return result
+
+
+def _set_plugin_enabled(
     name: str,
     enabled: bool,
     *,

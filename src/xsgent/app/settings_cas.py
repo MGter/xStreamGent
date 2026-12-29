@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -27,6 +29,7 @@ from xsgent.config import config_path
 
 _CAS_STATE_FILENAME = ".settings_cas_state.json"
 _CAS_LOCK_FILENAME = ".settings_cas.lock"
+_CAS_BACKUP_FILENAME = ".settings_cas_backup.json"
 _MAX_RECORDED_OPERATIONS = 128
 
 # 纳入共享持久域指纹的相对文件名（按字典序稳定哈希）
@@ -34,16 +37,24 @@ _OVERLAPPING_SETTINGS_FILES: tuple[str, ...] = (
     "SOUL.md",
     "USER.md",
     "config.toml",
-    "disabled_skills.json",
+    "skills.json",
     "experts.json",
     "hooks.json",
     "identity.json",
-    "keymap.json",
-    "preferences.json",
+    "tui-keys.json",
+    "tui-settings.json",
     "providers.json",
-    "web_network.json",
-    "web_search.json",
+    "web-network.json",
+    "web-search.json",
 )
+
+
+class SettingsRecoveryRequired(ValueError):
+    code = "SETTINGS_RECOVERY_REQUIRED"
+
+
+class SettingsOperationMismatch(ValueError):
+    code = "SETTINGS_OPERATION_MISMATCH"
 
 
 class SettingsConflictError(ValueError):
@@ -89,6 +100,12 @@ def _atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
             os.fsync(handle.fileno())
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, path)
+        if os.name == "posix":
+            fd_dir = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd_dir)
+            finally:
+                os.close(fd_dir)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -105,9 +122,11 @@ def _load_or_init_state_unlocked(state_path: Path, *, allow_create: bool) -> dic
                     "generation": max(0, gen),
                     "hmac_secret": raw["hmac_secret"],
                     "recent_operations": dict(ops) if isinstance(ops, dict) else {},
+                    "pending": raw.get("pending"),
                 }
         except (OSError, ValueError, TypeError):
             pass
+        raise SettingsRecoveryRequired("设置事务状态损坏，需人工核查，禁止继续写入")
     state = {
         "generation": 0,
         "hmac_secret": secrets.token_hex(32),
@@ -127,8 +146,8 @@ def _compute_revision_unlocked(root: Path, state: dict[str, Any]) -> str:
         if file_path.is_file():
             try:
                 content = file_path.read_bytes()
-            except OSError:
-                mac.update(f"err:{rel}\n".encode())
+            except OSError as exc:
+                raise SettingsRecoveryRequired("设置文件不可读，禁止继续写入") from exc
             else:
                 mac.update(f"file:{rel}:{len(content)}\n".encode())
                 mac.update(content)
@@ -139,23 +158,111 @@ def _compute_revision_unlocked(root: Path, state: dict[str, Any]) -> str:
     return f"rev1:{generation}:{digest}"
 
 
-def compute_settings_revision(config_dir: Path | None = None) -> str:
-    """在共享锁内读取当前共享持久域的一致不透明 ``settingsRevision``。"""
+def _write_recovery_backup(root: Path, state: dict[str, Any], revision: str) -> None:
+    files: dict[str, str | None] = {}
+    for name in _OVERLAPPING_SETTINGS_FILES:
+        path = root / name
+        files[name] = (
+            base64.b64encode(path.read_bytes()).decode("ascii") if path.is_file() else None
+        )
+    if _compute_revision_unlocked(root, state) != revision:
+        raise SettingsRecoveryRequired("设置文件备份期间被外部修改，未启动事务")
+    # Local operator-only, mode 0600. Never passed over RPC or logged.
+    _atomic_write_private_json(
+        root / _CAS_BACKUP_FILENAME, {"revision": revision, "files_base64": files}
+    )
+
+
+def _remove_recovery_backup(root: Path) -> None:
+    # If cleanup fails after a committed transaction, do not falsely report failed write.
+    with contextlib.suppress(OSError):
+        (root / _CAS_BACKUP_FILENAME).unlink(missing_ok=True)
+
+
+def settings_recovery_status(config_dir: Path | None = None) -> dict[str, Any]:
+    """Local read-only diagnostic; returns filenames only, never backup contents.
+
+    If a partial transaction is present, stop all writers and compare the 0600
+    .settings_cas_backup.json file with the live files. Restore the old content
+    manually after checking external changes and preserving the live files; a
+    subsequent locked read clears the marker only when the keyed old fingerprint
+    matches exactly. Never delete the coordinator state file to bypass recovery.
+    There is no automatic rollback when the intervening writer is unknown.
+    """
     root = _resolve_config_dir(config_dir)
-    lock_path = root / _CAS_LOCK_FILENAME
-    state_path = root / _CAS_STATE_FILENAME
-    # 若状态文件尚不存在，短暂取独占锁初始化本地 HMAC 密钥以保证跨进程一致
-    if not state_path.exists():
-        with hold_io_lock(lock_path, exclusive=True, blocking=True) as locked:
-            if not locked:
-                raise ValueError("无法获取设置协调锁")
-            state = _load_or_init_state_unlocked(state_path, allow_create=True)
-            return _compute_revision_unlocked(root, state)
-    with hold_io_lock(lock_path, exclusive=False, blocking=True) as locked:
+    with hold_io_lock(root / _CAS_LOCK_FILENAME, exclusive=True, blocking=True) as locked:
         if not locked:
             raise ValueError("无法获取设置协调锁")
-        state = _load_or_init_state_unlocked(state_path, allow_create=False)
-        return _compute_revision_unlocked(root, state)
+        state = _load_or_init_state_unlocked(root / _CAS_STATE_FILENAME, allow_create=False)
+        pending = state.get("pending")
+        if pending is None:
+            return {"pending": False}
+        changed: list[str] = []
+        valid_backup = False
+        try:
+            backup = json.loads((root / _CAS_BACKUP_FILENAME).read_text(encoding="utf-8"))
+            files = backup["files_base64"]
+            if backup["revision"] == pending["before"]:
+                valid_backup = all(name in files for name in _OVERLAPPING_SETTINGS_FILES)
+                for name in _OVERLAPPING_SETTINGS_FILES:
+                    path = root / name
+                    live = (
+                        base64.b64encode(path.read_bytes()).decode("ascii")
+                        if path.is_file()
+                        else None
+                    )
+                    if live != files[name]:
+                        changed.append(name)
+        except (OSError, ValueError, KeyError, TypeError):
+            valid_backup = False
+        return {
+            "pending": True,
+            "backupAvailable": valid_backup,
+            "changedFiles": changed if valid_backup else None,
+        }
+
+
+def _check_pending(root: Path, state: dict[str, Any]) -> None:
+    pending = state.get("pending")
+    if pending is None:
+        _remove_recovery_backup(root)
+        return
+    if isinstance(pending, dict) and pending.get("before") == _compute_revision_unlocked(
+        root, state
+    ):
+        # No persisted change: safe to discard the interrupted intent.
+        state.pop("pending", None)
+        _atomic_write_private_json(root / _CAS_STATE_FILENAME, state)
+        _remove_recovery_backup(root)
+        return
+    raise SettingsRecoveryRequired("设置事务未完整结算，请核查持久文件；禁止继续写入/返回旧快照")
+
+
+def read_settings_snapshot[T](
+    read_fn: Callable[[], T],
+    config_dir: Path | None = None,
+) -> tuple[T, str]:
+    """Read persisted fields and their revision under one coordinator lock."""
+    root = _resolve_config_dir(config_dir)
+    with hold_io_lock(root / _CAS_LOCK_FILENAME, exclusive=True, blocking=True) as locked:
+        if not locked:
+            raise ValueError("无法获取设置协调锁")
+        state = _load_or_init_state_unlocked(root / _CAS_STATE_FILENAME, allow_create=True)
+        _check_pending(root, state)
+        before = _compute_revision_unlocked(root, state)
+        value = read_fn()
+        after = _compute_revision_unlocked(root, state)
+        if before != after:
+            raise SettingsConflictError(
+                "设置文件读取期间被外部修改，请重试",
+                expected_revision=before,
+                current_revision=after,
+            )
+        return value, after
+
+
+def compute_settings_revision(config_dir: Path | None = None) -> str:
+    return read_settings_snapshot(lambda: None, config_dir)[1]
 
 
 def lookup_committed_operation(
@@ -163,21 +270,20 @@ def lookup_committed_operation(
     *,
     config_dir: Path | None = None,
 ) -> dict[str, Any] | None:
-    """失联后只读核验 ``operationId`` 是否已真实落盘。"""
+    """Read-only committed fact (never disclose keyed request digest)."""
     op_id = operation_id.strip()
     if not op_id:
         return None
     root = _resolve_config_dir(config_dir)
-    lock_path = root / _CAS_LOCK_FILENAME
-    state_path = root / _CAS_STATE_FILENAME
-    if not state_path.exists():
-        return None
-    with hold_io_lock(lock_path, exclusive=False, blocking=True) as locked:
+    with hold_io_lock(root / _CAS_LOCK_FILENAME, exclusive=True, blocking=True) as locked:
         if not locked:
             raise ValueError("无法获取设置协调锁")
-        state = _load_or_init_state_unlocked(state_path, allow_create=False)
+        state = _load_or_init_state_unlocked(root / _CAS_STATE_FILENAME, allow_create=True)
+        _check_pending(root, state)
         entry = state.get("recent_operations", {}).get(op_id)
-        return dict(entry) if isinstance(entry, dict) else None
+        if isinstance(entry, dict):
+            return {k: entry[k] for k in ("revision", "committed_at") if k in entry}
+        return None
 
 
 def run_settings_cas_transaction[T](
@@ -186,6 +292,8 @@ def run_settings_cas_transaction[T](
     expected_revision: str | None = None,
     operation_id: str | None = None,
     config_dir: Path | None = None,
+    request_payload: str | None = None,
+    prepare_fn: Callable[[], Callable[[], T]] | None = None,
 ) -> tuple[T | None, SettingsCasOutcome]:
     """在排他锁内执行设置 CAS 校验、写盘回调与世代递增。
 
@@ -202,9 +310,17 @@ def run_settings_cas_transaction[T](
         if not locked:
             raise ValueError("无法获取设置协调锁")
         state = _load_or_init_state_unlocked(state_path, allow_create=True)
+        _check_pending(root, state)
+        digest = hmac.new(
+            state["hmac_secret"].encode("ascii"),
+            (request_payload or "").encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
         if op_id is not None:
             existing_op = state["recent_operations"].get(op_id)
             if isinstance(existing_op, dict) and isinstance(existing_op.get("revision"), str):
+                if existing_op.get("request_digest") != digest:
+                    raise SettingsOperationMismatch("operationId 已用于不同的请求")
                 return None, SettingsCasOutcome(
                     revision=existing_op["revision"],
                     deduplicated=True,
@@ -218,7 +334,27 @@ def run_settings_cas_transaction[T](
                 current_revision=current_revision,
             )
 
-        result = write_fn()
+        if prepare_fn is not None:
+            write_fn = prepare_fn()
+        if _compute_revision_unlocked(root, state) != current_revision:
+            raise SettingsConflictError(
+                "设置文件在校验期间被外部修改",
+                expected_revision=current_revision,
+                current_revision=_compute_revision_unlocked(root, state),
+            )
+        # Backup old files before intent; no raw bytes in the commit ledger.
+        _write_recovery_backup(root, state, current_revision)
+        state["pending"] = {"before": current_revision, "operation_id": op_id}
+        _atomic_write_private_json(state_path, state)
+        try:
+            result = write_fn()
+        except BaseException:
+            # A no-write failure is safe to clear. A partial write instead blocks readers/writers.
+            if _compute_revision_unlocked(root, state) == current_revision:
+                state.pop("pending", None)
+                _atomic_write_private_json(state_path, state)
+                _remove_recovery_backup(root)
+            raise
 
         state["generation"] = int(state.get("generation", 0)) + 1
         new_revision = _compute_revision_unlocked(root, state)
@@ -227,13 +363,16 @@ def run_settings_cas_transaction[T](
             ops[op_id] = {
                 "revision": new_revision,
                 "committed_at": datetime.now(UTC).isoformat(),
+                "request_digest": digest,
             }
             if len(ops) > _MAX_RECORDED_OPERATIONS:
                 # 保留最新的记录
                 for old_key in list(ops.keys())[:-_MAX_RECORDED_OPERATIONS]:
                     ops.pop(old_key, None)
             state["recent_operations"] = ops
+        state.pop("pending", None)
         _atomic_write_private_json(state_path, state)
+        _remove_recovery_backup(root)
         return result, SettingsCasOutcome(revision=new_revision, deduplicated=False)
 
 
@@ -246,6 +385,7 @@ def bump_settings_revision(config_dir: Path | None = None) -> str:
         if not locked:
             raise ValueError("无法获取设置协调锁")
         state = _load_or_init_state_unlocked(state_path, allow_create=True)
+        _check_pending(root, state)
         state["generation"] = int(state.get("generation", 0)) + 1
         new_revision = _compute_revision_unlocked(root, state)
         _atomic_write_private_json(state_path, state)

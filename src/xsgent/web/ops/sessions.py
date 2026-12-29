@@ -31,6 +31,8 @@ from xsgent.app.preferences import (
     save_web_panel,
     set_session_pinned,
 )
+from xsgent.app.settings import fresh_settings
+from xsgent.app.settings_cas import run_settings_cas_transaction
 from xsgent.app.view.display import (
     shorten_path,
 )
@@ -405,17 +407,34 @@ async def handle_session_suggest(hub: Any, client: Client, req: SessionSuggestRe
     if scope == "global":
         if not isinstance(enabled, bool):
             raise HubError("全局开关必须为布尔值")
-        new_settings = hub.settings.model_copy(update={"suggest_next": enabled})
-        save_settings(hub.base, new_settings)
-        hub.settings = new_settings
-        for item in hub.views.values():
-            if not hub.suggest_enabled(item):
-                hub.cancel_suggestions(item)
-            hub.publish(item, {"type": "meta", "meta": hub.meta_payload(item)})
-        view = hub.views.get(text_arg(args, "session"))
-        if view is not None:
-            return {"suggest": hub.meta_payload(view)["suggest"]}
-        return {"suggest": {"enabled": enabled, "global": enabled, "override": None}}
+
+        # Single-field compatibility path: reload the latest persisted values under
+        # the same lock before rewriting the preference file.
+        def write():
+            base, live = fresh_settings(hub.base)
+            new = live.model_copy(update={"suggest_next": enabled})
+            save_settings(base, new)
+            return base, new
+
+        from xsgent.web.ops.settings import _settings_lock
+
+        async with _settings_lock(hub):
+            try:
+                written, _ = await asyncio.to_thread(run_settings_cas_transaction, write)
+            except ValueError as exc:
+                raise HubError(
+                    str(exc), code=getattr(exc, "code", "SETTINGS_WRITE_FAILED")
+                ) from exc
+            assert written is not None
+            hub.base, hub.settings = written
+            for item in hub.views.values():
+                if not hub.suggest_enabled(item):
+                    hub.cancel_suggestions(item)
+                hub.publish(item, {"type": "meta", "meta": hub.meta_payload(item)})
+            view = hub.views.get(text_arg(args, "session"))
+            if view is not None:
+                return {"suggest": hub.meta_payload(view)["suggest"]}
+            return {"suggest": {"enabled": enabled, "global": enabled, "override": None}}
     if enabled is not None and not isinstance(enabled, bool):
         raise HubError("会话开关必须为布尔值或 null")
     view = await hub.ensure_view(args)
