@@ -14,10 +14,10 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.sandbox_landlock_exec import (
@@ -32,9 +32,58 @@ class SandboxUnavailable(RuntimeError):
     """没有可用沙箱后端，或沙箱无法按策略启动。"""
 
 
+CapabilityStatus = Literal["verified", "partial", "unavailable", "disabled"]
+
+
+@dataclass(frozen=True)
+class SandboxCapabilities:
+    """0036 多维沙箱能力声明（绝不把仅写限制标为全维度 full）。"""
+
+    fs_write: CapabilityStatus = "unavailable"
+    fs_read: CapabilityStatus = "unavailable"
+    network: CapabilityStatus = "unavailable"
+    ipc: CapabilityStatus = "unavailable"
+    env_profile: CapabilityStatus = "unavailable"
+    process_scope: CapabilityStatus = "unavailable"
+    notes: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "fs_write": self.fs_write,
+            "fs_read": self.fs_read,
+            "network": self.network,
+            "ipc": self.ipc,
+            "env_profile": self.env_profile,
+            "process_scope": self.process_scope,
+            "notes": list(self.notes),
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> SandboxCapabilities | None:
+        if not isinstance(data, dict):
+            return None
+        valid = {"verified", "partial", "unavailable", "disabled"}
+
+        def _cap(key: str) -> CapabilityStatus:
+            val = str(data.get(key, "unavailable"))
+            return val if val in valid else "unavailable"  # type: ignore[return-value]
+
+        raw_notes = data.get("notes")
+        notes = tuple(str(x) for x in raw_notes) if isinstance(raw_notes, list) else ()
+        return cls(
+            fs_write=_cap("fs_write"),
+            fs_read=_cap("fs_read"),
+            network=_cap("network"),
+            ipc=_cap("ipc"),
+            env_profile=_cap("env_profile"),
+            process_scope=_cap("process_scope"),
+            notes=notes,
+        )
+
+
 @dataclass(frozen=True)
 class SandboxExecutionPolicy:
-    """一次工具调用使用的沙箱策略。"""
+    """一次工具调用使用的沙箱策略（0036 扩展多维隔离控制，保持旧字段向后兼容）。"""
 
     mode: SandboxMode
     workspace_root: Path
@@ -42,6 +91,10 @@ class SandboxExecutionPolicy:
     granted_writable_roots: tuple[Path, ...] = ()
     env_tmp_dir: Path | None = None
     session_id: str | None = None
+    network_mode: Literal["deny", "allow"] = "deny"
+    strict_isolation: bool = False
+    read_only_roots: tuple[Path, ...] = ()
+    env_profile: str = "model_exec"
 
 
 @dataclass(frozen=True)
@@ -80,11 +133,12 @@ _ENFORCEMENT_LABELS = {"full": "完整强制执行", "partial": "部分强制执
 
 @dataclass(frozen=True)
 class SandboxBackend:
-    """用于展示的后端信息。"""
+    """用于展示的后端信息（附可选多维能力向量）。"""
 
     name: str
     enforcement: str
     detail: str = ""
+    capabilities: SandboxCapabilities | None = field(default=None, compare=False)
 
     @property
     def label(self) -> str:
@@ -207,15 +261,128 @@ def classify_failure(
 _BWRAP_RUNNER_FAILURE = RunnerFailureRule(fatal_signatures=("bwrap: ",))
 
 
+def _resolve_active_toolchain_ro_roots() -> list[Path]:
+    """解析当前激活解释器/虚拟环境 realpath 所在只读根（仅挂工具目录，绝不挂整个 $HOME）。"""
+    home = Path.home().resolve()
+    candidates = [
+        Path(sys.executable).resolve().parent.parent,
+        Path(sys.prefix).resolve(),
+        Path(sys.base_prefix).resolve(),
+    ]
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for cand in candidates:
+        if not cand.exists() or cand in seen:
+            continue
+        if cand == home or cand == Path("/"):
+            continue
+        seen.add(cand)
+        roots.append(cand)
+    return roots
+
+
 class BwrapProvider:
-    """bubblewrap 后端：只读挂载宿主文件树，工作区额外 bind 为可写。"""
+    """bubblewrap 后端：支持兼容写隔离与 0036 严格网络/读/IPC 隔离。"""
 
     def __init__(self) -> None:
-        self._backend = SandboxBackend("bwrap", "full")
+        self._backend = SandboxBackend(
+            "bwrap",
+            "full",
+            capabilities=SandboxCapabilities(
+                fs_write="verified",
+                fs_read="partial",
+                network="disabled",
+                ipc="partial",
+                env_profile="verified",
+                process_scope="verified",
+                notes=("strict_isolation_supported",),
+            ),
+        )
+
+    def _confine_strict(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv:
+        ws_root = policy.workspace_root.resolve()
+        home = Path.home().resolve()
+        if ws_root == home or ws_root == Path("/"):
+            raise SandboxUnavailable(
+                "POLICY_UNAVAILABLE：严格读隔离模式下工作区不能是宿主 HOME 或根目录"
+            )
+        payload = [
+            "bwrap",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--clearenv",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--die-with-parent",
+        ]
+        if policy.network_mode == "deny":
+            payload.append("--unshare-net")
+
+        ro_mounts: list[Path] = []
+        for sys_dir in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"):
+            p_dir = Path(sys_dir)
+            if p_dir.exists():
+                ro_mounts.append(p_dir)
+        for tc_root in _resolve_active_toolchain_ro_roots():
+            if not any(tc_root == m or m in tc_root.parents for m in ro_mounts):
+                ro_mounts.append(tc_root)
+        for ro_extra in policy.read_only_roots:
+            resolved = ro_extra.resolve()
+            if resolved == home or resolved == Path("/"):
+                raise SandboxUnavailable(
+                    f"POLICY_UNAVAILABLE：严格读隔离拒绝挂载宽泛目录 {resolved}"
+                )
+            if resolved.exists() and resolved not in ro_mounts:
+                ro_mounts.append(resolved)
+        for m in ro_mounts:
+            payload += ["--ro-bind", str(m), str(m)]
+
+        from xsgent.agent.process_environment import build_target_env
+
+        target_env = build_target_env(
+            profile="model_exec",
+            env_tmp_dir=policy.env_tmp_dir or Path("/tmp"),
+            strict_home=True,
+            private_home=policy.env_tmp_dir or Path("/tmp"),
+            is_windows=False,
+        ).env
+        for k, v in sorted(target_env.items()):
+            payload += ["--setenv", k, v]
+
+        bind_roots: list[Path] = []
+        if policy.mode is SandboxMode.WORKSPACE_WRITE:
+            bind_roots.append(ws_root)
+            bind_roots.extend(validated_additional_writable_roots(policy))
+        else:
+            payload += ["--ro-bind", str(ws_root), str(ws_root)]
+        for granted in validated_granted_writable_roots(policy):
+            if granted not in bind_roots:
+                bind_roots.append(granted)
+        for root in bind_roots:
+            payload += ["--bind", str(root), str(root)]
+        payload += ["--", *argv]
+        return ConfinedArgv(
+            argv=payload,
+            enforcement="full",
+            denial_signatures=(
+                "read-only file system",
+                "只读文件系统",
+                "no such file or directory",
+                "network is unreachable",
+                "permission denied",
+            ),
+            runner_failure_rules=(_BWRAP_RUNNER_FAILURE,),
+        )
 
     def confine(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv:
         if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
             return ConfinedArgv(list(argv), "none", (), ())
+        if policy.strict_isolation:
+            return self._confine_strict(argv, policy)
 
         payload = [
             "bwrap",
@@ -257,7 +424,20 @@ class LandlockProvider:
     def __init__(self, abi: int) -> None:
         self._abi = abi
         self._enforcement = enforcement_for_abi(abi)
-        self._backend = SandboxBackend("landlock", self._enforcement, detail=f"ABI {abi}")
+        self._backend = SandboxBackend(
+            "landlock",
+            self._enforcement,
+            detail=f"ABI {abi}",
+            capabilities=SandboxCapabilities(
+                fs_write="verified" if self._enforcement == "full" else "partial",
+                fs_read="partial",
+                network="unavailable",
+                ipc="unavailable",
+                env_profile="verified",
+                process_scope="partial",
+                notes=("write_only_landlock",),
+            ),
+        )
         self._runner_failure = RunnerFailureRule(
             fatal_signatures=(HELPER_ERROR_PREFIX,),
             allowed_exit_codes=(HELPER_FAILURE_EXIT,),
@@ -266,6 +446,11 @@ class LandlockProvider:
     def confine(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv:
         if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
             return ConfinedArgv(list(argv), "none", (), ())
+        if policy.strict_isolation:
+            raise SandboxUnavailable(
+                "POLICY_UNAVAILABLE：Landlock 当前仅强制文件写约束，"
+                "无法满足严格读/网络隔离策略，拒绝降级执行"
+            )
 
         payload = [
             sys.executable,
@@ -357,6 +542,10 @@ def select_sandbox_provider() -> SandboxProvider | None:
             from xsgent.agent.sandbox_windows import select_windows_provider
 
             _cached_provider = select_windows_provider()
+        elif sys.platform == "darwin":
+            from xsgent.agent.sandbox_darwin import select_darwin_provider
+
+            _cached_provider = select_darwin_provider()
         else:
             _cached_provider = None
         _probe_ready = True

@@ -11,10 +11,16 @@ from pathlib import Path
 from typing import Any
 
 from xsgent.agent.permissions import SandboxMode
-from xsgent.agent.sandbox_linux import SandboxBackend, SandboxExecutionPolicy
+from xsgent.agent.sandbox_linux import (
+    SandboxBackend,
+    SandboxCapabilities,
+    SandboxExecutionPolicy,
+    SandboxUnavailable,
+)
 from xsgent.agent.telemetry import CommandMeta, ReasonCode, ToolExecMeta, ToolStatus
 
 PROTOCOL_VERSION = 1
+PROTOCOL_POLICY_VERSION = 2
 # 单行上限：read_file / run_command 的输出本身已截断到几十 KB，这里留足余量
 MAX_LINE_BYTES = 64 * 1024 * 1024
 
@@ -70,16 +76,25 @@ def policy_to_json(
     policy: SandboxExecutionPolicy, *, posix: bool | None = None
 ) -> dict[str, Any]:
     return {
+        "policy_version": PROTOCOL_POLICY_VERSION,
         "mode": policy.mode.value,
         "workspace_root": _serialize_policy_path(policy.workspace_root, posix=posix),
         "additional_writable_roots": [
             _serialize_policy_path(root, posix=posix) for root in policy.additional_writable_roots
         ],
         "session_id": policy.session_id,
+        "network_mode": policy.network_mode,
+        "strict_isolation": policy.strict_isolation,
+        "env_profile": policy.env_profile,
+        "read_only_roots": [
+            _serialize_policy_path(root, posix=posix) for root in policy.read_only_roots
+        ],
     }
 
 
 def policy_from_json(data: dict[str, Any]) -> SandboxExecutionPolicy:
+    net_raw = str(data.get("network_mode") or "deny")
+    network_mode = "allow" if net_raw == "allow" else "deny"
     return SandboxExecutionPolicy(
         mode=SandboxMode(str(data["mode"])),
         workspace_root=Path(str(data["workspace_root"])),
@@ -87,23 +102,67 @@ def policy_from_json(data: dict[str, Any]) -> SandboxExecutionPolicy:
             Path(str(root)) for root in data.get("additional_writable_roots") or ()
         ),
         session_id=data.get("session_id"),
+        network_mode=network_mode,  # type: ignore[arg-type]
+        strict_isolation=bool(data.get("strict_isolation", False)),
+        env_profile=str(data.get("env_profile") or "model_exec"),
+        read_only_roots=tuple(
+            Path(str(root)) for root in data.get("read_only_roots") or ()
+        ),
     )
 
 
-def backend_to_json(backend: SandboxBackend | None) -> dict[str, str] | None:
+def backend_to_json(backend: SandboxBackend | None) -> dict[str, Any] | None:
     if backend is None:
         return None
-    return {"name": backend.name, "enforcement": backend.enforcement, "detail": backend.detail}
+    payload: dict[str, Any] = {
+        "name": backend.name,
+        "enforcement": backend.enforcement,
+        "detail": backend.detail,
+    }
+    if backend.capabilities is not None:
+        payload["capabilities"] = backend.capabilities.to_dict()
+    return payload
 
 
 def backend_from_json(data: Any) -> SandboxBackend | None:
     if not isinstance(data, dict):
         return None
+    caps = SandboxCapabilities.from_dict(data.get("capabilities"))
     return SandboxBackend(
         str(data.get("name", "")),
         str(data.get("enforcement", "")),
         detail=str(data.get("detail", "")),
+        capabilities=caps,
     )
+
+
+def validate_remote_strict_capability(
+    policy: SandboxExecutionPolicy,
+    backend: SandboxBackend | None,
+    *,
+    peer_policy_version: int = 1,
+) -> None:
+    """0036 S4：远端协议版本或能力不足时，严格隔离请求必须 fail-closed。"""
+    if not policy.strict_isolation:
+        return
+    if peer_policy_version < PROTOCOL_POLICY_VERSION:
+        raise SandboxUnavailable(
+            f"POLICY_UNAVAILABLE：远端主机协议版本过旧"
+            f"（v{peer_policy_version} < v{PROTOCOL_POLICY_VERSION}），"
+            "无法验证严格隔离策略"
+        )
+    if backend is None or backend.capabilities is None:
+        raise SandboxUnavailable("POLICY_UNAVAILABLE：远端主机未声明多维沙箱能力，拒绝严格模式执行")
+    caps = backend.capabilities
+    if policy.network_mode == "deny" and caps.network != "verified":
+        raise SandboxUnavailable(
+            f"POLICY_UNAVAILABLE：远端沙箱 {backend.name} 网络隔离能力为 "
+            f"{caps.network}，拒绝静默降级"
+        )
+    if caps.fs_read != "verified" and "strict_isolation_supported" not in caps.notes:
+        raise SandboxUnavailable(
+            f"POLICY_UNAVAILABLE：远端沙箱 {backend.name} 读隔离能力为 {caps.fs_read}，拒绝静默降级"
+        )
 
 
 def tool_meta_to_json(meta: ToolExecMeta) -> dict[str, Any]:

@@ -724,93 +724,115 @@ async def run_agent_turn_unlocked(
     effective_registry = (
         registry.fork(include=lambda tool: tool.read_only) if read_only_turn else registry
     )
-    agent = Agent(
-        llm=llm,
-        compact_llm=compact_llm,  # 上下文压缩用客户端（模型支持 low 思考时自动降级提速）
-        context_budget_for=lambda child_model: model_catalog.effective_context_budget(
-            settings, child_model
-        )[0],
-        judge_llm=judge_llm,  # /goal 评估器客户端（None 时用 llm）
-        instruction_cleaning=cleaning,  # 过长 AGENTS.md 先清洗再注入（None 关闭）
-        cleaning_llm=cleaning_llm,  # 清洗用客户端（None 时用 llm）
-        web_digest_llm=digest_llm,  # web_digest 裁剪用客户端（None 时用 llm）
-        web_digest_model=digest_model,  # web_digest 裁剪用模型名（用于记账）
-        supports_vision=model_catalog.model_supports_vision(settings, model),
-        registry=effective_registry,
-        approval_service=approval,  # 写文件/执行命令时按会话策略询问
-        auto_review=auto_review_runtime,  # 实验性 auto 预设的 LLM 评审器（未启用时为 None）
-        ask_service=ask,  # 模型调用 ask_user 时向用户提问
-        max_context_tokens=effective_max_context,  # 上下文预算（自动跟随模型目录窗口）
-        compact_keep_tokens=explicit_keep,  # None 时按上下文预算比例自动留足最近原文
-        goal_max_rounds=settings.goal_max_rounds,  # 单个目标最多自动推进轮数
-        max_turns=(max_turns_override if max_turns_override is not None else settings.max_turns),
-        max_budget_usd=max_budget_usd,
-        model_price=(
-            find_model_price(settings, session.model or settings.model)
-            if max_budget_usd is not None
-            else None
+    from xsgent.agent.runtime_config import (
+        AgentCallbacks,
+        AgentDependencies,
+        AgentOptions,
+        BranchOptions,
+        ContextOptions,
+        TurnLimits,
+    )
+
+    agent = Agent.from_runtime(
+        deps=AgentDependencies(
+            llm=llm,
+            compact_llm=compact_llm,
+            context_budget_for=lambda child_model: model_catalog.effective_context_budget(
+                settings, child_model
+            )[0],
+            judge_llm=judge_llm,
+            instruction_cleaning=cleaning,
+            cleaning_llm=cleaning_llm,
+            web_digest_llm=digest_llm,
+            web_digest_model=digest_model,
+            registry=effective_registry,
+            approval_service=approval,
+            auto_review=auto_review_runtime,
+            ask_service=ask,
+            features=features.agent,
+            llm_factory=lambda child_model: make_llm(
+                turn_settings.model_copy(update={"model": child_model})
+            ),
+            llm_effort_factory=lambda child_model, child_effort: make_llm(
+                turn_settings.model_copy(
+                    update={"model": child_model, "reasoning_effort": child_effort}
+                )
+            ),
+            effort_resolver=lambda m, e: model_catalog.resolve_effective_effort(
+                settings, m, e
+            ),
+            live_effort_getter=lambda live_session: model_catalog.resolve_effective_effort(
+                settings, model, effective_effort(settings, live_session)
+            ),
         ),
-        subagent_max_turns=settings.branch_max_turns,  # 分支单回合上限
-        max_branch_depth=0 if read_only_turn else settings.max_branch_depth,
-        max_active_branches=settings.max_active_branches,
-        max_idle_branches=settings.max_idle_branches,
-        branch_max_turns=settings.branch_max_turns,
-        branch_timeout_seconds=settings.branch_timeout_seconds,
-        branch_model=session.branch_model or settings.branch_model,
-        branch_reasoning_effort=settings.branch_reasoning_effort,
-        branch_default_context=cast(ContextMode, settings.branch_default_context),
-        branch_inherit_mcp=settings.branch_inherit_mcp,
-        branch_router_enabled=settings.branch_router_enabled,
-        branch_router_model=settings.branch_router_model,
-        branch_router_effort=settings.branch_router_effort,
-        branch_max_active_routers=settings.branch_max_active_routers,
-        branch_router_debounce_ms=settings.branch_router_debounce_ms,
-        branch_prune_policy=cast(Any, settings.branch_prune_policy),
-        branch_verifier_timeout_seconds=settings.branch_verifier_timeout_seconds,
-        branch_verifier_max_turns=settings.branch_verifier_max_turns,
-        branch_verifier_token_limit=settings.branch_verifier_token_limit,
-        branch_require_review_items=settings.branch_require_review_items,
-        policy=policy_from_settings(settings),
-        worktree_post_apply_cmd=settings.worktree_post_apply_cmd,
-        max_parallel_tools=settings.max_parallel_tools,  # 并发只读工具上限（信号量）
-        defer_builtin_tools=settings.defer_builtin_tools,  # 按需延迟暴露低频内置工具
-        defer_tool_groups=settings.deferred_tool_groups,
-        permission_rules=settings.permissions.rules,  # 统一有序权限规则表（最后匹配胜）
-        output_schema=output_schema,  # 最终回答的 JSON Schema（run --output-schema）
-        structured_max_attempts=settings.structured_max_attempts,  # 结构化输出最多尝试次数
-        model=model,  # 当前有效模型（子代理默认继承）
-        reasoning_effort=effort,  # 当前有效思考强度（子代理可继承或单独指定）
-        extra_prompt_notes=extension_notes,  # 插件/skill 说明
-        mcp_prompt_notes=mcp_notes,  # MCP 服务器说明（按服务器隔离，子代理默认不继承）
-        take_interjections=take_interjections,  # 回合中用户插话（TUI）
-        checkpoints=False if read_only_turn else settings.checkpoints,  # 回合前 git 检查点
-        features=features.agent,  # 专家、skill 加载器、钩子
-        llm_factory=lambda child_model: make_llm(  # 子代理按需切换模型时创建客户端
-            turn_settings.model_copy(update={"model": child_model})
+        options=AgentOptions(
+            model=model,
+            reasoning_effort=effort,
+            limits=TurnLimits(
+                max_turns=(
+                    max_turns_override if max_turns_override is not None else settings.max_turns
+                ),
+                goal_max_rounds=settings.goal_max_rounds,
+                max_budget_usd=max_budget_usd,
+                model_price=(
+                    find_model_price(settings, session.model or settings.model)
+                    if max_budget_usd is not None
+                    else None
+                ),
+                max_parallel_tools=settings.max_parallel_tools,
+                structured_max_attempts=settings.structured_max_attempts,
+                output_schema=output_schema,
+            ),
+            context=ContextOptions(
+                max_context_tokens=effective_max_context,
+                compact_keep_tokens=explicit_keep,
+                supports_vision=model_catalog.model_supports_vision(settings, model),
+                extra_prompt_notes=extension_notes,
+                mcp_prompt_notes=mcp_notes,
+            ),
+            branch=BranchOptions(
+                max_branch_depth=0 if read_only_turn else settings.max_branch_depth,
+                max_active_branches=settings.max_active_branches,
+                max_idle_branches=settings.max_idle_branches,
+                branch_max_turns=settings.branch_max_turns,
+                branch_timeout_seconds=settings.branch_timeout_seconds,
+                branch_model=session.branch_model or settings.branch_model,
+                branch_reasoning_effort=settings.branch_reasoning_effort,
+                branch_default_context=cast(ContextMode, settings.branch_default_context),
+                branch_inherit_mcp=settings.branch_inherit_mcp,
+                branch_router_enabled=settings.branch_router_enabled,
+                branch_router_model=settings.branch_router_model,
+                branch_router_effort=settings.branch_router_effort,
+                branch_max_active_routers=settings.branch_max_active_routers,
+                branch_router_debounce_ms=settings.branch_router_debounce_ms,
+                branch_prune_policy=cast(Any, settings.branch_prune_policy),
+                branch_verifier_timeout_seconds=settings.branch_verifier_timeout_seconds,
+                branch_verifier_max_turns=settings.branch_verifier_max_turns,
+                branch_verifier_token_limit=settings.branch_verifier_token_limit,
+                branch_require_review_items=settings.branch_require_review_items,
+            ),
+            policy=policy_from_settings(settings),
+            worktree_post_apply_cmd=settings.worktree_post_apply_cmd,
+            defer_builtin_tools=settings.defer_builtin_tools,
+            defer_tool_groups=settings.deferred_tool_groups,
+            permission_rules=settings.permissions.rules,
+            checkpoints=False if read_only_turn else settings.checkpoints,
         ),
-        llm_effort_factory=lambda child_model, child_effort: make_llm(
-            turn_settings.model_copy(
-                update={"model": child_model, "reasoning_effort": child_effort}
-            )
+        callbacks=AgentCallbacks(
+            take_interjections=take_interjections,
+            on_effort_changed=lambda new_effort: printer.set_context(
+                model=model_with_effort(model, new_effort),
+                permission=session.permission.describe(),
+            ),
+            on_text=reasoning.wrap(printer.text),
+            on_reasoning=reasoning.add,
+            on_tool_call=reasoning.wrap(printer.tool_call),
+            on_tool_result=printer.tool_result,
+            on_usage=printer.usage,
+            on_notice=printer.notice,
+            on_status=printer.status,
+            on_schedules_changed=on_schedules_changed,
         ),
-        effort_resolver=lambda child_model, child_effort: model_catalog.resolve_effective_effort(
-            settings, child_model, child_effort
-        ),
-        live_effort_getter=lambda live_session: model_catalog.resolve_effective_effort(
-            settings, model, effective_effort(settings, live_session)
-        ),
-        on_effort_changed=lambda new_effort: printer.set_context(
-            model=model_with_effort(model, new_effort),
-            permission=session.permission.describe(),
-        ),
-        on_text=reasoning.wrap(printer.text),  # 模型文本 → 直接打印（先收起思考过程）
-        on_reasoning=reasoning.add,  # 推理模型的思考过程 → 折叠成一条
-        on_tool_call=reasoning.wrap(printer.tool_call),  # 工具调用 → 打印提示
-        on_tool_result=printer.tool_result,  # 工具结果 → 打印预览
-        on_usage=printer.usage,  # Token 用量 → 打印本次/累计
-        on_notice=printer.notice,  # 上下文裁剪等提示
-        on_status=printer.status,  # 阶段/工具状态 → 瞬态状态行
-        on_schedules_changed=on_schedules_changed,  # schedule 工具变更后即时通知宿主
     )
     completed = False
     answer: str | None = None

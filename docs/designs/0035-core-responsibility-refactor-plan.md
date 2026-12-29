@@ -1,6 +1,6 @@
 # xStreamGent 0035 核心职责收敛与渐进重构实施方案
 
-> 版本：设计方案（已入库，尚未实施）
+> 版本：修订版（R1：明确 PR1 canonical 工厂与 PR2 兼容约束，进入实施）
 > 日期：2026-12-29（UTC+8）
 > 复核基准：[master / 965a06c727d3115b15d659c3da433187d13183fe](https://github.com/MGter/xStreamGent/tree/965a06c727d3115b15d659c3da433187d13183fe)
 > 基准 CI：[52420006415](https://github.com/MGter/xStreamGent/actions/runs/52420006415)：Linux 2671 passed / 25 skipped；Windows 定向 229 passed / 16 skipped；Ruff、Pyright、eval-smoke 均通过。
@@ -114,7 +114,7 @@ AST 查找直接名称调用（不包含动态注入、字符串、反射和别�
 | AgentCallbacks | on_text/on_reasoning/on_tool_call/on_tool_result/on_usage/on_notice/on_status/on_activity/on_step_* 等现有类型及 no-op 默认值 | 业务状态、权限裁决或统一全局事件 dict |
 | BranchContext（可选） | branch_id/role、共享 Engine、信箱/取消信号、执行者特定引用 | 跨会话全局可变状态 |
 
-canonical 形态：Agent(deps=..., options=..., callbacks=..., branch_context=...)；也可以先用 Agent.from_runtime(...) 作为过渡工厂。options 只保存静态选项；冻结引用并不等于引用的资源深度不可变。RuntimePolicy 已经存在，复用它，不再增加一份语义重叠的 LoopPolicies。live_effort_getter、context_budget_for 等是实时解析依赖，不能在装配时固化成配置值。
+canonical 形态：PR1 明确选定 `Agent.from_runtime(deps=..., options=..., callbacks=..., branch_context=...)` 与 `BranchEngine.from_runtime(limits=..., review_policy=..., bindings=...)` 作为唯一强类型生产装配入口；原 `__init__` 保持向后兼容转发，避免在单个 `__init__` 上同时堆叠 91 个新旧参数污染 Pyright 与 IDE 签名提示，待调用方迁移完成后再于 PR7 收口。options 只保存静态选项；冻结引用并不等于引用的资源深度不可变。RuntimePolicy 已经存在，复用它，不再增加一份语义重叠的 LoopPolicies。live_effort_getter、context_budget_for 等是实时解析依赖，不能在装配时固化成配置值。
 
 ### 5.2 两处生产装配路径
 
@@ -161,7 +161,7 @@ aggregate_tools_and_commands 主遍历 74–409，411–433 关联输出回读�
 | ReliabilityAndGuards | llm_reliability_summary、failure_taxonomy_summary、goal_and_compaction_summary、approval_summary、context_attribution_summary | 保留取消、超时、拒绝、不完整证据的独立分类 |
 | ExtensionAndRSI | skills、mcp、skill_window、cross_session_findings、failure_registry、rsi_summary | 复用 skill_window_progress / compute_rsi_from_audits，不新增诊断规则 |
 
-先选 CollaborationROI 或 ContextAndDiscovery 一个独立域（局部状态、reduce、finalize），golden 完全一致后继续；可先保留同文件短函数，独立语义和测试确立后才迁出。
+先选 CollaborationROI 与 ContextAndDiscovery 等独立域（局部状态、reduce、finalize），同时保留原模块内被测试直接引用的辅助符号再导出，golden 完全一致后继续；可先保留同文件短函数，独立语义和测试确立后才迁出。
 
 验收：test_audit.py、test_audit_correctness_p0.py、test_audit_modular_and_task.py、test_audit_v2.py、test_audit_repairs.py、test_audit_views_wave2.py、test_audit_orthogonal_ia.py、test_paired_benchmark.py、现行 JS 审计视图及 PR0 完整 JSON golden。空统计返回 null/0 语义、舍入顺序、旧记录兼容、排序、聚合分母不能变。1/100/1000 份合成文档测耗时/峰值内存，建议中位数/P95 变化超过 10% 触发分析，而非单凭一次耗时判失败。
 

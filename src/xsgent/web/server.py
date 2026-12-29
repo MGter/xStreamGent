@@ -575,31 +575,16 @@ def create_app(
             raise HubError("JSON 请求体必须是对象")
         return parsed
 
-    async def session_freeze_route(request: Request) -> Response:
-        """查询或暂停指定会话的执行进程（Session Freezing）。"""
-        if not auth.allowed(request):
-            return JSONResponse({"error": "未登录"}, status_code=401)
-        from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+    from xsgent.web.routes.sessions import SessionRouteBindings, make_session_route_handlers
 
-        sid = _resolve_audit_session_id(str(request.path_params.get("session_id") or ""))
-        if request.method == "GET":
-            return JSONResponse(DEFAULT_FREEZE_REGISTRY.snapshot(sid))
-        if not _same_origin(request):
-            return JSONResponse({"error": "非法来源"}, status_code=403)
-        reason = ""
-        with contextlib.suppress(Exception):
-            body = await _read_json_body(request)
-            reason = str(body.get("reason") or "")
-        return JSONResponse(DEFAULT_FREEZE_REGISTRY.freeze(sid, reason=reason))
-
-    async def session_unfreeze_route(request: Request) -> Response:
-        """恢复已暂停的会话进程。"""
-        if not auth.allowed(request) or not _same_origin(request):
-            return JSONResponse({"error": "未登录"}, status_code=401)
-        from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
-
-        sid = _resolve_audit_session_id(str(request.path_params.get("session_id") or ""))
-        return JSONResponse(DEFAULT_FREEZE_REGISTRY.unfreeze(sid))
+    session_freeze_route, session_unfreeze_route = make_session_route_handlers(
+        SessionRouteBindings(
+            is_allowed=auth.allowed,
+            same_origin=_same_origin,
+            resolve_session_id=_resolve_audit_session_id,
+            read_json_body=_read_json_body,
+        )
+    )
 
     async def audit_data(request: Request) -> Response:
         """返回脱敏后的会话审计 JSON（支持任意历史会话，附带统一 view_model）。"""

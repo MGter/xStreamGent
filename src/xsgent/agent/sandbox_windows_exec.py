@@ -1045,13 +1045,16 @@ def _make_job() -> int:
 
 
 def _environment_block(overrides: dict[str, str]) -> ctypes.Array:
-    """构造 CreateProcess 需要的 Unicode 环境块（键不区分大小写，排序后双 NUL 结尾）。"""
-    merged: dict[str, tuple[str, str]] = {}
-    for key, value in os.environ.items():
-        merged[key.casefold()] = (key, value)
-    for key, value in overrides.items():
-        merged[key.casefold()] = (key, value)
-    text = "\0".join(f"{key}={value}" for key, value in merged.values()) + "\0\0"
+    """构造 CreateProcess 需要的 Unicode 环境块（0036 S1：仅按白名单净化后输出，双 NUL 结尾）。"""
+    from xsgent.agent.process_environment import build_target_env
+
+    sanitized = build_target_env(
+        profile="model_exec",
+        overrides=overrides,
+        is_windows=True,
+    ).env
+    ordered = sorted(sanitized.items(), key=lambda item: item[0].casefold())
+    text = "\0".join(f"{key}={value}" for key, value in ordered) + "\0\0"
     return ctypes.create_unicode_buffer(text)
 
 

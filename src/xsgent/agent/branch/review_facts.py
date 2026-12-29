@@ -310,3 +310,120 @@ def format_convergence_hint(convergence: dict[str, Any]) -> str:
     if convergence.get("suggest_clean_restart"):
         parts.append("若下一轮仍无法收敛，应向 Trunk 建议用原验收条目重开干净分支。")
     return "\n".join(parts)
+
+
+_TRIVIAL_REVIEW_EVIDENCE = frozenset(
+    {
+        "ok",
+        "okay",
+        "pass",
+        "passed",
+        "yes",
+        "lgtm",
+        "done",
+        "good",
+        "fine",
+        "通过",
+        "可以",
+        "没问题",
+        "已验证",
+    }
+)
+
+
+def validate_review_submission(
+    *,
+    approve: bool,
+    feedback: str,
+    reason_class: str | None,
+    items: Sequence[Any] | None,
+    acceptance_items: Sequence[Any],
+    require_review_items: bool,
+    valid_reason_classes: Sequence[str] | frozenset[str] | set[str],
+) -> tuple[Any, ...]:
+    """纯函数校验 `branch_review` 结构化验收输入（0035 PR5）。"""
+    from xsgent.agent.branch.models import SIGNAL_INVALID, BranchControlError
+
+    if not approve and not feedback.strip():
+        raise BranchControlError(
+            SIGNAL_INVALID,
+            "approve=false 时必须提供具体 feedback 修改意见",
+            next_action="补齐可执行修改意见后重新调用 branch_review",
+        )
+    if reason_class is not None and (
+        not isinstance(reason_class, str) or reason_class not in valid_reason_classes
+    ):
+        raise BranchControlError(
+            SIGNAL_INVALID,
+            f"reason_class 不合法：{reason_class!r}",
+            next_action=(
+                "从 intent_mismatch / missing_item / scope_creep / integration_conflict / "
+                "over_engineering / test_gap 中选择，或省略"
+            ),
+        )
+    item_verdicts = tuple(items or ())
+    target_items = tuple(acceptance_items or ())
+    target_item_ids = [item.id for item in target_items]
+    if item_verdicts and not target_items:
+        raise BranchControlError(
+            SIGNAL_INVALID,
+            "目标分支未定义 acceptance_items，不能提交逐条举证 items",
+            next_action="改为提交 approve/feedback/reason_class，或先补充 acceptance_items",
+        )
+    if item_verdicts:
+        given_ids = [item.id for item in item_verdicts]
+        if len(set(given_ids)) != len(given_ids):
+            raise BranchControlError(
+                SIGNAL_INVALID,
+                "items 中存在重复条目 id",
+                next_action="每条 acceptance item 只提交一个结论",
+            )
+        unknown_ids = [item_id for item_id in given_ids if item_id not in target_item_ids]
+        if unknown_ids:
+            raise BranchControlError(
+                SIGNAL_INVALID,
+                f"items 含未知条目 id：{', '.join(unknown_ids)}",
+                next_action=f"只能使用验收条目 id：{', '.join(target_item_ids)}",
+            )
+        missing_ids = [item_id for item_id in target_item_ids if item_id not in given_ids]
+        if missing_ids:
+            raise BranchControlError(
+                SIGNAL_INVALID,
+                f"items 遗漏验收条目 id：{', '.join(missing_ids)}",
+                next_action="逐条覆盖全部 acceptance_items（non_goal 也需要结论）",
+            )
+        if approve:
+            bad = [
+                f"{item.id}={item.verdict}" for item in item_verdicts if item.verdict != "pass"
+            ]
+            if bad:
+                raise BranchControlError(
+                    SIGNAL_INVALID,
+                    f"存在未通过条目（{', '.join(bad)}），不得提交 approve=true",
+                    next_action="改为 approve=false 并给出 feedback，或修正后重新验收",
+                )
+            weak_evidence = [
+                item.id
+                for item in item_verdicts
+                if not item.evidence.strip()
+                or item.evidence.strip().lower().rstrip(".!。！") in _TRIVIAL_REVIEW_EVIDENCE
+            ]
+            if weak_evidence:
+                raise BranchControlError(
+                    SIGNAL_INVALID,
+                    (
+                        f"验收条目缺少具体证据（{', '.join(weak_evidence)}），"
+                        "不能以空白或空泛词提交 approve=true"
+                    ),
+                    next_action=(
+                        "为每条验收项提供具体检查依据"
+                        "（如测试名、命令结果、文件/diff 位置或报告引用）"
+                    ),
+                )
+    elif approve and target_items and require_review_items:
+        raise BranchControlError(
+            SIGNAL_INVALID,
+            f"该分支定义了验收条目但未提交 items（缺失：{', '.join(target_item_ids)}）",
+            next_action="调用 branch_review 时逐条提供 items=[{id, verdict, evidence}, ...]",
+        )
+    return item_verdicts

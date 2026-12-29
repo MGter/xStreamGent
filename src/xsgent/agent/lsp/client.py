@@ -23,6 +23,7 @@ from xsgent.agent.lsp.protocol import (
     read_message,
     uri_to_path,
 )
+from xsgent.agent.process_environment import build_target_env
 from xsgent.winconsole import hidden_window_kwargs
 
 REQUEST_TIMEOUT = 60.0  # 首次请求要等服务器解析文件（大型 C++ 翻译单元可能较慢）
@@ -116,7 +117,7 @@ class LspClient:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=stderr,
                 cwd=self.root,
-                env=os.environ.copy(),
+                env=build_target_env(profile="lsp").env,
                 **hidden_window_kwargs(),
             )
         except OSError as exc:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from typing import Any
 
 from xsgent.app.audit.behavior import compute_behavior_metrics, merge_behavior
@@ -987,70 +988,42 @@ def aggregate_multi_audits(
         },
         "task_metrics": aggregate_multi_task_metrics(audits),
         "waste_leaderboard": aggregate_multi_waste_leaderboard(audits),
-        "multi_agent_roi": {
-            "subagent_sessions": ma_sub_sessions,
-            "subagent_total": ma_sub_total,
-            "subagent_completed": ma_sub_completed,
-            "subagent_failed": ma_sub_failed,
-            "subagent_timeout": ma_sub_timeout,
-            "subagent_cancelled": ma_sub_cancelled,
-            "subagent_tokens_total": ma_sub_tokens,
-            "subagent_failure_codes": [
-                {
-                    "failure_code": code,
-                    "count": cnt,
-                    "share": round(cnt / sum(ma_sub_failure_codes.values()), 4),
-                }
-                for code, cnt in ma_sub_failure_codes.most_common(15)
-            ],
-            "parent_reread_files_total": ma_parent_reread_files,
-            "parent_reread_rate_avg": (
-                round(sum(ma_parent_reread_rates) / len(ma_parent_reread_rates), 4)
-                if ma_parent_reread_rates
-                else None
-            ),
-            "sibling_overlap_files_total": ma_sibling_overlap_files,
-            "swarm": {
-                "sessions": ma_swarm_sessions,
-                "tasks_total": ma_swarm_tasks,
-                "total_tokens": ma_swarm_tokens,
-                "costs_by_currency": {
-                    k: round(v, 6) for k, v in sorted(ma_swarm_costs_by_cur.items())
-                },
-                "avg_task_duration_ms": (
-                    round(sum(ma_swarm_task_durs) / len(ma_swarm_task_durs))
-                    if ma_swarm_task_durs
-                    else None
-                ),
-                "review_approvals": ma_swarm_approvals,
-                "review_rejections": ma_swarm_rejections,
-            },
-            "worktree_outcomes": {
-                "used": ma_wt_used,
-                "merged": ma_wt_merged,
-                "empty_discarded": ma_wt_empty,
-                "conflict": ma_wt_conflict,
-                "abandoned": ma_wt_abandoned,
-                "out_of_scope_count": ma_wt_oos,
-                "merge_rate": round(ma_wt_merged / ma_wt_used, 4) if ma_wt_used else None,
-            },
-            "branch_metrics": {
-                "signals_emitted": ma_bm_signals,
-                "router_calls": ma_bm_router_calls,
-                "router_tokens": ma_bm_router_tokens,
-                "router_avg_latency_ms": (
-                    round(sum(ma_bm_router_lats) / len(ma_bm_router_lats))
-                    if ma_bm_router_lats
-                    else None
-                ),
-                "signals_delivered": ma_bm_delivered,
-                "signals_injected": ma_bm_injected,
-                "branches_marked_stale": ma_bm_stale,
-                "branches_pruned": ma_bm_pruned,
-                "review_approvals": ma_bm_review_ok,
-                "review_rejections": ma_bm_review_rej,
-            },
-        },
+        "multi_agent_roi": build_multi_agent_roi(
+            subagent_sessions=ma_sub_sessions,
+            subagent_total=ma_sub_total,
+            subagent_completed=ma_sub_completed,
+            subagent_failed=ma_sub_failed,
+            subagent_timeout=ma_sub_timeout,
+            subagent_cancelled=ma_sub_cancelled,
+            subagent_tokens_total=ma_sub_tokens,
+            subagent_failure_codes=ma_sub_failure_codes,
+            parent_reread_files_total=ma_parent_reread_files,
+            parent_reread_rates=ma_parent_reread_rates,
+            sibling_overlap_files_total=ma_sibling_overlap_files,
+            swarm_sessions=ma_swarm_sessions,
+            swarm_tasks=ma_swarm_tasks,
+            swarm_tokens=ma_swarm_tokens,
+            swarm_costs_by_cur=ma_swarm_costs_by_cur,
+            swarm_task_durs=ma_swarm_task_durs,
+            swarm_approvals=ma_swarm_approvals,
+            swarm_rejections=ma_swarm_rejections,
+            wt_used=ma_wt_used,
+            wt_merged=ma_wt_merged,
+            wt_empty=ma_wt_empty,
+            wt_conflict=ma_wt_conflict,
+            wt_abandoned=ma_wt_abandoned,
+            wt_oos=ma_wt_oos,
+            bm_signals=ma_bm_signals,
+            bm_router_calls=ma_bm_router_calls,
+            bm_router_tokens=ma_bm_router_tokens,
+            bm_router_lats=ma_bm_router_lats,
+            bm_delivered=ma_bm_delivered,
+            bm_injected=ma_bm_injected,
+            bm_stale=ma_bm_stale,
+            bm_pruned=ma_bm_pruned,
+            bm_review_ok=ma_bm_review_ok,
+            bm_review_rej=ma_bm_review_rej,
+        ),
         "failure_taxonomy_summary": {
             "llm": {
                 "by_http_status": dict(ft_http_status),
@@ -1137,4 +1110,105 @@ def aggregate_multi_audits(
             }
             for d in audits
         ],
+    }
+
+
+def build_multi_agent_roi(
+    *,
+    subagent_sessions: int,
+    subagent_total: int,
+    subagent_completed: int,
+    subagent_failed: int,
+    subagent_timeout: int,
+    subagent_cancelled: int,
+    subagent_tokens_total: int,
+    subagent_failure_codes: Counter[str],
+    parent_reread_files_total: int,
+    parent_reread_rates: list[float],
+    sibling_overlap_files_total: int,
+    swarm_sessions: int,
+    swarm_tasks: int,
+    swarm_tokens: int,
+    swarm_costs_by_cur: dict[str, float],
+    swarm_task_durs: Sequence[int | float],
+    swarm_approvals: int,
+    swarm_rejections: int,
+    wt_used: int,
+    wt_merged: int,
+    wt_empty: int,
+    wt_conflict: int,
+    wt_abandoned: int,
+    wt_oos: int,
+    bm_signals: int,
+    bm_router_calls: int,
+    bm_router_tokens: int,
+    bm_router_lats: Sequence[int | float],
+    bm_delivered: int,
+    bm_injected: int,
+    bm_stale: int,
+    bm_pruned: int,
+    bm_review_ok: int,
+    bm_review_rej: int,
+) -> dict[str, Any]:
+    """纯函数组装多会话协作 ROI 字典（0035 PR2：保持既有字段名、精度与 null 语义不变）。"""
+    total_fail_codes = sum(subagent_failure_codes.values())
+    return {
+        "subagent_sessions": subagent_sessions,
+        "subagent_total": subagent_total,
+        "subagent_completed": subagent_completed,
+        "subagent_failed": subagent_failed,
+        "subagent_timeout": subagent_timeout,
+        "subagent_cancelled": subagent_cancelled,
+        "subagent_tokens_total": subagent_tokens_total,
+        "subagent_failure_codes": [
+            {
+                "failure_code": code,
+                "count": cnt,
+                "share": round(cnt / total_fail_codes, 4),
+            }
+            for code, cnt in subagent_failure_codes.most_common(15)
+        ],
+        "parent_reread_files_total": parent_reread_files_total,
+        "parent_reread_rate_avg": (
+            round(sum(parent_reread_rates) / len(parent_reread_rates), 4)
+            if parent_reread_rates
+            else None
+        ),
+        "sibling_overlap_files_total": sibling_overlap_files_total,
+        "swarm": {
+            "sessions": swarm_sessions,
+            "tasks_total": swarm_tasks,
+            "total_tokens": swarm_tokens,
+            "costs_by_currency": {
+                k: round(v, 6) for k, v in sorted(swarm_costs_by_cur.items())
+            },
+            "avg_task_duration_ms": (
+                round(sum(swarm_task_durs) / len(swarm_task_durs)) if swarm_task_durs else None
+            ),
+            "review_approvals": swarm_approvals,
+            "review_rejections": swarm_rejections,
+        },
+        "worktree_outcomes": {
+            "used": wt_used,
+            "merged": wt_merged,
+            "empty_discarded": wt_empty,
+            "conflict": wt_conflict,
+            "abandoned": wt_abandoned,
+            "out_of_scope_count": wt_oos,
+            "merge_rate": round(wt_merged / wt_used, 4) if wt_used else None,
+        },
+        "branch_metrics": {
+            "signals_emitted": bm_signals,
+            "router_calls": bm_router_calls,
+            "router_tokens": bm_router_tokens,
+            "router_avg_latency_ms": (
+                round(sum(bm_router_lats) / len(bm_router_lats)) if bm_router_lats else None
+            ),
+            "signals_delivered": bm_delivered,
+            "signals_injected": bm_injected,
+            "branches_marked_stale": bm_stale,
+            "branches_pruned": bm_pruned,
+            "review_approvals": bm_review_ok,
+            "review_rejections": bm_review_rej,
+        },
     }

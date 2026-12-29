@@ -1355,14 +1355,17 @@ async def _spawn_command(
         "stderr": asyncio.subprocess.PIPE,  # 单独捕获标准错误，用于失败分类
         **_spawn_options(),
     }
-    env_tmp = context.effective_policy.env_tmp_dir
-    if env_tmp is not None:
-        env = dict(os.environ)
-        tmp_str = str(env_tmp)
-        env["TMPDIR"] = tmp_str
-        env["TEMP"] = tmp_str
-        env["TMP"] = tmp_str
-        common["env"] = env
+    from xsgent.agent.process_environment import build_target_env
+
+    policy = context.effective_policy
+    env_result = build_target_env(
+        profile="model_exec",
+        env_tmp_dir=policy.env_tmp_dir,
+        strict_home=bool(getattr(policy, "strict_isolation", False)),
+        private_home=policy.env_tmp_dir if getattr(policy, "strict_isolation", False) else None,
+        is_windows=IS_WINDOWS,
+    )
+    common["env"] = env_result.env
     if exec_argv is None and IS_WINDOWS:
         return await asyncio.create_subprocess_shell(command, **common)
     argv = exec_argv if exec_argv is not None else shell_argv(command)

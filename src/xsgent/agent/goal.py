@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json  # 解析评估器返回的 JSON 结论
 import re  # 去掉评估器输出里的代码围栏
 import time
 import uuid  # 生成 goal_id
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime  # 生成 ISO 时间戳
 from enum import StrEnum
@@ -574,3 +576,64 @@ def split_goal_options(text: str) -> tuple[str, str | None, GoalVerifyMode | Non
         if mode == "llm-only" and check:
             raise ValueError("llm-only 不接受 --check，请明确选择验收模式")
     return head.strip(), check, mode
+
+
+@dataclass(frozen=True)
+class GoalProgressState:
+    """跨轮无进展熔断的状态快照（0035 PR6 纯函数化）。"""
+
+    goal_id: str | None = None
+    last_round_fp: str | None = None
+    no_progress_streak: int = 0
+
+
+def goal_round_fingerprint(round_messages: Sequence[Any]) -> str:
+    """计算本轮工具调用与输出的确定性指纹，用于检测连续空转。"""
+    parts: list[str] = []
+    for msg in round_messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "assistant":
+            for tc in msg.get("tool_calls") or ():
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                name = str(fn.get("name") or "")
+                args = str(fn.get("arguments") or "")
+                parts.append(f"call:{name}:{args}")
+        elif role == "tool":
+            content = msg.get("content")
+            if isinstance(content, str):
+                digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:16]
+                parts.append(f"res:{digest}")
+    if not parts:
+        return ""
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def evaluate_goal_progress_guard(
+    state: GoalProgressState,
+    *,
+    goal_id: str,
+    did_edit_round: bool,
+    new_verify_reports: bool,
+    round_messages: Sequence[Any],
+    limit: int = DEFAULT_GOAL_NO_PROGRESS_LIMIT,
+) -> tuple[GoalProgressState, bool]:
+    """推进跨轮无进展计数，返回 ``(新状态, 是否触发熔断)``。"""
+    last_fp = state.last_round_fp if state.goal_id == goal_id else None
+    streak = state.no_progress_streak if state.goal_id == goal_id else 0
+    if did_edit_round or new_verify_reports:
+        next_state = GoalProgressState(goal_id=goal_id, last_round_fp=None, no_progress_streak=0)
+        return next_state, False
+    round_fp = goal_round_fingerprint(round_messages)
+    if round_fp and round_fp == last_fp:
+        streak += 1
+    else:
+        last_fp = round_fp
+        streak = 1
+    next_state = GoalProgressState(
+        goal_id=goal_id, last_round_fp=last_fp, no_progress_streak=streak
+    )
+    return next_state, streak >= limit

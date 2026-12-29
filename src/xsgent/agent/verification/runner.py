@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import platform
 import subprocess
 import threading
@@ -140,7 +139,12 @@ def run_subprocess(
     args = tuple(str(a) for a in argv)
     started_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     started = time.monotonic()
-    merged_env = {**os.environ, **(env or {})}
+    from xsgent.agent.process_environment import build_target_env
+
+    merged_env = build_target_env(
+        profile="toolchain",
+        overrides=env,
+    ).env
     root = workspace_root or cwd
     try:
         proc = subprocess.run(

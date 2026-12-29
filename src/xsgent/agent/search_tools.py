@@ -153,12 +153,15 @@ def _limit_lines(lines: list[str], head_limit: int, context: ToolContext) -> str
 
 
 async def _run_rg(argv: list[str], cwd: Path) -> tuple[int, str, str]:
+    from xsgent.agent.process_environment import build_target_env
+
     proc = await asyncio.create_subprocess_exec(
         *argv,
         cwd=cwd,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=build_target_env(profile="search").env,
         **spawn_options(),
     )
     try:

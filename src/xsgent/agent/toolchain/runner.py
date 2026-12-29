@@ -128,11 +128,21 @@ class SandboxedRunner:
                 return raw
             exec_argv = list(confined.argv)
 
+        from xsgent.agent.process_environment import build_target_env
+
+        env_result = build_target_env(
+            profile="toolchain",
+            env_tmp_dir=policy.env_tmp_dir,
+            strict_home=bool(getattr(policy, "strict_isolation", False)),
+            private_home=policy.env_tmp_dir if getattr(policy, "strict_isolation", False) else None,
+            is_windows=IS_WINDOWS,
+        )
         common: dict[str, object] = {
             "cwd": context.root,
             "stdin": asyncio.subprocess.DEVNULL,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
+            "env": env_result.env,
             **_spawn_options(),
         }
         try:

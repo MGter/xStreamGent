@@ -1152,6 +1152,27 @@ class Agent:
     4. 否则逐个执行工具，把结果作为 tool 消息追加进历史，进入下一轮。
     """
 
+    @classmethod
+    def from_runtime(
+        cls,
+        *,
+        deps: Any,
+        options: Any = None,
+        callbacks: Any = None,
+        branch_context: Any = None,
+    ) -> Agent:
+        """0035 PR1 canonical 工厂：用强类型依赖、静态选项、回调与分支上下文构造 Agent。"""
+        from xsgent.agent.runtime_config import AgentOptions, agent_kwargs_from_runtime
+
+        opts = options if options is not None else AgentOptions()
+        kwargs = agent_kwargs_from_runtime(
+            deps=deps,
+            options=opts,
+            callbacks=callbacks,
+            branch_context=branch_context,
+        )
+        return cls(**kwargs)
+
     def __init__(
         self,
         *,
@@ -1931,66 +1952,90 @@ class Agent:
         on_step_action: Callable[[int, str, str, str], None] | None = None,
     ) -> Agent:
         """创建共享权限、模型池、压缩预算与 BranchEngine 的子分支 Agent。"""
+        from xsgent.agent.runtime_config import (
+            AgentCallbacks,
+            AgentDependencies,
+            AgentOptions,
+            BranchContext,
+            BranchOptions,
+            ContextOptions,
+            TurnLimits,
+        )
+
         same_model = model == self._model and effort == self._reasoning_effort
-        return Agent(
-            llm=llm,
-            compact_llm=self._compact_llm if same_model else llm,
-            context_budget_for=self._context_budget_for,
-            judge_llm=self._judge_llm,
-            registry=registry,
-            approval_service=self._approval.child(child),
-            ask_service=self._ask.child(child) if self._ask is not None else None,
-            auto_review=self._auto_review,
-            max_turns=max_turns,
-            subagent_max_turns=self._subagent_max_turns,
-            max_context_tokens=self._context_budget_for_model(model),
-            compact_keep_tokens=self._compact_keep_tokens,
-            auto_compact=self._auto_compact,
-            goal_max_rounds=self._goal_max_rounds,
-            max_branch_depth=self._max_branch_depth,
-            max_active_branches=self._max_active_branches,
-            max_idle_branches=self._max_idle_branches,
-            branch_timeout_seconds=self._branch_timeout_seconds,
-            branch_model=self._subagent_model,
-            branch_reasoning_effort=self._subagent_reasoning_effort,
-            branch_default_context=self._branch_default_context,
-            branch_inherit_mcp=self._subagent_inherit_mcp,
-            branch_router_enabled=self._branch_router_enabled,
-            branch_router_model=self._branch_router_model,
-            branch_router_effort=self._branch_router_effort,
-            branch_max_active_routers=self._branch_max_active_routers,
-            branch_router_debounce_ms=self._branch_router_debounce_ms,
-            branch_prune_policy=self._branch_prune_policy,
-            branch_verifier_timeout_seconds=self._branch_verifier_timeout_seconds,
-            branch_verifier_max_turns=self._branch_verifier_max_turns,
-            branch_verifier_token_limit=self._branch_verifier_token_limit,
-            branch_require_review_items=self._branch_require_review_items,
-            policy=self._policy,
-            worktree_post_apply_cmd=self._worktree_post_apply_cmd,
-            branch_engine=self._branch_engine,
-            branch_id=label,
-            context_soft_limit=context_soft_limit,
-            branch_role_kind=branch_role_kind,
-            agent_label=label,
-            model=model,
-            reasoning_effort=effort,
-            effort_resolver=self._effort_resolver,
-            model_pool=self._model_pool,
-            extra_prompt_notes=notes,
-            mcp_prompt_notes=mcp_notes,
-            take_interjections=take_interjections,
-            hard_steer_event=hard_steer_event,
-            on_envelope_injected=on_envelope_injected,
-            on_step_action=on_step_action,
-            defer_builtin_tools=self._defer_builtin_tools,
-            defer_tool_groups=self._defer_tool_groups,
-            permission_rules=self._permission_rules,
-            features=self._features,
-            instruction_cleaning=self._instruction_cleaning,
-            cleaning_llm=self._cleaning_llm,
-            on_notice=lambda message: self._on_notice(f"[{notice_label or label}] {message}"),
-            on_status=on_status,
-            on_text=on_text,
+        return Agent.from_runtime(
+            deps=AgentDependencies(
+                llm=llm,
+                compact_llm=self._compact_llm if same_model else llm,
+                context_budget_for=self._context_budget_for,
+                judge_llm=self._judge_llm,
+                registry=registry,
+                approval_service=self._approval.child(child),
+                ask_service=self._ask.child(child) if self._ask is not None else None,
+                auto_review=self._auto_review,
+                effort_resolver=self._effort_resolver,
+                model_pool=self._model_pool,
+                features=self._features,
+                instruction_cleaning=self._instruction_cleaning,
+                cleaning_llm=self._cleaning_llm,
+            ),
+            options=AgentOptions(
+                model=model,
+                reasoning_effort=effort,
+                agent_label=label,
+                limits=TurnLimits(
+                    max_turns=max_turns,
+                    goal_max_rounds=self._goal_max_rounds,
+                ),
+                context=ContextOptions(
+                    max_context_tokens=self._context_budget_for_model(model),
+                    compact_keep_tokens=self._compact_keep_tokens,
+                    auto_compact=self._auto_compact,
+                    context_soft_limit=context_soft_limit,
+                    extra_prompt_notes=notes,
+                    mcp_prompt_notes=mcp_notes,
+                ),
+                branch=BranchOptions(
+                    max_branch_depth=self._max_branch_depth,
+                    max_active_branches=self._max_active_branches,
+                    max_idle_branches=self._max_idle_branches,
+                    branch_max_turns=self._subagent_max_turns,
+                    branch_timeout_seconds=self._branch_timeout_seconds,
+                    branch_model=self._subagent_model,
+                    branch_reasoning_effort=self._subagent_reasoning_effort,
+                    branch_default_context=self._branch_default_context,
+                    branch_inherit_mcp=self._subagent_inherit_mcp,
+                    branch_router_enabled=self._branch_router_enabled,
+                    branch_router_model=self._branch_router_model,
+                    branch_router_effort=self._branch_router_effort,
+                    branch_max_active_routers=self._branch_max_active_routers,
+                    branch_router_debounce_ms=self._branch_router_debounce_ms,
+                    branch_prune_policy=self._branch_prune_policy,
+                    branch_verifier_timeout_seconds=self._branch_verifier_timeout_seconds,
+                    branch_verifier_max_turns=self._branch_verifier_max_turns,
+                    branch_verifier_token_limit=self._branch_verifier_token_limit,
+                    branch_require_review_items=self._branch_require_review_items,
+                ),
+                policy=self._policy,
+                worktree_post_apply_cmd=self._worktree_post_apply_cmd,
+                defer_builtin_tools=self._defer_builtin_tools,
+                defer_tool_groups=self._defer_tool_groups,
+                permission_rules=self._permission_rules,
+            ),
+            callbacks=AgentCallbacks(
+                take_interjections=take_interjections,
+                on_envelope_injected=on_envelope_injected,
+                on_step_action=on_step_action,
+                on_notice=lambda message: self._on_notice(f"[{notice_label or label}] {message}"),
+                on_status=on_status,
+                on_text=on_text,
+            ),
+            branch_context=BranchContext(
+                branch_engine=self._branch_engine,
+                branch_id=label,
+                branch_role_kind=branch_role_kind,
+                hard_steer_event=hard_steer_event,
+            ),
         )
 
     def _ensure_branch_engine(self, session: Session) -> BranchEngine:
@@ -2008,24 +2053,36 @@ class Agent:
         if session.path is not None:
             snapshot_dir = session.path.with_suffix("") / "branches"
 
-        engine = BranchEngine(
-            parent_session_id=session.id,
-            trunk_goal="",
-            trunk_messages_provider=lambda: session.messages,
-            snapshot_dir=snapshot_dir,
-            max_active_branches=self._max_active_branches,
-            max_branch_depth=self._max_branch_depth,
-            max_idle_branches=self._max_idle_branches,
-            branch_default_context=self._branch_default_context,
-            max_context_tokens=self._max_context_tokens,
-            prune_policy=self._branch_prune_policy,
-            require_review_items=self._branch_require_review_items,
-            root=self._registry.root,
-            worktree_store=self._worktree_store,
-            on_event=session.record_telemetry,
-            on_notice=self._on_notice,
-            parent_turn_provider=lambda: session.active_turn_id,
-            budget_resolver=self._branch_budget_ms,
+        from xsgent.agent.runtime_config import (
+            BranchEngineLimits,
+            BranchReviewPolicy,
+            BranchRuntimeBindings,
+        )
+
+        engine = BranchEngine.from_runtime(
+            limits=BranchEngineLimits(
+                max_active_branches=self._max_active_branches,
+                max_branch_depth=self._max_branch_depth,
+                max_idle_branches=self._max_idle_branches,
+                max_context_tokens=self._max_context_tokens,
+            ),
+            review_policy=BranchReviewPolicy(
+                branch_default_context=self._branch_default_context,
+                prune_policy=self._branch_prune_policy,
+                require_review_items=self._branch_require_review_items,
+            ),
+            bindings=BranchRuntimeBindings(
+                parent_session_id=session.id,
+                trunk_goal="",
+                trunk_messages_provider=lambda: session.messages,
+                snapshot_dir=snapshot_dir,
+                root=self._registry.root,
+                worktree_store=self._worktree_store,
+                on_event=session.record_telemetry,
+                on_notice=self._on_notice,
+                parent_turn_provider=lambda: session.active_turn_id,
+                budget_resolver=self._branch_budget_ms,
+            ),
         )
         restored = engine.restore_state()
         # Trunk 与 BranchEngine 共享同一个硬转向事件，保证 urgency="hard" 零延迟唤醒
@@ -3378,10 +3435,8 @@ class Agent:
                 )
                 return text
             # F9: 跨轮无有效进展熔断（连续 N 轮重复相同只读调用且无新编辑/新验证）
-            if last_goal_id != evaluated.goal_id:
-                last_goal_id = evaluated.goal_id
-                last_round_fp = None
-                no_progress_streak = 0
+            from xsgent.agent.goal import GoalProgressState, evaluate_goal_progress_guard
+
             did_edit_round = (
                 self._turn_did_edit
                 or self._last_edit_at != prev_edit_at
@@ -3390,17 +3445,22 @@ class Agent:
             new_verify_reports = (
                 len(getattr(session, "_verification_reports", ()) or ()) > prev_verify_count
             )
-            if did_edit_round or new_verify_reports:
-                last_round_fp = None
-                no_progress_streak = 0
-            else:
-                round_fp = self._goal_round_fingerprint(session.messages[prev_msg_count:])
-                if round_fp and round_fp == last_round_fp:
-                    no_progress_streak += 1
-                else:
-                    last_round_fp = round_fp
-                    no_progress_streak = 1
-            if no_progress_streak >= DEFAULT_GOAL_NO_PROGRESS_LIMIT:
+            _progress_state, _no_progress_hit = evaluate_goal_progress_guard(
+                GoalProgressState(
+                    goal_id=last_goal_id,
+                    last_round_fp=last_round_fp,
+                    no_progress_streak=no_progress_streak,
+                ),
+                goal_id=evaluated.goal_id,
+                did_edit_round=did_edit_round,
+                new_verify_reports=new_verify_reports,
+                round_messages=session.messages[prev_msg_count:],
+                limit=DEFAULT_GOAL_NO_PROGRESS_LIMIT,
+            )
+            last_goal_id = _progress_state.goal_id
+            last_round_fp = _progress_state.last_round_fp
+            no_progress_streak = _progress_state.no_progress_streak
+            if _no_progress_hit:
                 session.set_goal_status(
                     GoalStatus.PAUSED,
                     reason="连续多轮无有效进展，已暂停自动续跑",
@@ -4372,30 +4432,10 @@ class Agent:
 
     @staticmethod
     def _goal_round_fingerprint(round_messages: Sequence[Any]) -> str:
-        """计算本轮工具调用与输出的确定性指纹，用于检测连续空转。"""
-        parts: list[str] = []
-        for msg in round_messages:
-            if not isinstance(msg, dict):
-                continue
-            role = msg.get("role")
-            if role == "assistant":
-                for tc in msg.get("tool_calls") or ():
-                    if not isinstance(tc, dict):
-                        continue
-                    fn = tc.get("function") or {}
-                    name = str(fn.get("name") or "")
-                    args = str(fn.get("arguments") or "")
-                    parts.append(f"call:{name}:{args}")
-            elif role == "tool":
-                content = msg.get("content")
-                if isinstance(content, str):
-                    digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[
-                        :16
-                    ]
-                    parts.append(f"res:{digest}")
-        if not parts:
-            return ""
-        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
+        """计算本轮工具调用与输出的确定性指纹（委托给 `goal.goal_round_fingerprint`）。"""
+        from xsgent.agent.goal import goal_round_fingerprint
+
+        return goal_round_fingerprint(round_messages)
 
     async def _check_goal(self, session: Session, command: str) -> Any:
         """确定性验收（H10.3）：在当前沙箱策略下跑检查命令，退出码 0 且无掩盖失败才达成。"""

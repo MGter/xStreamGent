@@ -2364,149 +2364,44 @@ def _parse_web_search(
     )
 
 
-def load_settings(
+@dataclass(frozen=True)
+class _BranchSettingsFragment:
+    """分支引擎配置解析片段（0035 PR3 纯函数拆解）。"""
+
+    max_active_branches: int
+    max_branch_depth: int
+    max_idle_branches: int
+    branch_max_turns: int
+    branch_timeout_seconds: int
+    branch_model: str | None
+    branch_reasoning_effort: str | None
+    branch_router_model: str | None
+    branch_router_effort: str | None
+    branch_default_context: str
+    branch_inherit_mcp: bool
+    branch_router_enabled: bool
+    branch_max_active_routers: int
+    branch_router_debounce_ms: int
+    branch_prune_policy: str
+    branch_verifier_timeout_seconds: int
+    branch_verifier_max_turns: int
+    branch_verifier_token_limit: int | None
+    branch_require_review_items: bool
+
+
+def _parse_branch_settings(
     *,
-    env: Mapping[str, str] | None = None,  # 开头的 * 让这些参数只能按名字传入
-    path: Path | None = None,
-    require_model: bool = True,
-) -> Settings:
-    """加载配置。优先级：环境变量 > 配置文件 > 默认值。
-
-    显示名称例外：设置界面保存的 ~/.xsgent/identity.json 介于环境变量与配置文件之间。
-    ``require_model=False`` 时允许暂时没有 API key 或可用模型来源（桌面端首次启动先用
-    Web 设置界面配置，不直接报错退出）。
-    """
-    env = os.environ if env is None else env  # 默认用进程真实的环境变量
-    path = config_path() if path is None else path  # 默认用标准配置路径
-    file_cfg = _load_config_file(path)  # 先把配置文件读进字典
-
-    default, saved = load_provider_store()
-    api_key = default.get("api_key") or _pick(env, API_KEY_ENV, file_cfg, "api_key")
-    providers = merge_providers(_parse_providers(file_cfg), saved)
-    if require_model and not api_key and not any(provider.enabled for provider in providers):
-        # 顶层没有 key、也没有配别的模型来源：无法调用模型，直接报错
-        raise ConfigError(
-            "未配置 API key：请设置环境变量 XSGENT_API_KEY（或 OPENAI_API_KEY），"
-            f"或在 {path} 中写入 api_key（也可以用 [providers.<id>] 配置其他模型来源）"
-        )
-    api = _pick(env, API_ENV, file_cfg, "api", DEFAULT_API_KIND)
-    if api not in API_KINDS:
-        raise ConfigError(f"api 只能是 {' / '.join(API_KINDS)}，收到：{api}")
-    try:
-        reasoning_effort = normalize_reasoning_effort(
-            _pick(env, REASONING_EFFORT_ENV, file_cfg, "reasoning_effort")
-        )
-    except ValueError as exc:
-        raise ConfigError(str(exc)) from exc
-
-    base_url = _pick(env, BASE_URL_ENV, file_cfg, "base_url", DEFAULT_BASE_URL)
-    model = _pick(env, MODEL_ENV, file_cfg, "model", DEFAULT_MODEL)
-    max_context_tokens_explicit = (
-        any(env.get(name, "").strip() for name in MAX_CONTEXT_TOKENS_ENV)
-        or "max_context_tokens" in file_cfg
-    )
-    max_context_tokens = _pick_int(
-        env, MAX_CONTEXT_TOKENS_ENV, file_cfg, "max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS
-    )
-    compact_keep_tokens_explicit = (
-        any(env.get(name, "").strip() for name in COMPACT_KEEP_TOKENS_ENV)
-        or "compact_keep_tokens" in file_cfg
-    )
-    compact_keep_tokens = _pick_int(
-        env,
-        COMPACT_KEEP_TOKENS_ENV,
-        file_cfg,
-        "compact_keep_tokens",
-        DEFAULT_COMPACT_KEEP_TOKENS,
-    )
-    goal_max_rounds = _pick_int(
-        env,
-        GOAL_MAX_ROUNDS_ENV,
-        file_cfg,
-        "goal_max_rounds",
-        DEFAULT_GOAL_MAX_ROUNDS,
-    )
-    max_turns = _pick_int(env, MAX_TURNS_ENV, file_cfg, "max_turns", DEFAULT_MAX_TURNS)
-    subagent_max_turns = _pick_int(
-        env,
-        SUBAGENT_MAX_TURNS_ENV,
-        file_cfg,
-        "subagent_max_turns",
-        DEFAULT_SUBAGENT_MAX_TURNS,
-    )
-    llm_max_retries = _pick_int(
-        env, LLM_MAX_RETRIES_ENV, file_cfg, "llm_max_retries", DEFAULT_LLM_MAX_RETRIES
-    )
-    llm_timeout_seconds = _pick_int(
-        env, LLM_TIMEOUT_ENV, file_cfg, "llm_timeout_seconds", DEFAULT_LLM_TIMEOUT_SECONDS
-    )
-    command_timeout_seconds = _pick_int(
-        env,
-        COMMAND_TIMEOUT_ENV,
-        file_cfg,
-        "command_timeout_seconds",
-        DEFAULT_COMMAND_TIMEOUT_SECONDS,
-    )
-    judge_model = _pick(env, JUDGE_MODEL_ENV, file_cfg, "judge_model")
-    instructions_clean_threshold = _pick_clean_threshold(env, file_cfg)
-    instructions_clean_model = _pick(
-        env, INSTRUCTIONS_CLEAN_MODEL_ENV, file_cfg, "instructions_clean_model"
-    )
-    aux_models = _parse_aux_models(
-        env,
-        file_cfg,
-        judge_model=judge_model,
-        instructions_clean_model=instructions_clean_model,
-    )
-    additional_dirs = _parse_additional_dirs(env, file_cfg)
-    raw_reasoning_off = file_cfg.get("reasoning_off_value")
-    if raw_reasoning_off is None:
-        reasoning_off_value: str | None = None
-    elif not isinstance(raw_reasoning_off, str):
-        raise ConfigError("reasoning_off_value 必须是字符串")
-    else:
-        reasoning_off_value = raw_reasoning_off.strip()
-    checkpoints_raw = env.get("XSGENT_CHECKPOINTS", file_cfg.get("checkpoints", True))
-    checkpoints = str(checkpoints_raw).strip().lower() not in ("0", "false", "no", "off")
-    max_subagent_depth = _pick_int(
-        env,
-        MAX_SUBAGENT_DEPTH_ENV,
-        file_cfg,
-        "max_subagent_depth",
-        DEFAULT_MAX_SUBAGENT_DEPTH,
-    )
-    max_active_subagents = _pick_int(
-        env,
-        MAX_ACTIVE_SUBAGENTS_ENV,
-        file_cfg,
-        "max_active_subagents",
-        DEFAULT_MAX_ACTIVE_SUBAGENTS,
-    )
-    subagent_timeout_seconds = _pick_int(
-        env,
-        SUBAGENT_TIMEOUT_ENV,
-        file_cfg,
-        "subagent_timeout_seconds",
-        DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
-    )
-    subagent_model_raw = _pick(env, SUBAGENT_MODEL_ENV, file_cfg, "subagent_model")
-    try:
-        subagent_model = (
-            normalize_model_name(subagent_model_raw, "subagent_model")
-            if subagent_model_raw
-            else None
-        )
-        subagent_reasoning_effort = normalize_reasoning_effort(
-            _pick(env, SUBAGENT_REASONING_EFFORT_ENV, file_cfg, "subagent_reasoning_effort")
-        )
-    except ValueError as exc:
-        raise ConfigError(str(exc)) from exc
-    inherit_mcp_raw = env.get(
-        SUBAGENT_INHERIT_MCP_ENV[0],
-        file_cfg.get("subagent_inherit_mcp", DEFAULT_SUBAGENT_INHERIT_MCP),
-    )
-    subagent_inherit_mcp = str(inherit_mcp_raw).strip().lower() in ("1", "true", "yes", "on")
-    # 统一分支引擎配置（设计 0017 §6.2）：新键优先，未设置时平滑回退到旧 subagent_* 键
+    env: Mapping[str, str],
+    file_cfg: Mapping[str, object],
+    max_active_subagents: int,
+    max_subagent_depth: int,
+    subagent_max_turns: int,
+    subagent_timeout_seconds: int,
+    subagent_model: str | None,
+    subagent_reasoning_effort: str | None,
+    subagent_inherit_mcp: bool,
+) -> _BranchSettingsFragment:
+    """解析统一分支引擎配置（新键优先，未设置时平滑回退到旧 subagent_* 键）。"""
     legacy_active_set = _has_setting(
         env, MAX_ACTIVE_SUBAGENTS_ENV, file_cfg, "max_active_subagents"
     )
@@ -2690,6 +2585,201 @@ def load_settings(
         "yes",
         "on",
     )
+    return _BranchSettingsFragment(
+        max_active_branches=max_active_branches,
+        max_branch_depth=max_branch_depth,
+        max_idle_branches=max_idle_branches,
+        branch_max_turns=branch_max_turns,
+        branch_timeout_seconds=branch_timeout_seconds,
+        branch_model=branch_model,
+        branch_reasoning_effort=branch_reasoning_effort,
+        branch_router_model=branch_router_model,
+        branch_router_effort=branch_router_effort,
+        branch_default_context=branch_default_context,
+        branch_inherit_mcp=branch_inherit_mcp,
+        branch_router_enabled=branch_router_enabled,
+        branch_max_active_routers=branch_max_active_routers,
+        branch_router_debounce_ms=branch_router_debounce_ms,
+        branch_prune_policy=branch_prune_policy,
+        branch_verifier_timeout_seconds=branch_verifier_timeout_seconds,
+        branch_verifier_max_turns=branch_verifier_max_turns,
+        branch_verifier_token_limit=branch_verifier_token_limit,
+        branch_require_review_items=branch_require_review_items,
+    )
+
+
+def load_settings(
+    *,
+    env: Mapping[str, str] | None = None,  # 开头的 * 让这些参数只能按名字传入
+    path: Path | None = None,
+    require_model: bool = True,
+) -> Settings:
+    """加载配置。优先级：环境变量 > 配置文件 > 默认值。
+
+    显示名称例外：设置界面保存的 ~/.xsgent/identity.json 介于环境变量与配置文件之间。
+    ``require_model=False`` 时允许暂时没有 API key 或可用模型来源（桌面端首次启动先用
+    Web 设置界面配置，不直接报错退出）。
+    """
+    env = os.environ if env is None else env  # 默认用进程真实的环境变量
+    path = config_path() if path is None else path  # 默认用标准配置路径
+    file_cfg = _load_config_file(path)  # 先把配置文件读进字典
+
+    default, saved = load_provider_store()
+    api_key = default.get("api_key") or _pick(env, API_KEY_ENV, file_cfg, "api_key")
+    providers = merge_providers(_parse_providers(file_cfg), saved)
+    if require_model and not api_key and not any(provider.enabled for provider in providers):
+        # 顶层没有 key、也没有配别的模型来源：无法调用模型，直接报错
+        raise ConfigError(
+            "未配置 API key：请设置环境变量 XSGENT_API_KEY（或 OPENAI_API_KEY），"
+            f"或在 {path} 中写入 api_key（也可以用 [providers.<id>] 配置其他模型来源）"
+        )
+    api = _pick(env, API_ENV, file_cfg, "api", DEFAULT_API_KIND)
+    if api not in API_KINDS:
+        raise ConfigError(f"api 只能是 {' / '.join(API_KINDS)}，收到：{api}")
+    try:
+        reasoning_effort = normalize_reasoning_effort(
+            _pick(env, REASONING_EFFORT_ENV, file_cfg, "reasoning_effort")
+        )
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+    base_url = _pick(env, BASE_URL_ENV, file_cfg, "base_url", DEFAULT_BASE_URL)
+    model = _pick(env, MODEL_ENV, file_cfg, "model", DEFAULT_MODEL)
+    max_context_tokens_explicit = (
+        any(env.get(name, "").strip() for name in MAX_CONTEXT_TOKENS_ENV)
+        or "max_context_tokens" in file_cfg
+    )
+    max_context_tokens = _pick_int(
+        env, MAX_CONTEXT_TOKENS_ENV, file_cfg, "max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS
+    )
+    compact_keep_tokens_explicit = (
+        any(env.get(name, "").strip() for name in COMPACT_KEEP_TOKENS_ENV)
+        or "compact_keep_tokens" in file_cfg
+    )
+    compact_keep_tokens = _pick_int(
+        env,
+        COMPACT_KEEP_TOKENS_ENV,
+        file_cfg,
+        "compact_keep_tokens",
+        DEFAULT_COMPACT_KEEP_TOKENS,
+    )
+    goal_max_rounds = _pick_int(
+        env,
+        GOAL_MAX_ROUNDS_ENV,
+        file_cfg,
+        "goal_max_rounds",
+        DEFAULT_GOAL_MAX_ROUNDS,
+    )
+    max_turns = _pick_int(env, MAX_TURNS_ENV, file_cfg, "max_turns", DEFAULT_MAX_TURNS)
+    subagent_max_turns = _pick_int(
+        env,
+        SUBAGENT_MAX_TURNS_ENV,
+        file_cfg,
+        "subagent_max_turns",
+        DEFAULT_SUBAGENT_MAX_TURNS,
+    )
+    llm_max_retries = _pick_int(
+        env, LLM_MAX_RETRIES_ENV, file_cfg, "llm_max_retries", DEFAULT_LLM_MAX_RETRIES
+    )
+    llm_timeout_seconds = _pick_int(
+        env, LLM_TIMEOUT_ENV, file_cfg, "llm_timeout_seconds", DEFAULT_LLM_TIMEOUT_SECONDS
+    )
+    command_timeout_seconds = _pick_int(
+        env,
+        COMMAND_TIMEOUT_ENV,
+        file_cfg,
+        "command_timeout_seconds",
+        DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    )
+    judge_model = _pick(env, JUDGE_MODEL_ENV, file_cfg, "judge_model")
+    instructions_clean_threshold = _pick_clean_threshold(env, file_cfg)
+    instructions_clean_model = _pick(
+        env, INSTRUCTIONS_CLEAN_MODEL_ENV, file_cfg, "instructions_clean_model"
+    )
+    aux_models = _parse_aux_models(
+        env,
+        file_cfg,
+        judge_model=judge_model,
+        instructions_clean_model=instructions_clean_model,
+    )
+    additional_dirs = _parse_additional_dirs(env, file_cfg)
+    raw_reasoning_off = file_cfg.get("reasoning_off_value")
+    if raw_reasoning_off is None:
+        reasoning_off_value: str | None = None
+    elif not isinstance(raw_reasoning_off, str):
+        raise ConfigError("reasoning_off_value 必须是字符串")
+    else:
+        reasoning_off_value = raw_reasoning_off.strip()
+    checkpoints_raw = env.get("XSGENT_CHECKPOINTS", file_cfg.get("checkpoints", True))
+    checkpoints = str(checkpoints_raw).strip().lower() not in ("0", "false", "no", "off")
+    max_subagent_depth = _pick_int(
+        env,
+        MAX_SUBAGENT_DEPTH_ENV,
+        file_cfg,
+        "max_subagent_depth",
+        DEFAULT_MAX_SUBAGENT_DEPTH,
+    )
+    max_active_subagents = _pick_int(
+        env,
+        MAX_ACTIVE_SUBAGENTS_ENV,
+        file_cfg,
+        "max_active_subagents",
+        DEFAULT_MAX_ACTIVE_SUBAGENTS,
+    )
+    subagent_timeout_seconds = _pick_int(
+        env,
+        SUBAGENT_TIMEOUT_ENV,
+        file_cfg,
+        "subagent_timeout_seconds",
+        DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+    )
+    subagent_model_raw = _pick(env, SUBAGENT_MODEL_ENV, file_cfg, "subagent_model")
+    try:
+        subagent_model = (
+            normalize_model_name(subagent_model_raw, "subagent_model")
+            if subagent_model_raw
+            else None
+        )
+        subagent_reasoning_effort = normalize_reasoning_effort(
+            _pick(env, SUBAGENT_REASONING_EFFORT_ENV, file_cfg, "subagent_reasoning_effort")
+        )
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    inherit_mcp_raw = env.get(
+        SUBAGENT_INHERIT_MCP_ENV[0],
+        file_cfg.get("subagent_inherit_mcp", DEFAULT_SUBAGENT_INHERIT_MCP),
+    )
+    subagent_inherit_mcp = str(inherit_mcp_raw).strip().lower() in ("1", "true", "yes", "on")
+    _branch_cfg = _parse_branch_settings(
+        env=env,
+        file_cfg=file_cfg,
+        max_active_subagents=max_active_subagents,
+        max_subagent_depth=max_subagent_depth,
+        subagent_max_turns=subagent_max_turns,
+        subagent_timeout_seconds=subagent_timeout_seconds,
+        subagent_model=subagent_model,
+        subagent_reasoning_effort=subagent_reasoning_effort,
+        subagent_inherit_mcp=subagent_inherit_mcp,
+    )
+    max_active_branches = _branch_cfg.max_active_branches
+    max_branch_depth = _branch_cfg.max_branch_depth
+    max_idle_branches = _branch_cfg.max_idle_branches
+    branch_max_turns = _branch_cfg.branch_max_turns
+    branch_timeout_seconds = _branch_cfg.branch_timeout_seconds
+    branch_model = _branch_cfg.branch_model
+    branch_reasoning_effort = _branch_cfg.branch_reasoning_effort
+    branch_router_model = _branch_cfg.branch_router_model
+    branch_router_effort = _branch_cfg.branch_router_effort
+    branch_default_context = _branch_cfg.branch_default_context
+    branch_inherit_mcp = _branch_cfg.branch_inherit_mcp
+    branch_router_enabled = _branch_cfg.branch_router_enabled
+    branch_max_active_routers = _branch_cfg.branch_max_active_routers
+    branch_router_debounce_ms = _branch_cfg.branch_router_debounce_ms
+    branch_prune_policy = _branch_cfg.branch_prune_policy
+    branch_verifier_timeout_seconds = _branch_cfg.branch_verifier_timeout_seconds
+    branch_verifier_max_turns = _branch_cfg.branch_verifier_max_turns
+    branch_verifier_token_limit = _branch_cfg.branch_verifier_token_limit
+    branch_require_review_items = _branch_cfg.branch_require_review_items
 
     def _policy_mode(name: str, env_key: str) -> str:
         fallback = POLICY_DEFAULT_MODES.get(name, DEFAULT_POLICY_MODE)

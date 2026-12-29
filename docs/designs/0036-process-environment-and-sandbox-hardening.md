@@ -1,6 +1,6 @@
 # 0036 子进程环境、网络、敏感数据与跨平台沙箱边界加固实施方案
 
-> 状态：独立复核及实施设计（已入库，尚未实现）
+> 状态：修订版（R1：补齐 CA/venv 非秘密白名单与 bwrap 工具链只读根解析，进入实施）
 > 日期：2026-12-29（UTC+8）
 > 基准：[965a06c727d3115b15d659c3da433187d13183fe](https://github.com/MGter/xStreamGent/tree/965a06c727d3115b15d659c3da433187d13183fe)，[对应 CI](https://github.com/MGter/xStreamGent/actions/runs/52420006415) 全绿（Linux 2671 passed / 25 skipped；Windows 定向 229 passed / 16 skipped）。
 > 适用：[0001 沙箱审批](0001-sandbox-and-approval.md)、[0025 写入授权](0025-scoped-write-grants.md)、[0033 跨平台审核](0033-cross-platform-implementation-review.md)、[0034 交付与运行时](0034-delivery-verification-runtime-audit.md)、[0035 核心职责重构](0035-core-responsibility-refactor-plan.md)。
@@ -100,7 +100,7 @@ S1 和 S2 不是要引入更大的 Harness 框架，而是当前内核应该负�
 
 | 分类 | 策略 |
 |---|---|
-| 通用运行 | PATH（按真实工具链需求规范化）、LANG/LC_*、TZ、TERM/NO_COLOR 等非秘密基础值；PATH 不允许项目配置覆盖可信的 helper 绝对路径。 |
+| 通用运行 | PATH（按真实工具链需求规范化）、LANG/LC_*、TZ、TERM/NO_COLOR、非秘密 CA 证书路径（`SSL_CERT_FILE`、`SSL_CERT_DIR`、`REQUESTS_CA_BUNDLE`、`NODE_EXTRA_CA_CERTS`）及当前虚拟环境只读指示（`VIRTUAL_ENV`、`UV_PYTHON`）；PATH 不允许项目配置覆盖可信的 helper 绝对路径。 |
 | POSIX 可执行与 Python | 使用已验证的系统/虚拟环境工具路径。可信 helper 的 Python 模块来源固定，不能从不可信仓库/启动钩子加载 helper。对 target 可按真实构建需求配置受信工具链路径；不得全量继承动态加载、自动启动脚本和任意 Python 搜索路径。 |
 | Windows | 明确保留系统运行所需的 SystemRoot/WINDIR、可信 COMSPEC、必要 PATHEXT 与受控 PATH；处理环境键大小写等价，拒绝重复键和 NUL。不能依赖空环境一定会被 CreateProcess 正确处理。 |
 | 临时与 home | TMPDIR/TEMP/TMP 指向已验证私有临时目录；严格模式 HOME/USERPROFILE 指向目标隔离或最小工作环境，拒绝凭 HOME 隐式带回宿主认证文件。仅改 HOME 不等于读隔离，S2 仍必须实施。 |
@@ -125,7 +125,8 @@ PATH、系统目录、证书与代理配置可能对构建兼容性有影响，�
 现有 BwrapProvider.confine 最需要改变的是挂载策略与网络 namespace。参考 [bubblewrap 官方安全模型](https://github.com/containers/bubblewrap/blob/main/SECURITY.md) 和 [官方 bwrap 手册](https://github.com/containers/bubblewrap/blob/main/bwrap.xml)：安全性由调用者构造的 namespace/挂载决定，不能把只读宿主根等同于保密。
 
 - 默认清晰区分旧 write-only profile 与新 strict profile。新 strict 需要独立网络 namespace（bwrap 的 unshare-net 能力）、私有设备/进程视图、明确 IPC 边界、关闭无关描述符；不允许把宿主代理、SSH agent、数据库/容器控制 socket 或宽泛用户 runtime 目录映射进模型执行环境。
-- 文件读取推荐逐步使用最小只读 mount 集，而非仍以宿主根为默认数据源。只映射实际运行所需系统工具/库、经验证的运行时目录、明确工作区、批准的只读根；工作区只读/可写跟随旧模式，私有 tmp/home 根据策略提供。选择平台和项目已有能力需求而非照抄固定 Linux 发行版文件布局。
+- 启动参数统一结合 `--clearenv` 与显式 `--setenv`（或净化后 `target_env`）防止 launcher 环境变量穿透。
+- 文件读取推荐逐步使用最小只读 mount 集，而非仍以宿主根为默认数据源。只映射实际运行所需系统工具/库、经验证的运行时目录、自动解析当前激活解释器/工具链 realpath 所在只读根（仅挂具体工具目录，绝不挂整个 `$HOME`）、明确工作区、批准的只读根；工作区只读/可写跟随旧模式，私有 tmp/home 根据策略提供。选择平台和项目已有能力需求而非照抄固定 Linux 发行版文件布局。
 - 对现有广泛读取模式的过渡：明确保护 SSH 认证、云凭据及 Harness 控制面目录（包括实际 XSGENT_HOME 而非固定路径）；若必须兼容旧根挂载，只能标识**部分读隔离**，不能将若干路径屏蔽宣传成严格的敏感文件保密。必须检查路径别名、符号链接、硬链接、挂载和额外写根的重叠，一旦无法表达或证明边界严格 profile 就拒绝。尤其工作区选择为 HOME 或父目录时不能把敏感路径放行。
 - 只支持可信的已解析 helper 可执行文件；mount 计划构造与执行间检查路径身份，验证读取/写入授权冲突；不能让后续宽泛 bind 覆盖先前拒绝边界。无需扩大为通用 Linux 容器管理器。
 - 网络默认断开宿主外联；允许进程在其自己的隔离环境内测试本地服务（具体 profile 探测），不得默认为允许访问宿主 loopback。构建依赖下载、测试集成、Git 远端等作为独立请求，见 §5。
