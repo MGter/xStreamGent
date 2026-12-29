@@ -84,6 +84,15 @@ agent = Agent.from_runtime(
 
 本地已验证：Node 35/35，局部 checkJs、协议生成校验、Ruff、Pyright 0 errors、定向 Web/架构 44 passed；真实 Chromium 8 个浏览器用例与 2 个夹具单测通过（E01/E02/E03/E04/E06/E10/E13，E13 两个视口）。尚未完整覆盖 E05、E07–E09、E11–E12 浏览器级竞态；跨客户端设置 CAS 未实现，失联写入可读字段一致也不等于本次保存已确定，密钥变更不可用 GET 证明。W2-D 性能/CSS 暂缓；全量本地 2823 passed / 16 skipped / 10 failed（9 项既有容器环境失败；frozen regex helper 并发超时，独立重跑 1 passed）；最后审批与设置定向 Chromium 3 passed。本地结果不替代 GitHub 正式 CI。
 
+
+### Web 对话折叠与权限弹层（W2 交互补充）
+
+基于 a858131（仅 0041 设计）审查聊天折叠/权限弹层补丁；**非 0041 资源预设包实施**。用户长消息按估计行数默认折叠、助手长消息默认展开并可手动收起，输入框长草稿可手动折叠且不截断内容；内嵌审批/提问及建议卡移动到 transcript-wrap，重建/缓存切会话保持布局，窄屏样式与滚动按钮不遮挡待处理卡片。
+
+权限弹层从后端 meta 投影预设、请求严格隔离、请求网络与实际隔离情况；未知或 custom 不假装 workspace-write。strict 与完全访问互斥，关闭 strict、允许联网与完全访问均明确确认。新增受协议校验的 Web 内部 permission.update 操作，要求连接正在查看同一会话及绑定预期 preset/label/strict/network；复用现有 Hub.switch_permission/Session 规则撤销路径，直接修改真实权限或返回冲突，**不通过输入队列延迟执行升权**，不乐观伪造状态。运行中仅后续工具调用按已有权限机制执行，不声称可追溯限制已在运行的工具；跨进程外部状态同步仍遵循已有边界。清除审批规则明确清除本会话全部已记住规则，不等于取消已授予的单次权限。新 op/d.ts 由同一声明生成，既有 /permission 和 permission.cycle 不变。
+
+新增真实 Chromium 测试：权限正交切换、真正撤销规则、跨会话迟到确认不生效；长草稿不截断、用户/助手折叠默认差异、移动视口和卡片顺序。基线已完成的 8 个浏览器场景继续通过。局部类型检查、Node 36 项、真实 Chromium 10 项 + 2 夹具单测通过。其余 W2-D 性能基线与 0041 仍待实施。全量本地 2826 passed / 16 skipped / 10 failed（同样 9 项环境失败，另后台任务超时测试独立重跑通过）；权限/协议安全专项 31 passed、运行中即时权限测试 1 passed，定向 Pyright 无错误。
+
 ## 当前能力与边界
 
 | 领域 | 已落地 | 仍有边界 / 后续 |
@@ -94,7 +103,7 @@ agent = Agent.from_runtime(
 | 权限 | 写范围/审批两轴及独立 strict/network 策略；会话重放、CLI、Agent、工具注册表、/goal、远端双端接入 | 旧会话默认兼容写隔离，不宣称默认禁网；状态已统一请求与派生有效能力，仍不代表单个命令成功运行 |
 | 子进程 | 目标/启动器环境白名单、关键入口净化、Linux 真实 profile 探测、严格能力门禁 | Git 内部主要执行入口已收口，剩余配置/路径身份/非 Git 辅助调用及授权 IPC 需继续审核；净化环境变量不等于不可能读取宿主数据 |
 | 平台 | Linux bwrap/Landlock；Windows 受限令牌/ACL/Job；macOS Seatbelt 实验性 opt-in | Landlock/Windows/macOS 当前不满足全维度 strict 请求；macOS 尚未有实机可用性验证；Windows ACL/复杂命令/进程生命周期边缘仍有限制 |
-| 前端 | CLI/TUI/Web/Windows Desktop 共享核心；Web 已落地 chat/api/prompt/settings/audit/subagents 纯状态模块、Node 单测、局部 checkJs 配置及隔离 E2E 脚手架 | 真实 Chromium 本地 8 项、局部类型检查通过，等待官方 CI；剩余浏览器竞态、跨端设置 CAS 与 W2-D 性能/CSS 基准待后续评估 |
+| 前端 | CLI/TUI/Web/Windows Desktop 共享核心；Web 已落地 chat/api/prompt/settings/audit/subagents 纯状态模块、Node 单测、局部 checkJs 配置及隔离 E2E 脚手架 | 基线 d91f366 官方 CI 五项全绿，真实 Chromium 8 项、局部类型检查通过；剩余浏览器竞态、跨端设置 CAS 与 W2-D 性能/CSS 基准待后续评估 |
 | 仓库 | 独立 HTTP/Redis/MySQL 练习服务已退役；对外仅正式 Harness 入口 | 根目录未提供 LICENSE，不能视为已采用某种开源许可证；许可决策需仓库作者明确授权 |
 
 ## 安全模式速查

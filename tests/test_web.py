@@ -345,6 +345,76 @@ async def test_interrupt_and_queue(site: Site, monkeypatch: pytest.MonkeyPatch) 
         assert (await browser.finished())["state"] == "done"
 
 
+async def test_permission_update_cas_and_session_binding(site: Site) -> None:
+    """Popover writes take effect now, reject stale controls, and never queue a relaxation."""
+    async with site.browser() as first, site.browser() as second:
+        snap = await first.call("session.open", session="")
+        sid = snap["meta"]["id"]
+        other = (await second.call("session.new", cwd=str(site.root)))["meta"]["id"]
+        assert sid != other
+        expected = {
+            "expectedPreset": "workspace-write",
+            "expectedLabel": "workspace-write",
+            "expectedStrict": False,
+            "expectedNetwork": "deny",
+        }
+        unauthorized = await first.reply(
+            "permission.update", session=other, action="danger-full-access", **expected
+        )
+        assert "error" in unauthorized
+        view = site.hub.views[sid]
+        await first.call("permission.update", session=sid, action="strict-on", **expected)
+        assert view.session.permission.strict_isolation
+        assert not view.queue
+        stale = await first.reply(
+            "permission.update", session=sid, action="danger-full-access", **expected
+        )
+        assert "权限已变化" in stale["error"]
+        expected["expectedStrict"] = True
+        expected["expectedLabel"] = view.session.permission.describe()
+        blocked = await first.reply(
+            "permission.update", session=sid, action="danger-full-access", **expected
+        )
+        assert "严格隔离" in blocked["error"]
+        await first.call("permission.update", session=sid, action="network-allow", **expected)
+        expected["expectedNetwork"] = "allow"
+        expected["expectedLabel"] = view.session.permission.describe()
+        assert view.session.permission.network_mode == "allow"
+        await first.call("permission.update", session=sid, action="network-deny", **expected)
+        expected["expectedNetwork"] = "deny"
+        expected["expectedLabel"] = view.session.permission.describe()
+        view.session.add_approval_rule("test-approval-rule")
+        result = await first.call("permission.update", session=sid, action="forget-all", **expected)
+        assert result["removed"] == 1
+        assert not view.session.approval_rules
+        assert not view.queue
+        assert site.hub.views[other].session.permission.preset_name == "workspace-write"
+
+
+async def test_permission_update_running_view_is_not_queued(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn(gate=gate))
+    async with site.browser() as browser:
+        sid = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=sid, text="慢任务")
+        view = site.hub.views[sid]
+        try:
+            assert view.running
+            await browser.call(
+                "permission.update", session=sid, action="strict-on",
+                expectedPreset="workspace-write", expectedLabel="workspace-write",
+                expectedStrict=False, expectedNetwork="deny",
+            )
+            assert view.session.permission.strict_isolation
+            assert not view.queue
+            assert "strict-on" in view.permission_note
+        finally:
+            gate.set()
+        await browser.finished()
+
+
 async def test_permission_switch_applies_during_a_running_turn(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:

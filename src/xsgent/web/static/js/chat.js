@@ -14,7 +14,7 @@ import {
   shouldAcceptOpenReply,
   shouldAcceptResyncSnapshot,
 } from "./chat_state.js";
-import { permissionNetworkLabel } from "./permission_view.js";
+import { PERMISSION_PRESETS, buildPermissionPanelState, permissionNetworkLabel } from "./permission_view.js";
 import { $, attempt, codeView, copyText, diffView, formatElapsed, formatSize, h, icon, iconButton, keyLabel, localLinkCandidate, markdown, openMenu, saveFile, store, toast } from "./util.js";
 import { bindLocalMarkdownImages, markFileRef, openImageLightbox } from "./viewer.js";
 import { renderWelcome, unmountWelcome } from "./welcome.js";
@@ -713,9 +713,77 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
       : null
   );
   const msgCol = h("div.msg-col", {}, header, images, files, bubbleWrap, foot);
-  return user
+  const article = user
     ? h("article.user", {}, msgCol, avatarBtn)
     : h("article.assistant", {}, avatarBtn, msgCol);
+  syncMessageFold(article, item.text, user);
+  return article;
+}
+
+const MSG_FOLD_LINE_THRESHOLD = 8;
+const COMPOSER_FOLD_LINE_THRESHOLD = 6;
+
+function countVisualLines(text) {
+  const src = String(text ?? "");
+  if (!src) return 0;
+  let total = 0;
+  for (const line of src.split("\n")) {
+    total += Math.max(1, Math.ceil(line.length / 64));
+  }
+  return total;
+}
+
+/** 超长消息折叠控制：用户消息超 8 行默认折叠至 6 行，助手回复默认展开并支持手动收起。 */
+function syncMessageFold(article, text, isUser) {
+  if (!article) return;
+  const body = $(".body", article);
+  const msgCol = $(":scope > .msg-col", article);
+  if (!body || !msgCol) return;
+  const bubbleWrap = $(":scope > .bubble-wrap", msgCol);
+  if (!bubbleWrap) return;
+
+  const lines = countVisualLines(text);
+  let bar = $(":scope > .msg-fold-bar", msgCol);
+  if (lines <= MSG_FOLD_LINE_THRESHOLD || body.hidden) {
+    body.classList.remove("is-foldable", "is-collapsed");
+    bar?.remove();
+    return;
+  }
+
+  body.classList.add("is-foldable");
+  if (!bar) {
+    const startCollapsed = Boolean(isUser);
+    body.classList.toggle("is-collapsed", startCollapsed);
+    const hint = h("span.msg-fold-hint", {}, startCollapsed ? "长消息，点击展开" : "");
+    const btn = h("button.msg-fold-btn", {
+      type: "button",
+      ariaExpanded: String(!startCollapsed),
+      onclick: () => {
+        const collapsed = body.classList.toggle("is-collapsed");
+        btn.setAttribute("aria-expanded", String(!collapsed));
+        const curLines = Number(bar.dataset.lines) || lines;
+        btn.textContent = collapsed ? `展开（约 ${curLines} 行）` : "收起";
+        hint.textContent = collapsed && isUser ? "长消息，点击展开" : "";
+        hint.hidden = !hint.textContent;
+      },
+    }, startCollapsed ? `展开（约 ${lines} 行）` : "收起");
+    hint.hidden = !hint.textContent;
+    bar = h("div.msg-fold-bar", {}, hint, btn);
+    bar.dataset.lines = String(lines);
+    bubbleWrap.after(bar);
+    // Links/buttons clipped by a collapsed bubble remain keyboard accessible.
+    if (!body.dataset.foldFocusBound) {
+      body.dataset.foldFocusBound = "1";
+      body.addEventListener("focusin", () => {
+        if (body.classList.contains("is-collapsed")) $(".msg-fold-btn", msgCol)?.click();
+      });
+    }
+  } else {
+    bar.dataset.lines = String(lines);
+    const btn = $(".msg-fold-btn", bar);
+    const collapsed = body.classList.contains("is-collapsed");
+    if (btn) btn.textContent = collapsed ? `展开（约 ${lines} 行）` : "收起";
+  }
 }
 
 const quote = (text) => text.trim().split("\n").map((line) => "> " + line).join("\n") + "\n\n";
@@ -849,6 +917,7 @@ export class ChatPane {
       const entry = this.nodes.get(key);
       if (!entry) continue;
       $(".body", entry.node).innerHTML = markdown(entry.item.text);
+      syncMessageFold(entry.node, entry.item.text, entry.item.kind === "user");
       this.decorate(entry.node);
     }
     this.dirty.clear();
@@ -926,7 +995,7 @@ export class ChatPane {
       return;
     }
     const el = this.#createTranscriptEl();
-    this.transcriptWrap.insertBefore(el, this.jump);
+    this.transcriptWrap.insertBefore(el, this.promptDock);
     this.transcript = el;
   }
 
@@ -987,7 +1056,9 @@ export class ChatPane {
     this.transcript = this.#createTranscriptEl();
     this.unseen = 0; // 往上翻看期间新来的条目数
     this.jump = h("button.jump", { type: "button", hidden: true, title: "回到最新（输入框里按 Ctrl+End）", onclick: () => this.toBottom() });
-    this.transcriptWrap = h("div.transcript-wrap", {}, this.transcript, this.jump);
+    this.promptDock = h("div.session-prompt-dock", { hidden: true, "aria-live": "polite" });
+    this.suggestions = h("div.suggestions", { hidden: true });
+    this.transcriptWrap = h("div.transcript-wrap", {}, this.transcript, this.promptDock, this.suggestions, this.jump);
     // 下载、预览按钮与 Markdown 图片灯箱随流式重排与面板切换复用：统一在 transcriptWrap 上代理点击
     this.transcriptWrap.addEventListener("click", (event) => {
       if (!this.transcript || !this.transcript.contains(event.target)) return;
@@ -1025,7 +1096,6 @@ export class ChatPane {
         });
       }
     });
-    this.suggestions = h("div.suggestions", { hidden: true });
     this._onSkinChange = () => this.drawSuggestions();
     this._pickedSuggestion = null;
     this._suggestKey = "";
@@ -1078,7 +1148,7 @@ export class ChatPane {
     this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息" });
     this.model = h("button.chip.model", { type: "button", title: "切换本会话的模型", ariaLabel: "切换模型", onclick: () => this.pick("/model ", this.model) });
     this.effort = h("button.chip.effort", { type: "button", title: "切换本会话的思考强度（/effort）", onclick: () => this.pick("/effort ", this.effort) });
-    this.permission = h("button.chip", { type: "button", onclick: () => this.pick("/permission ", this.permission) });
+    this.permission = h("button.chip", { type: "button", "aria-haspopup": "dialog", ariaExpanded: "false", onclick: () => this.openPermissionPopover(this.permission) });
     this.ctxMeter = h("button.ctx-meter", {
       type: "button",
       title: "当前上下文窗口占用，点击打开统计详情",
@@ -1108,18 +1178,28 @@ export class ChatPane {
     this.inject = h("button.primary.round.inject-btn", { type: "button", hidden: true, title: "直接插入当前回合（Ctrl+Enter）", ariaLabel: "直接插入当前回合", onclick: () => this.submit("inject") }, icon("up"));
     this.send = h("button.primary.round", { title: "发送（Enter）", ariaLabel: "发送" }, icon("up"));
     this.composerMetaBar = h("div.composer-meta-bar", {}, this.ctxMeter, this.metrics, h("span.spacer"), this.totalTime);
+    this.composerFolded = false;
+    this.composerFoldBtn = h("button.msg-fold-btn.composer-fold-btn", {
+      type: "button",
+      ariaExpanded: "true",
+      onclick: () => {
+        this.composerFolded = !this.composerFolded;
+        this.prompt.classList.toggle("is-folded", this.composerFolded);
+        this.resize();
+      },
+    }, "收起输入框");
+    this.composerFoldRow = h("div.composer-fold-row", { hidden: true }, this.composerFoldBtn);
     this.promptMirror = h("div.prompt-mirror", { ariaHidden: "true" });
     this.promptWrap = h("div.prompt-wrap", {}, this.promptMirror, this.prompt);
-    this.composerBox = h("div.composer-box", {}, this.attachBar, this.promptWrap, h("div.composer-bar", {},
+    this.composerBox = h("div.composer-box", {}, this.attachBar, this.composerFoldRow, this.promptWrap, h("div.composer-bar", {},
       iconButton("slash", "命令", () => this.toggleCommands()),
       iconButton("paperclip", "添加文件或图片（也可直接粘贴或拖入）", () => this.fileInput.click()),
       this.model, this.effort, this.permission,
       h("span.spacer"), this.composerQuickTools, this.stage, this.inject, this.freezeBtn, this.stop, this.send), this.fileInput);
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerMetaBar, this.composerBox);
-    this.promptDock = h("div.session-prompt-dock", { hidden: true, "aria-live": "polite" });
     this.freezeBanner = h("div.freeze-banner", { hidden: true, role: "status" });
     this.setupBanner = h("div.model-setup-banner", { hidden: true, role: "status" });
-    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.goal, this.activity, this.promptDock, this.slash, this.queueBar, this.stagedArea, this.suggestions, this.freezeBanner, this.setupBanner, form);
+    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.goal, this.activity, this.slash, this.queueBar, this.stagedArea, this.freezeBanner, this.setupBanner, form);
     this.drawQuickTools();
     this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; if (!this.prompt.value.trim()) this._pickedSuggestion = null; this.onEdited(); });
     this.prompt.addEventListener("scroll", () => { if (this.promptMirror) this.promptMirror.scrollTop = this.prompt.scrollTop; });
@@ -1541,6 +1621,7 @@ export class ChatPane {
   destroy() {
     ++this.openSeq; // invalidate all outstanding open/resync replies
     this.resyncing = null;
+    this._closePermissionPopover?.();
     if (this._onSkinChange) window.removeEventListener("xsgent:skin-change", this._onSkinChange);
       if (this._syncSuggestDwell) {
         document.removeEventListener("visibilitychange", this._syncSuggestDwell);
@@ -1573,6 +1654,7 @@ export class ChatPane {
 
   /** 打开会话；命中本地 DOM 缓存或悬停预取时 0ms 瞬切并后台校验版本号，未命中则常规加载。 */
   async open(id, fallback = "") {
+    this._closePermissionPopover?.();
     const seq = ++this.openSeq;
     const previous = this.session;
     const leaveArgs = id && id !== previous ? this.leaving() : {};
@@ -1695,6 +1777,7 @@ export class ChatPane {
   }
 
   showSnapshot(snapshot, { previous = this.session, skipStash = false, listDirty = false } = {}) {
+    if (this.session && snapshot.meta?.id !== this.session) this._closePermissionPopover?.();
     if (!skipStash && this.session && this.session !== snapshot.meta.id && this.meta) {
       this.#stashCurrentSession();
     }
@@ -2060,6 +2143,7 @@ export class ChatPane {
         for (const key of this.dirty) {
           const { item, node } = this.nodes.get(key);
           $(".body", node).innerHTML = markdown(item.text);
+          syncMessageFold(node, item.text, item.kind === "user");
           this.decorate(node);
         }
         this.dirty.clear();
@@ -2267,6 +2351,7 @@ export class ChatPane {
     this.drawSuggestions();
     this.drawSetupBanner();
     this.drawQuickTools();
+    this._syncPermissionPopover?.();
   }
 
   /** 当前模型尚未配置 API key 时，在输入区上方给出一步直达配置引导条；配好后自动消失。 */
@@ -2721,7 +2806,7 @@ export class ChatPane {
     this.inject.disabled = archived || uploading || empty;
   }
 
-  /** 模型、权限菜单：候选与斜杠补全同源，选中即执行对应命令。 */
+  /** 模型、思考强度菜单：候选与斜杠补全同源，选中即执行对应命令。 */
   async pick(line, anchor) {
     if (this.picking) return; // 连点时只开一个菜单
     this.picking = true;
@@ -2737,6 +2822,192 @@ export class ChatPane {
         this.prompt.focus();
       },
     })));
+  }
+
+  /** 分层权限与沙箱策略弹层：读写范围、严格沙箱、网络策略与规则清理各自独立联动。 */
+  openPermissionPopover(anchor) {
+    if (this._closePermissionPopover) {
+      this._closePermissionPopover();
+      return;
+    }
+    if (!this.meta?.permission || !this.session || this.meta.archived) return;
+
+    const session = this.session;
+    const openSeq = this.openSeq;
+    const epoch = api.epoch;
+    const pop = h("div.perm-popover", { role: "dialog", ariaLabel: "权限与沙箱策略" });
+    let busy = false;
+    let confirming = false;
+    let closed = false;
+    const current = () => !closed && this.session === session && this.openSeq === openSeq &&
+      api.epoch === epoch && !this.meta?.archived && anchor.isConnected;
+    const signature = (perm) => JSON.stringify([perm?.preset, perm?.label, perm?.strict, perm?.requestedNetwork]);
+    let lastRender = "";
+    const runPermCommand = async (arg, displayedPermission, confirmation = null) => {
+      if (!current() || busy || !buildPermissionPanelState(displayedPermission).known ||
+          signature(this.meta?.permission) !== signature(displayedPermission)) return;
+      const expected = {
+        expectedPreset: displayedPermission.preset,
+        expectedLabel: displayedPermission.label,
+        expectedStrict: displayedPermission.strict,
+        expectedNetwork: displayedPermission.requestedNetwork,
+      };
+      busy = true;
+      pop.setAttribute("aria-busy", "true");
+      try {
+        if (confirmation) {
+          confirming = true;
+          const agreed = await confirmBox(confirmation[0], confirmation[1]);
+          confirming = false;
+          if (!agreed || !current() || signature(this.meta?.permission) !== signature(displayedPermission)) return;
+        }
+        const result = await api.call("permission.update", { session, action: arg, ...expected });
+        if (current() && arg === "forget-all") toast(`已撤销 ${result.removed} 条本会话审批规则`);
+      } catch (err) {
+        if (current()) toast(err?.message || "权限修改失败或结果待同步", "warning");
+      } finally {
+        busy = false;
+        confirming = false;
+        if (current()) {
+          pop.removeAttribute("aria-busy");
+          // Use authoritative metadata from the server, never an optimistic selection.
+          void this.resyncStream();
+          renderBody();
+        }
+      }
+    };
+
+    const renderBody = () => {
+      if (!current()) { close(); return; }
+      const permission = this.meta?.permission;
+      const view = buildPermissionPanelState(permission);
+      const renderKey = JSON.stringify([permission, busy]);
+      if (lastRender === renderKey) return;
+      lastRender = renderKey;
+      const presetCards = PERMISSION_PRESETS.map((opt) => {
+        const disabled = busy || !view.known || Boolean(opt.danger && view.dangerDisabled);
+        const selected = view.preset === opt.id;
+        return h("button.perm-radio-card" + (selected ? ".selected" : "") + (opt.danger ? ".is-danger" : "") + (disabled ? ".is-disabled" : ""), {
+          type: "button",
+          role: "radio",
+          ariaChecked: String(selected),
+          disabled,
+          onclick: async () => {
+            if (disabled || selected) return;
+            await runPermCommand(opt.id, permission, opt.danger ? ["完全访问会跳过沙箱与审批：助手可以不经确认修改任何文件、执行任何命令。\n仅在你信任的环境里使用。", "切换到完全访问"] : null);
+          },
+        },
+          h("span.perm-radio-dot", { ariaHidden: "true" }),
+          h("span.perm-radio-body", {},
+            h("span.perm-radio-name", {}, opt.label, h("code.perm-radio-code", {}, opt.id)),
+            h("span.perm-radio-desc", {}, opt.desc),
+            disabled && view.dangerConflictHint ? h("span.perm-conflict-note", {}, view.dangerConflictHint) : null,
+          ),
+        );
+      });
+
+      const strictRow = h("button.perm-switch-row", {
+        type: "button",
+        role: "switch",
+        ariaChecked: String(view.strict),
+        disabled: busy || view.strictDisabled,
+        onclick: () => runPermCommand(view.strict ? "strict-off" : "strict-on", permission, view.strict ? ["关闭严格隔离后，兼容模式不保证禁网或敏感文件读隔离。", "关闭严格隔离"] : null),
+      },
+        h("span.perm-radio-body", {},
+          h("span.perm-radio-name", {}, "请求严格隔离"),
+          h("span.perm-radio-desc", {}, "默认请求禁网，后端能力不足时拒绝执行，不自动降级"),
+        ),
+        h("span.perm-switch-track", { ariaHidden: "true" }),
+      );
+
+      const netDenyBtn = h("button.perm-net-btn" + (!view.networkDisabled && view.network === "deny" ? ".active" : ""), {
+        type: "button",
+        disabled: busy || view.networkDisabled || view.network === "deny",
+        ariaPressed: String(view.network === "deny"),
+        onclick: () => runPermCommand("network-deny", permission),
+      }, "禁止联网");
+      const netAllowBtn = h("button.perm-net-btn" + (!view.networkDisabled && view.network === "allow" ? ".active" : ""), {
+        type: "button",
+        disabled: busy || view.networkDisabled || view.network === "allow",
+        ariaPressed: String(view.network === "allow"),
+        onclick: () => runPermCommand("network-allow", permission, ["放行严格模式下整条网络轴（非域名白名单）。", "允许联网"]),
+      }, "允许联网");
+
+      const forgetBtn = h("button.perm-forget-btn", {
+        type: "button",
+        disabled: busy || !view.known,
+        onclick: () => runPermCommand("forget-all", permission, ["撤销本会话全部已记住的始终允许规则。", "清除规则"]),
+      }, "清除本会话「始终允许」规则");
+
+      pop.replaceChildren(
+        h("div.perm-pop-head", {},
+          h("span.perm-pop-title", {}, "权限与沙箱策略"),
+          h("button.icon-button.perm-pop-close", { type: "button", ariaLabel: "关闭", onclick: () => close() }, icon("close")),
+        ),
+        h("div.perm-pop-section", {},
+          h("div.perm-pop-label-row", {}, h("span.perm-pop-label", {}, "读写范围"), view.preset === null ? h("span.perm-pop-hint", {}, permission?.label || "未知预设") : null),
+          h("div.perm-radio-list", { role: "radiogroup", ariaLabel: "读写范围" }, ...presetCards),
+        ),
+        h("div.perm-pop-section", {},
+          h("div.perm-pop-label-row", {}, h("span.perm-pop-label", {}, "严格沙箱")),
+          strictRow,
+        ),
+        h("div.perm-pop-section" + (view.networkDisabled ? ".is-disabled" : ""), {},
+          h("div.perm-pop-label-row", {},
+            h("span.perm-pop-label", {}, "网络策略"),
+            h("span.perm-pop-hint", {}, view.networkHint),
+          ),
+          h("div.perm-net-seg", {}, netDenyBtn, netAllowBtn),
+        ),
+        h("div.perm-pop-footer", {}, forgetBtn),
+      );
+    };
+
+    const position = () => {
+      const rect = anchor.getBoundingClientRect();
+      const pad = 10;
+      const w = Math.min(420, window.innerWidth - pad * 2);
+      pop.style.width = `${w}px`;
+      const left = Math.max(pad, Math.min(rect.left, window.innerWidth - w - pad));
+      pop.style.left = `${left}px`;
+      const hEst = pop.offsetHeight || 380;
+      const top = rect.top - hEst - 8 >= pad ? rect.top - hEst - 8 : Math.max(pad, window.innerHeight - hEst - pad);
+      pop.style.top = `${top}px`;
+    };
+
+    const onDocDown = (event) => {
+      if (!confirming && !pop.contains(event.target) && !anchor.contains(event.target)) close();
+    };
+    const onKey = (event) => {
+      if (event.key === "Escape" && !confirming) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        close();
+        anchor.focus();
+      }
+    };
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      pop.remove();
+      document.removeEventListener("pointerdown", onDocDown, true);
+      document.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", position);
+      anchor.setAttribute("aria-expanded", "false");
+      this._closePermissionPopover = null;
+      this._syncPermissionPopover = null;
+    };
+
+    this._closePermissionPopover = close;
+    this._syncPermissionPopover = () => { if (!current()) { close(); return; } renderBody(); position(); };
+    renderBody();
+    document.body.append(pop);
+    position();
+    pop.querySelector("button:not([disabled])")?.focus();
+    anchor.setAttribute("aria-expanded", "true");
+    document.addEventListener("pointerdown", onDocDown, true);
+    document.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", position);
   }
 
   syncPromptMirror() {
@@ -2771,6 +3042,24 @@ export class ChatPane {
 
   resize() {
     const val = this.prompt.value;
+    const lines = countVisualLines(val);
+    const showFold = lines > COMPOSER_FOLD_LINE_THRESHOLD;
+    if (this.composerFoldRow) {
+      this.composerFoldRow.hidden = !showFold;
+      if (!showFold && this.composerFolded) {
+        this.composerFolded = false;
+        this.prompt.classList.remove("is-folded");
+      }
+      if (this.composerFoldBtn) {
+        this.composerFoldBtn.setAttribute("aria-expanded", String(!this.composerFolded));
+        this.composerFoldBtn.textContent = this.composerFolded ? `展开输入框（约 ${lines} 行）` : "收起输入框";
+      }
+    }
+    if (this.composerFolded) {
+      this.prompt.style.height = "92px";
+      this.syncPromptMirror();
+      return;
+    }
     if (!val || (!val.includes("\n") && val.length < 40)) {
       if (this.prompt.style.height !== "") this.prompt.style.height = "";
       this.syncPromptMirror();

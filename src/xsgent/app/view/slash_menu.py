@@ -51,9 +51,14 @@ SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
 }
 
 _PERMISSION_DESCRIPTIONS: dict[str, str] = {
-    "read-only": "只读沙箱：禁止写文件，命令写入由内核拦截",
-    "workspace-write": "工作区可写：默认安全模式，越界需升权审批",
+    "read-only": "只读模式：普通写入被拒绝，命令按可用沙箱能力约束",
+    "workspace-write": "工作区可写：工作区写隔离，越界需升权审批",
     "danger-full-access": "完全访问：跳过沙箱与审批（仅限受信任环境）",
+    "strict-on": "请求严格隔离并默认禁网：能力不足时拒绝执行",
+    "strict-off": "关闭严格隔离：退回兼容模式，不保证读隔离与禁网",
+    "network-allow": "严格模式下放行整条网络轴（非域名白名单）",
+    "network-deny": "严格模式下请求禁网（能力不足则拒绝执行）",
+    "forget": "撤销本会话已记住的允许规则：forget <序号|all>",
 }
 
 _REMOTE_SUBCOMMAND_DESCRIPTIONS: dict[str, str] = {

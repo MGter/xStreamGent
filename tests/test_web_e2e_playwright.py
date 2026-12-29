@@ -384,3 +384,133 @@ def test_web_e2e_settings_cancel_save_persistence(
             browser.close()
     finally:
         server.stop()
+
+
+def test_web_e2e_permission_popover_real_state_and_stale_confirmation(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """Real permission RPC, capability status, rule deletion, and stale-session guard."""
+    del isolated_home
+    server = LiveWebE2EServer(tmp_path)
+    first = server.store.create(server.root)
+    first.set_title("Permission A")
+    first.add_approval_rule("test-ui-rule")
+    second = server.store.create(server.root)
+    second.set_title("Permission B")
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+
+            def go_session(session_id: str) -> None:
+                page.evaluate("(sid) => location.hash = sid", session_id)
+                page.wait_for_function(
+                    "(sid) => import('/static/js/api.js').then(m => m.state.meta?.id === sid)",
+                    arg=session_id,
+                )
+
+            go_session(first.id)
+            page.locator("button.chip.perm").click()
+            pop = page.get_by_role("dialog", name="权限与沙箱策略")
+            pop.wait_for(state="visible")
+            assert pop.get_by_role("radio", name="工作区可写", exact=False).get_attribute(
+                "aria-checked"
+            ) == "true"
+            assert pop.get_by_role("button", name="允许联网", exact=True).is_disabled()
+            pop.get_by_role("switch").click()
+            pop.locator('[role="switch"][aria-checked="true"]').wait_for()
+            assert server.store.load(first.id).permission.strict_isolation
+            assert pop.get_by_role("radio", name="完全访问", exact=False).is_disabled()
+            pop.get_by_role("button", name="允许联网", exact=True).click()
+            page.locator("dialog.small").get_by_role("button", name="允许联网", exact=True).click()
+            pop.locator('button.perm-net-btn[aria-pressed="true"]').filter(
+                has_text="允许联网"
+            ).wait_for()
+            assert server.store.load(first.id).permission.network_mode == "allow"
+            pop.get_by_role("button", name="清除本会话「始终允许」规则").click()
+            page.get_by_role("button", name="清除规则", exact=True).click()
+            page.get_by_text("已撤销 1 条本会话审批规则").wait_for()
+            assert not server.store.load(first.id).approval_rules
+            pop.get_by_role("switch").click()
+            page.get_by_role("button", name="关闭严格隔离", exact=True).click()
+            pop.locator('[role="switch"][aria-checked="false"]').wait_for()
+            assert not server.store.load(first.id).permission.strict_isolation
+            # A pending full-access confirmation cannot change either session after navigation.
+            pop.get_by_role("radio", name="完全访问", exact=False).click()
+            confirm = page.locator("dialog.small")
+            confirm.wait_for()
+            go_session(second.id)
+            confirm.get_by_role("button", name="切换到完全访问", exact=True).click()
+            confirm.wait_for(state="hidden")
+            assert server.store.load(first.id).permission.preset_name == "workspace-write"
+            assert server.store.load(second.id).permission.preset_name == "workspace-write"
+            assert pop.count() == 0
+            assert console_errors == []
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()
+
+
+def test_web_e2e_fold_message_and_composer(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """Long drafts are never truncated; user and assistant folds have different defaults."""
+    del isolated_home
+    answer = "\n".join(f"Answer line {i}" for i in range(14))
+    question = "\n".join(f"User line {i}" for i in range(14))
+    server = LiveWebE2EServer(
+        tmp_path,
+        script_fn=lambda _messages, _idx: ScriptedStep(chunks=(answer,)),
+    )
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 390, "height": 844})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+            draft = page.get_by_role("textbox", name="输入消息")
+            draft.fill(question)
+            fold = page.locator("button.composer-fold-btn")
+            fold.wait_for(state="visible")
+            fold.click()
+            assert fold.get_attribute("aria-expanded") == "false"
+            assert draft.input_value() == question
+            fold.click()
+            assert fold.get_attribute("aria-expanded") == "true"
+            assert draft.input_value() == question
+            page.locator("button[aria-label='发送']").click()
+            user = page.locator("article.user").last
+            assistant = page.locator("article.assistant").last
+            assistant.locator(".msg-fold-btn").wait_for(timeout=10000)
+            user.locator(".body.is-collapsed").wait_for()
+            assert user.locator(".msg-fold-btn").get_attribute("aria-expanded") == "false"
+            assert assistant.locator(".msg-fold-btn").get_attribute("aria-expanded") == "true"
+            user.locator(".msg-fold-btn").click()
+            assert "User line 13" in user.locator(".body").inner_text()
+            assistant.locator(".msg-fold-btn").click()
+            assert assistant.locator(".body.is-collapsed").count() == 1
+            assistant.locator(".msg-fold-btn").click()
+            assert "Answer line 13" in assistant.locator(".body").inner_text()
+            assert page.evaluate(
+                """() => {
+                  const wrap = document.querySelector('.transcript-wrap');
+                  return [...wrap.children].filter(x => !x.classList.contains('transcript-cached'))
+                    .map(x => x.className.split(' ')[0]).slice(0, 3).join(',')
+                }"""
+            ) == "transcript,session-prompt-dock,suggestions"
+            assert console_errors == []
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()

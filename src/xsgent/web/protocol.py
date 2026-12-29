@@ -149,6 +149,17 @@ class PermissionCycleRequest(SessionOpRequest):
     pass
 
 
+class PermissionUpdateRequest(SessionOpRequest):
+    action: Literal[
+        "read-only", "workspace-write", "danger-full-access", "strict-on",
+        "strict-off", "network-allow", "network-deny", "forget-all",
+    ]
+    expected_preset: str = Field(alias="expectedPreset")
+    expected_label: str = Field(alias="expectedLabel")
+    expected_strict: StrictBool = Field(alias="expectedStrict")
+    expected_network: Literal["deny", "allow"] = Field(alias="expectedNetwork")
+
+
 class CompleteRequest(SessionOpRequest):
     line: str = ""
 
@@ -442,6 +453,10 @@ class OpResponse(BaseModel):
 
 class AvatarsResponse(OpResponse):
     avatars: dict[str, str | None]
+
+
+class PermissionUpdateResponse(OpResponse):
+    removed: int = 0
 
 
 class OkResponse(OpResponse):

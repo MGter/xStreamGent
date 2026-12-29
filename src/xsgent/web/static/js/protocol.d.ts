@@ -160,6 +160,15 @@ export interface PermissionCycleRequest {
   session?: string;
 }
 
+export interface PermissionUpdateRequest {
+  session?: string;
+  action: "read-only" | "workspace-write" | "danger-full-access" | "strict-on" | "strict-off" | "network-allow" | "network-deny" | "forget-all";
+  expectedPreset: string;
+  expectedLabel: string;
+  expectedStrict: boolean;
+  expectedNetwork: "deny" | "allow";
+}
+
 export interface ProvidersModelsRequest {
   session?: string;
   provider: Record<string, unknown>;
@@ -492,6 +501,10 @@ export interface OkResponse {
   ok?: boolean;
 }
 
+export interface PermissionUpdateResponse {
+  removed?: number;
+}
+
 export interface ProvidersModelsResponse {
   models: string[];
 }
@@ -751,6 +764,7 @@ export interface OpRequestMap {
   "metrics": MetricsRequest;
   "panels.save": PanelsSaveRequest;
   "permission.cycle": PermissionCycleRequest;
+  "permission.update": PermissionUpdateRequest;
   "providers.models": ProvidersModelsRequest;
   "providers.test": ProvidersTestRequest;
   "queue.clear": QueueClearRequest;
@@ -824,6 +838,7 @@ export interface OpResponseMap {
   "metrics": unknown;
   "panels.save": OkResponse;
   "permission.cycle": unknown;
+  "permission.update": PermissionUpdateResponse;
   "providers.models": ProvidersModelsResponse;
   "providers.test": unknown;
   "queue.clear": unknown;

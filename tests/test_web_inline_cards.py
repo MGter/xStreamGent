@@ -52,3 +52,36 @@ def test_escape_unmaximizes_right_sidebar_before_closing_pane() -> None:
     # app.js 全局 Esc 同样在 ui.rightMax 时优先还原右侧栏
     assert 'if (event.key === "Escape" && !dialog && ui.rightMax)' in app_js
     assert "setRightMax(false);" in app_js
+
+
+def test_prompt_dock_and_suggestions_live_inside_transcript_wrap() -> None:
+    chat_js = (WEB_STATIC / "js" / "chat.js").read_text(encoding="utf-8")
+    expected_wrap = (
+        'this.transcriptWrap = h("div.transcript-wrap", {}, '
+        'this.transcript, this.promptDock, this.suggestions, this.jump);'
+    )
+    assert expected_wrap in chat_js
+    assert "openPermissionPopover(" in chat_js
+    assert "syncMessageFold(" in chat_js
+
+    css = (WEB_STATIC / "app.css").read_text(encoding="utf-8")
+    assert ".transcript-wrap > .session-prompt-dock" in css
+    assert ".freeze-banner" in css
+    assert ".perm-popover" in css
+    assert ".msg-fold-btn" in css
+
+
+def test_permission_slash_menu_descriptions_cover_all_options() -> None:
+    from xsgent.app.view.slash_menu import _PERMISSION_DESCRIPTIONS
+
+    for key in (
+        "read-only",
+        "workspace-write",
+        "danger-full-access",
+        "strict-on",
+        "strict-off",
+        "network-allow",
+        "network-deny",
+        "forget",
+    ):
+        assert _PERMISSION_DESCRIPTIONS.get(key), f"missing description for {key}"

@@ -42,6 +42,8 @@ from xsgent.web.protocol import (
     ItemQueryRequest,
     OpRouter,
     PermissionCycleRequest,
+    PermissionUpdateRequest,
+    PermissionUpdateResponse,
     QueueClearRequest,
     QueueResumeRequest,
     SessionTreeRequest,
@@ -259,6 +261,37 @@ async def handle_permission_cycle(hub: Any, client: Client, req: PermissionCycle
     view = await hub.ensure_view(args)
     writable = view.session.permission.preset_name == "workspace-write"
     hub.switch_permission(view, "read-only" if writable else "workspace-write")
+
+
+async def handle_permission_update(hub: Any, client: Client, req: PermissionUpdateRequest) -> Any:
+    """Apply a UI permission change to the viewed session, never enqueue it.
+
+    Reject stale controls rather than applying an action to a newer permission
+    state. Session/Hub retain the actual permission and propagation semantics.
+    """
+    if not req.session or req.session not in client.sessions:
+        raise HubError("会话已切换，请重新打开权限面板")
+    view = await hub.ensure_view(wire_args(req))
+    if view.session.id != req.session or req.session not in client.sessions:
+        raise HubError("会话已切换，请重新打开权限面板")
+    if view.session.archived:
+        raise HubError("会话已归档，请先恢复")
+    state = view.session.permission
+    if (state.preset_name, state.describe(), state.strict_isolation, state.network_mode) != (
+        req.expected_preset, req.expected_label, req.expected_strict, req.expected_network
+    ):
+        raise HubError("权限已变化，请刷新后重新操作")
+    # The existing slash commands retain their original semantics.
+    # A control-panel change is not an input that may execute later.
+    if req.action == "forget-all":
+        removed = view.session.remove_approval_rules(list(view.session.approval_rules))
+        hub.synced(view.session)
+        return {"removed": len(removed)}
+    try:
+        hub.switch_permission(view, req.action)
+    except ValueError as exc:
+        raise HubError(str(exc)) from exc
+    return {"removed": 0}
 
 
 async def handle_queue_clear(hub: Any, client: Client, req: QueueClearRequest) -> Any:
@@ -636,6 +669,10 @@ def register(router: OpRouter) -> None:
     router.register("interrupt", InterruptRequest, None, handle_interrupt)
     router.register("item", ItemQueryRequest, None, handle_item)
     router.register("permission.cycle", PermissionCycleRequest, None, handle_permission_cycle)
+    router.register(
+        "permission.update", PermissionUpdateRequest, PermissionUpdateResponse,
+        handle_permission_update
+    )
     router.register("queue.clear", QueueClearRequest, None, handle_queue_clear)
     router.register("queue.resume", QueueResumeRequest, None, handle_queue_resume)
     router.register("staged.inject", StagedInjectRequest, None, handle_staged_inject)
