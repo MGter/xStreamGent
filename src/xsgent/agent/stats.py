@@ -67,14 +67,16 @@ class SessionStats:
         ):
             self.deduplicated_reads += 1
 
-    def record_prompt(self, system_prompt: str, tools: list[Any]) -> str | None:
-        """记录一次请求的系统提示词与工具 schema；前缀变了返回变化说明。"""
+    def record_prompt(
+        self, system_prompt: str, tools: list[Any]
+    ) -> tuple[str | None, list[str]]:
+        """记录一次请求的系统提示词与工具 schema；返回变化说明和变化段，由唯一持有者计算一次。"""
         self.requests += 1
         sections = prompt_sections(system_prompt)
         sections.append(("tools", _digest(json.dumps(tools, sort_keys=True, default=str))))
         previous, self.prompt_hashes = self.prompt_hashes, sections
         if not previous:
-            return None
+            return None, []
         changed = [
             title
             for index, (title, digest) in enumerate(sections)
@@ -83,12 +85,12 @@ class SessionStats:
         if len(previous) > len(sections):
             changed.append("（末尾段被移除）")
         if not changed:
-            return None
+            return None, []
         first = changed[0]
         note = f"第 {self.requests} 次请求：从「{first}」开始前缀变化（{', '.join(changed)}）"
         self.cache_breaks.append(note)
         del self.cache_breaks[:-20]
-        return note
+        return note, changed
 
 
 def _digest(text: str) -> str:

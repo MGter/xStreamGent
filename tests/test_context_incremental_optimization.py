@@ -13,11 +13,11 @@ from xsgent.agent.stats import SessionStats
 def test_existing_prefix_monitor_tracks_prompt_and_tools_without_parallel_state() -> None:
     stats = SessionStats()
     tools = [{"type": "function", "function": {"name": "read_file"}}]
-    assert stats.record_prompt("base\n\n# Rules\nv1", tools) is None
-    assert stats.record_prompt("base\n\n# Rules\nv1", tools) is None
-    assert stats.record_prompt("base\n\n# Rules\nv2", tools) is not None
+    assert stats.record_prompt("base\n\n# Rules\nv1", tools)[0] is None
+    assert stats.record_prompt("base\n\n# Rules\nv1", tools)[0] is None
+    assert stats.record_prompt("base\n\n# Rules\nv2", tools)[0] is not None
     assert len(stats.cache_breaks) == 1
-    assert stats.record_prompt("base\n\n# Rules\nv2", []) is not None
+    assert stats.record_prompt("base\n\n# Rules\nv2", [])[0] is not None
     assert len(stats.cache_breaks) == 2
 
 

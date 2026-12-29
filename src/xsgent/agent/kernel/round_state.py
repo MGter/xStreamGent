@@ -6,8 +6,46 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Literal
+
+from xsgent.llm import ToolCall
+
+# 同一 (工具, 参数) 连续出现第几次时提醒模型换思路 / 直接停止回合
+REPEAT_WARN_AT = 3
+REPEAT_STOP_AT = 5
+
+
+class RepeatGuard:
+    """检测模型在一个回合内用完全相同的参数反复调用同一个工具（典型的“卡死循环”）。"""
+
+    def __init__(self) -> None:
+        self._last: tuple[str, str] | None = None
+        self.count = 0
+
+    @staticmethod
+    def signature(call: ToolCall) -> tuple[str, str]:
+        try:  # 参数按 JSON 规范化，键顺序/空白不同也算同一次调用
+            normalized = json.dumps(json.loads(call.arguments or "{}"), sort_keys=True)
+        except json.JSONDecodeError:
+            normalized = call.arguments
+        return call.name, normalized
+
+    def observe(self, call: ToolCall) -> int:
+        """记录一次调用，返回它是连续第几次出现。"""
+        signature = self.signature(call)
+        self.count = self.count + 1 if signature == self._last else 1
+        self._last = signature
+        return self.count
+
+    @staticmethod
+    def warning(call: ToolCall, count: int) -> str:
+        return (
+            f"\n\n[xsgent] 注意：你已连续 {count} 次用完全相同的参数调用 {call.name}，"
+            "结果不会改变。换一种方法，或停下来向用户说明遇到的问题。"
+        )
+
 
 RoundOutcomeKind = Literal["completed", "cancelled", "failed"]
 
@@ -46,6 +84,7 @@ class RoundTransaction:
     last_prompt_msg_count: int = 0
 
     # 本轮累计计数与重试进度
+    repeats: RepeatGuard = field(default_factory=RepeatGuard, init=False)
     tool_call_count: int = 0
     structured_attempts: int = 0
     truncation_retries: int = 0

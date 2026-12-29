@@ -30,9 +30,10 @@ def test_parse_usage_reads_cache_and_reasoning() -> None:
 def test_prefix_change_detected() -> None:
     stats = SessionStats()
     prompt = "base\n\n# Project\nA\n\n# Environment\nB"
-    assert stats.record_prompt(prompt, []) is None
-    assert stats.record_prompt(prompt, []) is None
-    note = stats.record_prompt(prompt.replace("A", "A2"), [])
+    assert stats.record_prompt(prompt, [])[0] is None
+    assert stats.record_prompt(prompt, [])[0] is None
+    note, changed = stats.record_prompt(prompt.replace("A", "A2"), [])
+    assert changed
     assert note is not None and "Project" in note
     assert [title for title, _ in prompt_sections(prompt)] == ["base", "Project", "Environment"]
 

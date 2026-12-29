@@ -5,7 +5,28 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from xsgent.llm import ReasoningDelta, TextDelta, ToolCallDelta, TurnComplete
+from xsgent.llm import (
+    AssistantTurn,
+    ReasoningDelta,
+    TextDelta,
+    TokenUsage,
+    ToolCallDelta,
+    TurnComplete,
+)
+
+
+@dataclass(frozen=True)
+class CollectedModelTurn:
+    """单次完成的模型调用结果；不通过 Agent 可变字段传递请求元数据."""
+
+    turn: AssistantTurn
+    usage: TokenUsage | None
+    model: str | None
+    finish_reason: str | None
+    duration_ms: int
+    ttft_ms: int | None
+    stream_gen_ms: int | None
+    estimated_prompt_tokens: int
 
 
 @dataclass(frozen=True)

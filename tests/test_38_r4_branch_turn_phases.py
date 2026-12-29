@@ -63,7 +63,7 @@ async def test_pending_owned_writer_blocks_finish_and_saves_manifest(
     )
     child = SimpleNamespace(id="child", on_branch_usage=object(), usage=TokenUsage())
     ctx = SimpleNamespace(
-        child=child, child_agent=SimpleNamespace(aclose=close),
+        run_id="run-1", child=child, child_agent=SimpleNamespace(aclose=close),
         child_registry=SimpleNamespace(root=tmp_path, files=None),
     )
     handle = SimpleNamespace(
@@ -74,12 +74,19 @@ async def test_pending_owned_writer_blocks_finish_and_saves_manifest(
         pending_settlement=False, cleanup_ms=0,
         save=lambda reason, **kwargs: calls.append((reason, kwargs["settled"])),
     )
+    def reconcile(*_args: Any) -> bool:
+        calls.append("usage")
+        return True
+
+    engine = SimpleNamespace(reconcile_usage=reconcile)
     await finalize_branch_turn(
-        cast(Any, agent), cast(Any, SimpleNamespace(id="parent")),
+        cast(Any, agent), cast(Any, SimpleNamespace(id="parent")), cast(Any, engine),
         cast(Any, handle), cast(Any, ctx),
         outcome=BranchExecutionOutcome(status="cancelled"),
         helper_tasks=(None, None, None), handoff=cast(Any, handoff), supervisor=None,
     )
-    assert calls == [("settle", ["owned"]), "unlink", "close", ("pending_settlement", False)]
+    assert calls == [
+        "usage", ("settle", ["owned"]), "unlink", "close", ("pending_settlement", False)
+    ]
     assert handoff.pending_settlement
     assert child.on_branch_usage is None

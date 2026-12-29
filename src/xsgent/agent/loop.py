@@ -114,7 +114,8 @@ from xsgent.agent.kernel import (
     ToolRuntime,
     WorkspaceState,
 )
-from xsgent.agent.kernel.stream_reducer import TurnStreamReducer
+from xsgent.agent.kernel.round_state import REPEAT_STOP_AT, REPEAT_WARN_AT, RepeatGuard
+from xsgent.agent.kernel.stream_reducer import CollectedModelTurn, TurnStreamReducer
 from xsgent.agent.kernel.tool_runtime import finalize_tool_result
 from xsgent.agent.mcp_discovery import discovery_registry
 from xsgent.agent.permissions import (  # 权限状态与模式比较
@@ -499,39 +500,6 @@ MAX_SUBAGENT_STALL_COMPACTIONS = 3
 _MCP_NOTE_HEADER = re.compile(r"^MCP server `([^`]+)`")
 # 卡死循环时补给模型的工具结果前缀（用于识别并停止回合）
 _STUCK_PREFIX = "错误：[repeat-stop] "
-# 同一 (工具, 参数) 连续出现第几次时提醒模型换思路 / 直接停止回合
-REPEAT_WARN_AT = 3
-REPEAT_STOP_AT = 5
-
-
-class RepeatGuard:
-    """检测模型在一个回合内用完全相同的参数反复调用同一个工具（典型的“卡死循环”）。"""
-
-    def __init__(self) -> None:
-        self._last: tuple[str, str] | None = None
-        self.count = 0
-
-    @staticmethod
-    def _signature(call: ToolCall) -> tuple[str, str]:
-        try:  # 参数按 JSON 规范化，键顺序/空白不同也算同一次调用
-            normalized = json.dumps(json.loads(call.arguments or "{}"), sort_keys=True)
-        except json.JSONDecodeError:
-            normalized = call.arguments
-        return call.name, normalized
-
-    def observe(self, call: ToolCall) -> int:
-        """记录一次调用，返回它是连续第几次出现。"""
-        signature = self._signature(call)
-        self.count = self.count + 1 if signature == self._last else 1
-        self._last = signature
-        return self.count
-
-    @staticmethod
-    def warning(call: ToolCall, count: int) -> str:
-        return (
-            f"\n\n[xsgent] 注意：你已连续 {count} 次用完全相同的参数调用 {call.name}，"
-            "结果不会改变。换一种方法，或停下来向用户说明遇到的问题。"
-        )
 
 
 def _approval_reason_code(outcome: ApprovalOutcome) -> ReasonCode:
@@ -1197,7 +1165,6 @@ class Agent:
         self._max_turns = limits.max_turns
         self._max_budget_usd = limits.max_budget_usd
         self._model_price = limits.model_price
-        self._turns_used = 0
         self._turn_cost_usd = 0.0
         from xsgent.agent.branch.shared_reads import SharedReadRegistry
 
@@ -1333,8 +1300,6 @@ class Agent:
         self._on_notice: OnNotice = cb.on_notice if cb.on_notice is not None else _ignore_notice
         self._on_status: OnStatus = on_status
         self._last_status: tuple[StatusPhase, str] | None = None
-        self._last_call_timings: dict[str, int | None] = {}
-        self._last_finish_reason: str | None = None
         self._last_activity: tuple[StatusActivity, str] | None = None
         # 未显式传活动/每步回调时，自动探测绑定在 on_status 上的渲染器宿主对象
         # （如 TerminalRenderer：实现 activity/step_start/step_update/step_usage）
@@ -2311,6 +2276,7 @@ class Agent:
             await finalize_branch_turn(
                 self,
                 parent_session,
+                engine,
                 handle,
                 prepared,
                 outcome=outcome,
@@ -3405,7 +3371,6 @@ class Agent:
                 str(getattr(self._llm, "provider_id", "") or ""),
                 str(getattr(self._llm, "api_kind", "") or ""),
             )
-            repeats = RepeatGuard()
             self._approval.begin_turn()
             approval_started = True
             self._asks_in_turn = 0
@@ -3431,7 +3396,6 @@ class Agent:
                 can_delegate=can_delegate,
                 expert_note=expert_note,
                 rtx=rtx,
-                repeats=repeats,
             )
         except asyncio.CancelledError:
             rtx.settle_cancelled("cancelled")
@@ -3475,7 +3439,6 @@ class Agent:
         can_delegate: bool,
         expert_note: str | None,
         rtx: RoundTransaction,
-        repeats: RepeatGuard,
     ) -> tuple[str, int]:
         """单回合核心循环体（由 ``_run_round`` 外层事务统一负责结算与清理）。"""
         from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
@@ -3496,7 +3459,6 @@ class Agent:
             )
         )
         # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
-        self._turns_used = 0
         for _ in range(self._max_turns):
             freeze_ctl = DEFAULT_FREEZE_REGISTRY.get(session.id)
             if freeze_ctl is not None and freeze_ctl.is_frozen:
@@ -3528,16 +3490,20 @@ class Agent:
                 tools=tools,
                 rtx=rtx,
             )
+            self._current_step += 1
+            cache_note, changed_sections = stats_for(session).record_prompt(system_prompt, tools)
+            if cache_note is not None:
+                _log.info("前缀缓存变化 session=%s %s", session.id, cache_note)
             try:
-                turn, usage = await self._collect_turn(
+                collected = await self._collect_turn(
                     assembled.request_messages,
                     tools,
                     session_id=session.id,
                     session=session,
                     step=self._current_step,
                     trimmed_info=assembled.trimmed_info,
-                    prefix_changed=bool(assembled.cache_note),
-                    prefix_changed_sections=assembled.changed_sections,
+                    prefix_changed=bool(cache_note),
+                    prefix_changed_sections=changed_sections,
                 )
             except _HardSteerInterrupt:
                 # 未落盘任何 assistant/tool 消息：协议完整无撕裂，立即回到顶部注入 hard 信封重算
@@ -3547,20 +3513,27 @@ class Agent:
                 continue
 
             record_round_usage_and_budget(
-                self,
                 session,
-                turn=turn,
-                usage=usage,
+                collected=collected,
+                on_usage=self._on_usage,
+                on_notice=self._on_notice,
+                context_pipeline=self._context_pipeline,
                 was_trimmed=assembled.was_trimmed,
                 sent_msg_count=assembled.sent_msg_count,
                 rtx=rtx,
             )
 
-            finish_reason = self._last_finish_reason
+            turn = collected.turn
+            finish_reason = collected.finish_reason
             if not turn.tool_calls:
                 settled = await handle_no_tool_turn(
-                    self,
                     session,
+                    step=self._current_step,
+                    output_schema=self._output_schema,
+                    structured_max_attempts=self._structured_max_attempts,
+                    web_async=self._web_async,
+                    on_notice=self._on_notice,
+                    on_status=self._emit_status,
                     turn=turn,
                     finish_reason=finish_reason,
                     rtx=rtx,
@@ -3570,8 +3543,9 @@ class Agent:
                 continue
 
             if handle_truncated_tool_calls(
-                self,
                 session,
+                step=self._current_step,
+                on_notice=self._on_notice,
                 turn=turn,
                 finish_reason=finish_reason,
                 rtx=rtx,
@@ -3588,7 +3562,6 @@ class Agent:
                 effective_request_id=effective_request_id,
                 can_delegate=can_delegate,
                 rtx=rtx,
-                repeats=repeats,
             )
 
         # 循环跑满 max_turns 仍未得到最终回答：停下来并明确报错
@@ -3994,7 +3967,7 @@ class Agent:
         其余调用（写文件、命令、MCP、todo）按顺序逐个执行（审批也在其中进行）。
         """
         self._spawn_batches.clear()
-        sigs = [RepeatGuard._signature(call) for call in calls]
+        sigs = [RepeatGuard.signature(call) for call in calls]
         counts = [repeats.observe(call) for call in calls]
         stuck_sigs = {
             sig for sig, count in zip(sigs, counts, strict=True) if count >= REPEAT_STOP_AT
@@ -4197,7 +4170,7 @@ class Agent:
         trimmed_info: dict[str, int] | None = None,
         prefix_changed: bool = False,
         prefix_changed_sections: Sequence[str] = (),
-    ) -> tuple[AssistantTurn, TokenUsage | None]:
+    ) -> CollectedModelTurn:
         """请求一轮模型回复并记录：会话、消息数、首字延迟、思考/生成耗时、用量、工具调用。"""
         started = time.monotonic()
         self._sync_live_effort(session)
@@ -4453,13 +4426,6 @@ class Agent:
         param_fallback_count = int(call_meta.get("param_fallback_count", 0)) or fb_fallback_count
         retry_reasons = call_meta.get("retry_reasons") or fb_reasons
         finish_reason = call_meta.get("finish_reason")
-        self._last_finish_reason = finish_reason if isinstance(finish_reason, str) else None
-        self._last_call_timings = {
-            "duration_ms": elapsed_ms,
-            "ttft_ms": ttft_ms,
-            "stream_gen_ms": timings["stream_gen_ms"],
-            "estimated_prompt_tokens": up_tokens,
-        }
         if self._active_turn is not None:
             self._active_turn.add_llm(
                 duration_ms=elapsed_ms,
@@ -4529,7 +4495,6 @@ class Agent:
             usage.cached_tokens if usage is not None else 0,
             usage.reasoning_tokens if usage is not None else 0,
         )
-        self._turns_used += 1
         if usage is not None:
             self._on_step_usage(usage, elapsed)
         if budget is not None:
@@ -4539,7 +4504,16 @@ class Agent:
                 )
                 budget.charge(usage, price)
             self._turn_cost_usd = budget.spent
-        return turn, usage
+        return CollectedModelTurn(
+            turn=turn,
+            usage=usage,
+            model=model,
+            finish_reason=finish_reason if isinstance(finish_reason, str) else None,
+            duration_ms=elapsed_ms,
+            ttft_ms=ttft_ms,
+            stream_gen_ms=timings["stream_gen_ms"],
+            estimated_prompt_tokens=up_tokens,
+        )
 
     async def _collect_turn_inner(
         self,

@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
@@ -29,24 +29,21 @@ from xsgent.agent.compaction import (
     needs_auto_compaction,
 )
 from xsgent.agent.context import estimate_messages_tokens
-from xsgent.agent.kernel.round_state import RoundTransaction
+from xsgent.agent.kernel.context_pipeline import ContextPipeline
+from xsgent.agent.kernel.round_state import REPEAT_STOP_AT, RoundTransaction
+from xsgent.agent.kernel.stream_reducer import CollectedModelTurn
 from xsgent.agent.mcp_discovery import resolve_mcp_call_with_meta
 from xsgent.agent.session import Session
-from xsgent.agent.stats import stats_for
 from xsgent.agent.structured import parse_structured_text, repair_message
 from xsgent.agent.telemetry import ReasonCode, TurnStatus, ms_since
 from xsgent.agent.tools import bind_user_prompt, bind_web_async, bind_web_digest
-from xsgent.agent.web_async import WebAsyncContext
+from xsgent.agent.web_async import WebAsyncContext, WebAsyncManager
 from xsgent.agent.web_digest import WebDigestRuntime
 from xsgent.llm import ACTIVE_SPEND_BUDGET, AssistantTurn, TokenUsage, ToolCall
-from xsgent.logs import get_logger
 from xsgent.status import StatusActivity, StatusPhase
 
 if TYPE_CHECKING:
-    from xsgent.agent.loop import Agent, RepeatGuard
-
-_log = get_logger(__name__)
-
+    from xsgent.agent.loop import Agent
 
 @dataclass(frozen=True)
 class AssembledRoundRequest:
@@ -56,8 +53,6 @@ class AssembledRoundRequest:
     was_trimmed: bool
     sent_msg_count: int
     trimmed_info: dict[str, int]
-    cache_note: str | None
-    changed_sections: list[str]
 
 
 async def maybe_auto_compact_round(
@@ -296,24 +291,6 @@ def assemble_round_request(
         )
         rtx.notified_trim = True
 
-    agent._current_step += 1
-    prev_hashes = list(stats_for(session).prompt_hashes)
-    cache_note = stats_for(session).record_prompt(system_prompt, tools)
-    curr_hashes = list(stats_for(session).prompt_hashes)
-    changed_sections = (
-        [
-            title
-            for idx, (title, digest) in enumerate(curr_hashes)
-            if idx >= len(prev_hashes) or prev_hashes[idx] != (title, digest)
-        ]
-        if prev_hashes
-        else []
-    )
-    if prev_hashes and len(prev_hashes) > len(curr_hashes):
-        changed_sections.append("（末尾段被移除）")
-    if cache_note is not None:
-        _log.info("前缀缓存变化 session=%s %s", session.id, cache_note)
-
     return AssembledRoundRequest(
         request_messages=request_messages,
         was_trimmed=was_trimmed,
@@ -323,17 +300,16 @@ def assemble_round_request(
             "shortened_tools": trimmed.shortened_tool_messages,
             "dropped_messages": trimmed.dropped_messages,
         },
-        cache_note=cache_note,
-        changed_sections=changed_sections,
     )
 
 
 def record_round_usage_and_budget(
-    agent: Agent,
     session: Session,
     *,
-    turn: AssistantTurn,
-    usage: TokenUsage | None,
+    collected: CollectedModelTurn,
+    on_usage: Callable[[TokenUsage, TokenUsage], None],
+    on_notice: Callable[[str], None],
+    context_pipeline: ContextPipeline,
     was_trimmed: bool,
     sent_msg_count: int,
     rtx: RoundTransaction,
@@ -341,24 +317,22 @@ def record_round_usage_and_budget(
     """记录本步 Token 用量与耗时、将模型回复落盘，并检查费用预算熔断。"""
     from xsgent.agent.loop import AgentError, assistant_message
 
+    turn, usage = collected.turn, collected.usage
     if usage is not None:
-        call_timings = agent._last_call_timings
         session.record_usage(
             usage,
-            duration_ms=call_timings.get("duration_ms"),
-            ttft_ms=call_timings.get("ttft_ms"),
-            generation_ms=call_timings.get("stream_gen_ms"),
-            model=getattr(agent._llm, "model_name", None)
-            or agent._model
-            or session.model,
+            duration_ms=collected.duration_ms,
+            ttft_ms=collected.ttft_ms,
+            generation_ms=collected.stream_gen_ms,
+            model=collected.model,
             purpose="subagent" if session.depth > 0 else "main",
         )  # 累加到会话并写入带耗时/速率的 usage 事件
-        agent._on_usage(usage, session.usage)  # 打印本轮/累计用量
+        on_usage(usage, session.usage)  # 打印本轮/累计用量
         # 裁剪后的消息也有准确的实际请求估算，可用于校准；
         # 只是不能用裁剪后的用量推断未裁剪完整历史。
-        est_up = call_timings.get("estimated_prompt_tokens")
+        est_up = collected.estimated_prompt_tokens
         if est_up and est_up > 0 and usage.prompt_tokens > 0:
-            agent._context_pipeline.observe_usage(est_up, usage.prompt_tokens)
+            context_pipeline.observe_usage(est_up, usage.prompt_tokens)
         rtx.observe_prompt_usage(
             was_trimmed=was_trimmed,
             prompt_tokens=usage.prompt_tokens,
@@ -367,7 +341,7 @@ def record_round_usage_and_budget(
     else:
         rtx.clear_prompt_usage()
         if not rtx.notified_usage_missing:
-            agent._on_notice("服务端没有返回 Token 用量。")
+            on_notice("服务端没有返回 Token 用量。")
             rtx.notified_usage_missing = True
 
     # 把模型回复记入会话历史（同时落盘）
@@ -392,9 +366,14 @@ def record_round_usage_and_budget(
 
 
 async def handle_no_tool_turn(
-    agent: Agent,
     session: Session,
     *,
+    step: int,
+    output_schema: dict[str, Any] | None,
+    structured_max_attempts: int,
+    web_async: WebAsyncManager | None,
+    on_notice: Callable[[str], None],
+    on_status: Callable[[StatusPhase, str], None],
     turn: AssistantTurn,
     finish_reason: str | None,
     rtx: RoundTransaction,
@@ -406,18 +385,18 @@ async def handle_no_tool_turn(
     from xsgent.agent.loop import AgentError
 
     if finish_reason == "length":
-        kind = "structured" if agent._output_schema is not None else "text"
+        kind = "structured" if output_schema is not None else "text"
         session.record_telemetry(
             "llm/truncation_detected",
             {
-                "step": agent._current_step,
+                "step": step,
                 "kind": kind,
                 "attempt": rtx.truncation_retries + 1,
             },
         )
-        if agent._output_schema is None:
+        if output_schema is None:
             if rtx.record_truncation_retry():
-                agent._on_notice(
+                on_notice(
                     f"模型输出因长度上限截断，正在尝试续写"
                     f"（{rtx.truncation_retries}/{rtx.max_truncation_retries}）。"
                 )
@@ -440,28 +419,28 @@ async def handle_no_tool_turn(
         rtx.reset_truncation_retries()
 
     # 回合收尾守卫：若仍有在飞异步网页任务，等待其结算并继续下一拍注入结果
-    if agent._web_async is not None and agent._web_async.has_inflight():
-        agent._on_notice("尚有后台网页任务未完成，等待结果回注后继续收尾。")
-        agent._emit_status(StatusPhase.THINKING, "等待后台网页结果")
-        await agent._web_async.wait_all()
+    if web_async is not None and web_async.has_inflight():
+        on_notice("尚有后台网页任务未完成，等待结果回注后继续收尾。")
+        on_status(StatusPhase.THINKING, "等待后台网页结果")
+        await web_async.wait_all()
         return None
 
-    if agent._output_schema is None:
+    if output_schema is None:
         settled = rtx.settle_completed(turn.content)
         return settled.content, settled.tool_call_count
 
     rtx.structured_attempts += 1
-    _, errors = parse_structured_text(turn.content, agent._output_schema)
+    _, errors = parse_structured_text(turn.content, output_schema)
     if not errors:
         settled = rtx.settle_completed(turn.content)
         return settled.content, settled.tool_call_count
-    if rtx.structured_attempts >= agent._structured_max_attempts:
+    if rtx.structured_attempts >= structured_max_attempts:
         raise AgentError(
             f"结构化输出在 {rtx.structured_attempts} 次尝试后仍不合法：{errors[0]}",
             status=TurnStatus.STRUCTURED_FAILED,
             error_code="STRUCTURED_FAILED",
         )
-    agent._on_notice(
+    on_notice(
         f"结构化输出校验失败（第 {rtx.structured_attempts} 次）："
         f"{errors[0]}，让模型修正。"
     )
@@ -470,9 +449,10 @@ async def handle_no_tool_turn(
 
 
 def handle_truncated_tool_calls(
-    agent: Agent,
     session: Session,
     *,
+    step: int,
+    on_notice: Callable[[str], None],
     turn: AssistantTurn,
     finish_reason: str | None,
     rtx: RoundTransaction,
@@ -485,14 +465,14 @@ def handle_truncated_tool_calls(
         session.record_telemetry(
             "llm/truncation_detected",
             {
-                "step": agent._current_step,
+                "step": step,
                 "kind": "tool_call",
                 "attempt": rtx.truncation_retries,
                 "tool_count": len(turn.tool_calls),
             },
         )
         if within_retry:
-            agent._on_notice(
+            on_notice(
                 f"工具调用因输出长度上限被截断，已跳过执行并要求重新生成"
                 f"（{rtx.truncation_retries}/{rtx.max_truncation_retries}）。"
             )
@@ -527,10 +507,9 @@ async def execute_round_tool_batch(
     effective_request_id: str,
     can_delegate: bool,
     rtx: RoundTransaction,
-    repeats: RepeatGuard,
 ) -> None:
     """解析 MCP 发现调用、绑定运行时上下文、执行工具批次并写入结果与轻推。"""
-    from xsgent.agent.loop import REPEAT_STOP_AT, AgentError
+    from xsgent.agent.loop import AgentError
 
     resolved_batch: list[ToolCall] = list(calls)
     if agent._visible_registry is not agent._registry:
@@ -577,7 +556,7 @@ async def execute_round_tool_batch(
         bind_web_digest(digest_runtime),
         bind_web_async(async_ctx),
     ):
-        results = await agent._run_tool_batch(resolved_batch, session, repeats)
+        results = await agent._run_tool_batch(resolved_batch, session, rtx.repeats)
 
     if any(call.name == BRANCH_SPAWN_TOOL for call in resolved_batch):
         rtx.delegated_in_turn = True

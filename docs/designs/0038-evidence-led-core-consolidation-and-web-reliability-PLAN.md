@@ -274,3 +274,30 @@ _run_round 从 643 行拆为外层 91 行与循环体 564 行，不等于总复�
 下一阶段仍为 A2/A3 状态事务收口、W2 Web 状态和真实浏览器测试、E1 预算确认后的真实模型基线。优先做证据与实测，不扩展产品功能。
 
 最终全量本地回归 2793 passed / 16 skipped / 12 failed；其中 4 个 IPC socket 权限失败、5 个测试目录 Git 祖先环境失败，与既有环境限制一致；另 3 个会话临时工作区隐藏测试因尝试将 pytest 临时目录置于非 /tmp 路径失败，单独回到 /tmp 后通过。Web/分层/取消等定向 119 passed，最终类型检查 0 errors。原生 CI 和真实浏览器验收须在推送后验证；不把本地环境失败写成全绿。
+
+
+## 15. 状态所有权专项（S1：第一条迁移链）
+
+基准 91dccba。按职责赋予唯一写入口，而不是按目录划线。下表中的“目标”不是对全仓现状的完成声明。
+
+| 状态 / 生命周期 | 权威持有者 | 迁移现状与不变量 |
+|---|---|---|
+| 单次工具循环：重复守卫、截断/结构化重试、写进展、工具数、终态 | RoundTransaction | RepeatGuard 纳入事务，删除无人读取的 Agent._turns_used；每次 _run_round 创建新实例，跨轮 /goal 仍是不同生命周期，不擅自改变已有重复判定 |
+| 单次模型请求的完成事实 | CollectedModelTurn（既有 stream_reducer 模块） | 请求结果、模型 ID、用量、完成原因和计时作为一个显式返回值，删除共享 _last_call_timings / _last_finish_reason；调用中的实时档位、Provider SDK 内部重试仍沿用现有策略 |
+| 会话历史、用量、验证事实 | Session / SessionStore | 仅通过既有事件与持久化接口写入；不新增第二套日志。SessionStats 是会话进程内统计投影，一次计算前缀变化同时返回说明和分段供遥测消费，删除重复比对 |
+| 工作区文件状态与可见性 | WorkspaceState / FileHintProjector / WorktreeStore | WorkspaceState 与提示投影仍是各自权威持有者；worktree 状态从实际 store 结果投影到 BranchEngine，非执行阶段直接改 snap；剩余缓存失效路径下一切片收敛 |
+| 分支生命周期、累计用量、worktree 投影 | BranchEngine | record_phase 只接受当前注册 handle 的当前 run_id 和活跃状态，拒绝已取消/旧 run 的阶段回调；record_usage 必须携带 run_id，取消结算用 reconcile_usage 归入引擎；worktree 状态按 run 身份回填，部分答案仅由引擎发布；仍有其他 handle/信箱/评审写入口待清点 |
+| 模型路由和安全配置 | 请求开始时的配置及现有 RuntimePolicy | 先冻结本次调用完成事实的模型标签，避免回调改模型导致已完成调用的账目被改写；不改变当前 live effort 切换策略，不宣称 Provider 请求对象整体不可变 |
+| UI | 事件/快照视图 | 子 Agent 的阶段回调先经 Engine 准入，只有接受后才投影到父会话/UI；不将 UI 投影作为分支状态真源 |
+
+本次取消和失败路径仍沿用原 RoundSettlement 单次结算及审批窗口清理，不自动重试未知副作用。回合后三个阶段（用量及预算、无工具回复、工具截断保护）不再接受 Agent 整体对象或访问其私有字段；显式传入现有 Session、ContextPipeline、回调与必要配置。AST 守卫防止重新引入万能 Agent 依赖。跨回合全局 step 序号保留在外层 Agent 调用编排，不误迁到短生命周期 RoundTransaction。
+
+剩余工作顺序：
+
+1. S2：梳理请求装配/压缩/工具批次剩余 31 个 Agent 私有成员引用，先迁实际状态写入口，再减少依赖；优先 WorkspaceState 读缓存与 FileHintProjector 失效、MCP discovery 和工具执行事实。不得新造重复状态容器。
+2. S3：梳理 BranchHandle 的生命周期和所有写入口，按 run 身份完善取消、恢复、worktree finish 与跨进程写者结算；核验旧回调不污染新 run，剩余 19 项分支执行阶段私有依赖逐一评估。不得单凭本批阶段/用量回填便宣称完整状态机迁移。
+3. S4：冻结基准、用已完成的 E1-preflight 做真实模型单 Agent 与协作验收比较（等待作者指定模型及费用预算），W2 继续，不再仅按文件大小决定减法。
+
+验收证据：119 个回合黄金轨迹/故障注入/工具与统计专项通过；40 个分支专项通过。新增测试覆盖独立事务重复守卫、前缀变化单一来源、模型回调切换后的历史账目、迟到 run 回调及重启恢复、无 Agent 私有状态依赖。真实付费模型未调用。
+
+量化记录：round_phases 直接访问 Agent 私有成员种类 36 → 31；分支阶段针对 snap 的直接字段写入已清零（AST 守卫），不是所有 BranchHandle 可变字段都已迁移。源码净增 65 行用于明确调用结果与 run 身份门禁；不引入新运行时框架或通用 Context。最终全量首轮 2801 passed / 16 skipped / 9 failed（与前批相同的 4 IPC 与 5 Git 祖先环境限制）；随后补齐重启及 AST 守卫专项 8 passed，最终 Ruff、Pyright 0 errors。正式跨平台 CI 待推送。

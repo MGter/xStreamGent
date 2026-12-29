@@ -90,6 +90,7 @@ async def prepare_branch_turn(
     worktree 丢失时 fail-closed 返回失败的 ``BranchTurnResult``。
     """
     snap = handle.snapshot
+    run_id = handle.current_run_id or None
     spec = handle.spawn_spec
     expert = agent._features.experts.get(snap.role) if snap.role else None
     is_verifier = handle.reviewer_of is not None or snap.role == "verifier"
@@ -134,15 +135,14 @@ async def prepare_branch_turn(
     if handle.worktree_id and agent._registry.remote is None:
         try:
             wt_rec = await asyncio.to_thread(agent._worktree_store.reopen, handle.worktree_id)
-            snap.worktree_state = wt_rec.state
+            engine.record_worktree_state(handle, run_id, wt_rec.state)
             handoff_root = wt_rec.to_worktree().path
             child_registry = child_registry.fork(
                 root=subpath_in_worktree(wt_rec.to_worktree(), agent._registry.root)
             )
         except WorktreeError as exc:
             # 绝不能静默退回主干目录执行：worktree 丢失时应明确失败。
-            snap.worktree_state = "broken"
-            handle.persist()
+            engine.record_worktree_state(handle, run_id, "broken", persist=True)
             return BranchTurnResult(status="failed", answer="", error=f"worktree 不可用：{exc}")
 
     notes, child_mcp_notes = agent._build_branch_notes(
@@ -158,16 +158,13 @@ async def prepare_branch_turn(
         progress["started_mono"] = time.monotonic()
 
     def on_child_status(phase: StatusPhase, detail: str) -> None:
-        snap.phase = str(phase)
-        snap.detail = detail
+        if not engine.record_phase(handle, run_id, phase, detail):
+            return
         row = parent_session.subagents.get(child.id)
         if row is not None:
             row.update(phase=phase, detail=detail)
         if phase is StatusPhase.AWAITING_APPROVAL:
-            snap.state = "awaiting_approval"
             agent._emit_status(StatusPhase.AWAITING_APPROVAL, f"[{snap.branch_id}] {detail}")
-        elif snap.state == "awaiting_approval":
-            snap.state = "running"
 
     child_max_turns, effective_timeout, requested_timeout = agent._compute_branch_limits(
         handle,
@@ -192,7 +189,6 @@ async def prepare_branch_turn(
         on_envelope_injected=handle.record_envelope_injected,
         on_step_action=handle.record_action,
     )
-    run_id = handle.current_run_id or None
     run_trace = engine.trace_for(run_id) if run_id else None
     child_agent._branch_run_id = run_id
     child_agent._cancel_trace = run_trace
@@ -206,7 +202,8 @@ async def prepare_branch_turn(
     verifier_token_limit = agent._branch_verifier_token_limit if is_verifier else None
 
     def _record_child_usage(total: TokenUsage) -> None:
-        engine.record_usage(handle, usage_to_dict(total))
+        if not engine.record_usage(handle, usage_to_dict(total), run_id=run_id):
+            return
         if verifier_token_limit is not None and int(total.total_tokens) > verifier_token_limit:
             raise RuntimeError(
                 "verifier 单轮 token 超过上限"
@@ -562,6 +559,7 @@ async def await_branch_execution(
 async def finalize_branch_turn(
     agent: Agent,
     parent_session: Session,
+    engine: BranchEngine,
     handle: BranchHandle,
     ctx: BranchTurnContext,
     *,
@@ -591,7 +589,7 @@ async def finalize_branch_turn(
                 await helper_task
     # 取消会跳过正常返回；在任何可中断的清理前对账子会话累计值。
     ctx.child.on_branch_usage = None
-    snap.usage = usage_to_dict(ctx.child.usage)
+    current_run = engine.reconcile_usage(handle, ctx.run_id, usage_to_dict(ctx.child.usage))
     # A branch may have owned jobs from an earlier turn; do not count unrelated
     # sibling or parent jobs merely because they started during this turn.
     cleanup_started = time.monotonic()
@@ -607,7 +605,8 @@ async def finalize_branch_turn(
     handoff.cleanup_ms = ms_since(cleanup_started)
     try:
         if (
-            handle.worktree_id
+            current_run
+            and handle.worktree_id
             and not snap.verify
             and agent._registry.remote is None
             and not handoff.pending_settlement
@@ -623,7 +622,7 @@ async def finalize_branch_turn(
                         and not snap.keep_alive
                     ),
                 )
-                snap.worktree_state = rec.state
+                engine.record_worktree_state(handle, ctx.run_id, rec.state)
     finally:
         DEFAULT_FREEZE_REGISTRY.unlink_child(parent_session.id, ctx.child.id)
         with contextlib.suppress(Exception):
@@ -649,7 +648,6 @@ def build_branch_turn_result(
     extract_partial_fn: Callable[[Session, BranchHandle], str],
 ) -> BranchTurnResult:
     """汇总分支终态结果，超时/取消且无显式回答时提取并保留部分产出。"""
-    snap = handle.snapshot
     answer = outcome.answer
     partial_preserved = False
     if outcome.status in ("timeout", "cancelled") and not answer.strip():
@@ -657,12 +655,10 @@ def build_branch_turn_result(
         if partial:
             answer = partial
             partial_preserved = True
-            handle.last_answer = partial
-            snap.result_preview = partial[:800]
     return BranchTurnResult(
         status=outcome.status,
         answer=answer,
         error=outcome.error,
-        usage=snap.usage,
+        usage=usage_to_dict(child.usage),
         partial_result_preserved=partial_preserved,
     )

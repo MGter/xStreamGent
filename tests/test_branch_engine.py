@@ -1740,9 +1740,9 @@ async def test_branch_usage_and_completed_telemetry_include_role_and_is_verifier
         engine = holder[0]
         usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
         if handle.reviewer_of is None:
-            engine.record_usage(handle, usage)
+            engine.record_usage(handle, usage, run_id=handle.current_run_id)
             return BranchTurnResult(status="completed", answer="完成")
-        engine.record_usage(handle, usage)
+        engine.record_usage(handle, usage, run_id=handle.current_run_id)
         engine.submit_review(
             handle.reviewer_of,
             approve=True,

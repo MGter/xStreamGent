@@ -95,6 +95,7 @@ from xsgent.agent.recovery import ensure_messages_paired
 from xsgent.agent.session import default_sessions_dir
 from xsgent.agent.verification.facts import guard_candidate_from_review
 from xsgent.config import DEFAULT_MAX_CONTEXT_TOKENS
+from xsgent.status import StatusPhase
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionMessageParam
@@ -820,10 +821,62 @@ class BranchEngine:
         if changed:
             self._notify()
 
-    def record_usage(self, handle: BranchHandle, usage: dict[str, int]) -> None:
-        """以子会话累计值更新快照与审计，含压缩用量，结算时不会再次累加。"""
+    def _is_current_run(self, handle: BranchHandle, run_id: str | None) -> bool:
+        return (
+            run_id is not None
+            and self._handles.get(handle.snapshot.child_id) is handle
+            and handle.current_run_id == run_id
+        )
+
+    def record_phase(
+        self, handle: BranchHandle, run_id: str | None, phase: StatusPhase, detail: str
+    ) -> bool:
+        """Only the active run may advance its UI phase and approval state."""
         snap = handle.snapshot
-        snap.usage = normalize_usage(usage)
+        if (
+            not self._is_current_run(handle, run_id)
+            or snap.state not in ACTIVE_STATES
+            or handle.cancel_reason
+        ):
+            return False
+        snap.phase = str(phase)
+        snap.detail = detail
+        if phase is StatusPhase.AWAITING_APPROVAL:
+            snap.state = "awaiting_approval"
+        elif snap.state == "awaiting_approval":
+            snap.state = "running"
+        # Retain existing snapshot write cadence; phase is a live projection.
+        return True
+
+    def record_worktree_state(
+        self, handle: BranchHandle, run_id: str | None, state: str, *, persist: bool = False
+    ) -> bool:
+        """Project the worktree store's state into the matching branch run."""
+        if not self._is_current_run(handle, run_id):
+            return False
+        handle.snapshot.worktree_state = state
+        if persist:
+            handle.persist()
+        return True
+
+    def reconcile_usage(
+        self, handle: BranchHandle, run_id: str | None, usage: dict[str, int]
+    ) -> bool:
+        """Set cumulative usage before settlement; never mutate a superseded run."""
+        if not self._is_current_run(handle, run_id):
+            return False
+        handle.snapshot.usage = normalize_usage(usage)
+        return True
+
+    def record_usage(
+        self, handle: BranchHandle, usage: dict[str, int], *, run_id: str | None
+    ) -> bool:
+        """以子会话累计值更新快照与审计，含压缩用量，结算时不会再次累加。"""
+        if handle.snapshot.state not in ACTIVE_STATES:
+            return False
+        if not self.reconcile_usage(handle, run_id, usage):
+            return False
+        snap = handle.snapshot
         handle.persist()
         self._emit_telemetry(
             "branch/usage",
@@ -838,6 +891,7 @@ class BranchEngine:
             },
         )
         self._check_budget()
+        return True
 
     def total_tokens_used(self) -> int:
         """汇总所有分支与已记账路由分叉的累计 token 消耗。"""
