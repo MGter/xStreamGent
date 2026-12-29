@@ -1,34 +1,38 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-29（UTC+8）。代码基准：[aed4fc6](https://github.com/MGter/xStreamGent/commit/aed4fc660f56e8cd0c97be712dd16817ada09e5d)（v0.23.1）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0037](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md)。
+> 复核日期：2026-12-29（UTC+8）。代码基准：[edcd9db](https://github.com/MGter/xStreamGent/commit/edcd9db5605ae29eb546a7802d45638c7d6779a7)（v0.23.1）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0038](designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)。
 
 ## 验证基准
 
-[GitHub Actions 52439783073](https://github.com/MGter/xStreamGent/actions/runs/52439783073) 四项通过：
+[GitHub Actions 52442532899](https://github.com/MGter/xStreamGent/actions/runs/52442532899) 四项通过：
 
 | 检查 | 结果 |
 |---|---|
-| Linux 全量 | 2741 passed / 25 skipped（4 collection warnings） |
-| Linux 原生严格 bwrap 独立验收 | **1 passed**（1.55s，非 skip） |
+| Linux 全量 | 2751 passed / 25 skipped（4 collection warnings） |
+| Linux 原生严格 bwrap 独立验收 | **1 passed**（1.73s，非 skip） |
 | Windows 原生定向 | 268 passed / 16 skipped |
 | 静态检查 | Ruff、Pyright（0 errors）、Web protocol 声明、JS syntax、JS 单测通过 |
 | 评测 | eval dry-run、paired benchmark fake smoke 通过（非真实模型能力评测） |
 
 上述结果对应代码基准，不表示所有 Linux 发行版、Windows 文件系统、macOS、真实 SSH 组合及冻结发行包均已验收。原生 strict 验收覆盖合成工作区/外部文件、只读拒绝、环境金丝雀、宿主本地监听隔离、namespace 与后台子进程结算检查。skip 不是验证成功。
 
-## PR0B / PR1G 本轮增量
+## 0037 PR0B / PR1G 已实施
 
-上述稳定基准已补齐 requested_network / effective_network 展示（命令、系统提示词、Web meta/徽标），并将 Git 内部查询与变更的主要路径收口到净化环境及安全配置构造；签名、异步 diff、文件预览、远端辅助命令的 filter 防护和配置查询失败拒绝有合成回归。详见 [0037 实施补记](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md#实施补记2026-12-29pr0b--pr1g-首批)。本页表格中的 CI 数值对应明确标出的 aed4fc6 代码基准，不以历史结果冒充后续重构提交的证明。
+上述稳定基准已补齐 requested_network / effective_network 展示（命令、系统提示词、Web meta/徽标），并将 Git 内部查询与变更的主要路径收口到净化环境及安全配置构造；签名、异步 diff、文件预览、远端辅助命令的 filter 防护和配置查询失败拒绝有合成回归。详见 [0037 实施补记](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md#实施补记2026-12-29pr0b--pr1g-首批)。本页表格中的 CI 数值对应 edcd9db，包含后续 PR2 / PR3 首批重构。
 
-## PR2 / PR3 阶段增量
+## 0037 PR2 / PR3 已实施首批
 
-抽出流式事件 reducer、分支提示与限额计算，强类型工厂补齐必需依赖及限额校验；审计上下文/发现/压缩统计改由 accumulator 聚合，8 个审计 HTTP 路由共用原应用鉴权和同源约束，合并队列拆出锁内交付计划与报告组装。保留旧构造器与既有交付事务；本阶段不宣称内核收敛、审计全量拆分或 macOS 原生验收已经完成。具体见 0037 文末实施补记。
+抽出流式事件 reducer、分支提示与限额计算，强类型工厂补齐必需依赖及限额校验；审计上下文/发现/压缩统计改由 accumulator 聚合，8 个审计 HTTP 路由共用原应用鉴权和同源约束，合并队列拆出锁内交付计划与报告组装。保留旧构造器与既有交付事务；本阶段不宣称内核收敛、审计全量拆分或 macOS 原生验收已经完成。具体见 0037 文末实施补记；本批已通过上述官方 CI。
+
+## 0038 下一阶段：证据驱动的双主线
+
+本轮源码复核确认核心旧构造协议与巨型事务仍是维护热点，Web 已有两份 JS 单测及可选 Playwright 冒烟但无强制浏览器门禁，尚无可核验的真实模型对照报告。先冻结 edcd9db 基线、真实 browser 门禁与状态黄金轨迹，再收敛 typed 构造入口和 Web 纯状态流；模型评测在作者明确模型与预算后执行，关键 IPC 异常和安全回归定向修复。不新增编排/DI/前端框架，不以代码行数判定减法。macOS PR1M 与其他平台全维度 strict 暂缓独立专项，已有策略与 fail-closed 保留。LICENSE 待作者选择。详见 [0038 PLAN](designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)。
 
 ## 当前能力与边界
 
 | 领域 | 已落地 | 仍有边界 / 后续 |
 |---|---|---|
-| Harness 内核 | 工具循环、结构化执行事实、上下文状态、配额、会话与恢复；强类型 Agent/BranchEngine 工厂接入生产，部分回合/评审纯逻辑已提取 | 保留兼容构造器，核心事务仍偏大；以 0035/0037 渐进抽取，不引入框架 |
+| Harness 内核 | 工具循环、结构化执行事实、上下文状态、配额、会话与恢复；强类型 Agent/BranchEngine 工厂接入生产，部分回合/评审纯逻辑已提取 | 保留兼容构造器，核心事务仍偏大；以 0035/0037 已实施基础和 0038 渐进抽取，不引入框架 |
 | 分支协作 | 统一 Branch Engine、共享权限、任务契约、独立验收、合并队列精确交付集合及持久恢复 | 未经重验的子集直接交付被拒绝；复杂 Git 恢复不覆盖不明来源的外部编辑 |
 | 验证与评测 | 同一版本/检查域/范围的证据归约、结构化逐项评审、unknown 遥测与配对基准、目标确定性/混合验收 | 自由文本证据并非自动机器证明；真实评测与 fake 分开 |
 | 权限 | 写范围/审批两轴及独立 strict/network 策略；会话重放、CLI、Agent、工具注册表、/goal、远端双端接入 | 旧会话默认兼容写隔离，不宣称默认禁网；状态已统一请求与派生有效能力，仍不代表单个命令成功运行 |
@@ -50,7 +54,8 @@
 - 当前用户操作：[README](../README.md)、[使用手册](usage.md)、本页。
 - 架构与长期约束：[架构总览](architecture/00-总览.md)、[内核契约](architecture/kernel-contract.md)。
 - 近期实现/审核：0033 [平台适配](designs/0033-cross-platform-implementation-review.md)、0034 [交付与运行时](designs/0034-delivery-verification-runtime-audit.md)（看 §15 整改记录，不把早期探针当现状）；0035 [核心职责重构](designs/0035-core-responsibility-refactor-plan.md)、0036 [安全边界](designs/0036-process-environment-and-sandbox-hardening.md)（看当前实施补记）。
-- 下一阶段：[0037 PLAN](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md)。网络语义与首批 Git 执行边界已落地，核心与外围已开始渐进拆解；下一步继续 Mac 原生专项、核心事务及前端治理。
+- 阶段记录：[0037 PLAN](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md)，首批网络/Git、PR2/PR3 已实施，其余边界保留。
+- 当前实施计划：[0038 PLAN](designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)，核心构造与事务收敛、Web 状态和真实 E2E、真实模型证据，关键安全边界持续保持。其他平台 strict 暂缓专项。
 - 历史脉络：[需求台账](requirements.md)、`decisions/`、`research/`、较早设计稿。历史完成状态指该时点的实现，不自动证明当前全部系统组合均通过，也不应照搬已退役的命令。
 
 维护约定：功能与权限改变须同时更新使用手册和本页；新报告使用可复核 SHA、测试范围和能力证据，尚未实现的工作放 PLAN，不混入当前能力说明。不得为了清理历史而改写原审核事实、删除决策背景或擅自指定许可证。

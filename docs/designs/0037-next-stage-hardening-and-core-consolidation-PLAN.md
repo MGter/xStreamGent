@@ -2,7 +2,7 @@
 ## 下一阶段安全闭环、核心职责收敛与前端治理实施计划
 
 - 日期：2026-12-29（UTC+8）
-- 状态：实施计划与阶段记录，非全部完成清单；PR0B 网络状态展示及文档已实施，PR1G 首批内部 Git 边界收口已实施，PR2 / PR3 已开始第一批渐进拆解，其他平台与剩余重构尚待实施。历史复核基准不变，见文末补记。
+- 状态：0037 历史阶段记录，非全部完成清单；PR0B 网络状态展示及文档已实施，PR1G 首批内部 Git 边界收口已实施，PR2 / PR3 已开始第一批渐进拆解，其他平台与剩余重构尚待实施。历史复核基准不变，见文末补记。后续任务排序与延期范围由 [0038 PLAN](0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md) 接续；本文件保留原始方案及未关闭边界。
 - 复核基准：master [d0eea18f484fea1c1ae035730f6a1a516bd37de4](https://github.com/MGter/xStreamGent/commit/d0eea18f484fea1c1ae035730f6a1a516bd37de4)
 - 关联：0033 跨平台审核、0034 交付正确性、0035 核心重构、0036 执行环境与沙箱加固
 - 适用范围：现有 Harness 的可靠性、安全与维护成本，不新增产品端、不新增 Agent 编排框架、不扩大工具能力。
@@ -296,3 +296,9 @@
 - 实测 AST 函数长度（aed4fc6 → 本批）：`_collect_turn_inner` 150→97、`_run_branch_turn` 502→475、`aggregate_multi_audits` 883→793、`create_app` 907→533、`deliver` 519→158（新增 `_prepare_delivery_plan` 368 行）。长度只是观察，不等同于全部职责解耦。
 - 本地审查附加验证：0/1/100/1000 份合成会话报告与基准版本完整 JSON 完全相同；8 个审计路由处理函数在绑定名称归一化后 AST 等价（仅 datetime 导入移至模块级）。全量本地回归 2751 passed / 16 skipped / 9 failed，9 项与既有受限环境 IPC socket 和 /tmp Git 祖先目录问题一致；末次依赖校验补齐后定向复测，Ruff、Pyright（0 errors/warnings）通过。未将本地结果标为原生平台 CI。
 - 未完成：构造器真实内部收口（`Agent.__init__` 仍 88 参数含 self）、`_run_round` 仍 643 行、分支生命周期与结算协调、剩余审计聚合/Web 路由、交付计划纯事实与 Git 边界进一步细化，以及 PR1M、PR4、PR5。下一轮以行为契约和原生验证为门禁，不单纯拆文件。
+
+## 0037 结算与 0038 接续
+
+PR2 / PR3 首批已合入 [edcd9db](https://github.com/MGter/xStreamGent/commit/edcd9db5605ae29eb546a7802d45638c7d6779a7)，[CI 52442532899](https://github.com/MGter/xStreamGent/actions/runs/52442532899) 四项全绿：Linux 2751 passed / 25 skipped；Windows 268 passed / 16 skipped；原生严格 bwrap 1 passed；Ruff/Pyright 和 fake eval 通过。先前局部测试与历史计划不替代此基准。
+
+0038 将核心构造真实收口、Web 纯状态与强制 E2E、真实评测基线设为当前主线，关键异常/安全回归定向修复。PR1M macOS 与其余平台完整 strict 暂缓专项，保留严格请求失败关闭；其他未完成项按新计划优先级推进，不宣称已关闭。见 [0038 PLAN](0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)。
