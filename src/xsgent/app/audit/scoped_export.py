@@ -669,7 +669,7 @@ def _render_transcript_markdown(events: list[dict[str, Any]], *, session_label: 
     return "\n".join(lines) + "\n"
 
 
-def _build_scoped_artifacts(
+def build_scoped_artifacts(
     store: SessionStore,
     selection: ExportSelection,
     *,
@@ -883,7 +883,7 @@ def dry_run_scoped_export(
     rules_config: RedactRulesConfig | None = None,
 ) -> ExportDryRunResult:
     """阶段二干跑预审：完整运行脱敏管线并返回命中统计与体量估算，不落盘、不输出明文。"""
-    preview, files, _manifest, report, warnings = _build_scoped_artifacts(
+    preview, files, _manifest, report, warnings = build_scoped_artifacts(
         store, selection, rules_config=rules_config
     )
     est_bytes = sum(len(data) for data in files.values())
@@ -908,7 +908,7 @@ def build_scoped_export_bundle(
     expected_sources: dict[str, str] | None = None,
 ) -> ExportBundleResult:
     """阶段二正式导出：生成层级 ZIP 审计包（带 ``manifest.json`` 与 SHA-256 清单）。"""
-    preview, files, manifest, report, warnings = _build_scoped_artifacts(
+    preview, files, manifest, report, warnings = build_scoped_artifacts(
         store, selection, rules_config=rules_config, expected_sources=expected_sources
     )
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode()

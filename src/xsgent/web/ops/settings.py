@@ -113,7 +113,7 @@ def _fresh_identity_payload(hub: Any) -> dict[str, Any]:
 
 async def handle_identity_load(hub: Any, client: Client, req: IdentityLoadRequest) -> Any:
     del client, req
-    async with _settings_lock(hub):
+    async with settings_lock(hub):
         try:
             payload, revision = await asyncio.to_thread(
                 read_settings_snapshot, lambda: _fresh_identity_payload(hub)
@@ -125,7 +125,7 @@ async def handle_identity_load(hub: Any, client: Client, req: IdentityLoadReques
 
 async def handle_identity_save(hub: Any, client: Client, req: IdentitySaveRequest) -> Any:
     del client
-    async with _settings_lock(hub):
+    async with settings_lock(hub):
         return await _identity_save(hub, req)
 
 
@@ -254,7 +254,7 @@ def _settings_error(exc: ValueError) -> HubError:
     return HubError(str(exc))
 
 
-def _settings_lock(hub: Any) -> asyncio.Lock:
+def settings_lock(hub: Any) -> asyncio.Lock:
     lock = getattr(hub, "_settings_rpc_lock", None)
     if lock is None:
         lock = asyncio.Lock()
@@ -264,7 +264,7 @@ def _settings_lock(hub: Any) -> asyncio.Lock:
 
 async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest) -> Any:
     args = wire_args(req)
-    async with _settings_lock(hub):
+    async with settings_lock(hub):
         try:
             payload, revision = await asyncio.to_thread(
                 read_settings_snapshot,
@@ -420,7 +420,7 @@ async def handle_settings_models(hub: Any, client: Client, req: SettingsModelsRe
 async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveRequest) -> Any:
     """Serialize Hub settings operations while the disk transaction runs off-loop."""
     del client
-    async with _settings_lock(hub):
+    async with settings_lock(hub):
         return await _settings_save(hub, req)
 
 

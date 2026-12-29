@@ -181,7 +181,7 @@ def export_session_audit(
     The local audit view can keep its richer report; an exported artifact may
     not inherit its raw fields, sidecars, implicit children, or global log.
     """
-    from xsgent.app.audit.scoped_export import ExportSelection, _build_scoped_artifacts
+    from xsgent.app.audit.scoped_export import ExportSelection, build_scoped_artifacts
 
     _enforce_redaction_gate(profile, allow_unredacted)
     if profile == "none":
@@ -193,7 +193,7 @@ def export_session_audit(
         include_archived=True,
         include_subagents=True,
     )
-    _, files, manifest, report, _ = _build_scoped_artifacts(store, selection)
+    _, files, manifest, report, _ = build_scoped_artifacts(store, selection)
     if dry_run:
         return {"dry_run": True, "redaction": report.to_dict(), "output": None}
     metrics_name = next(name for name in files if name.endswith("/metrics.json"))

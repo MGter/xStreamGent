@@ -416,9 +416,9 @@ async def handle_session_suggest(hub: Any, client: Client, req: SessionSuggestRe
             save_settings(base, new)
             return base, new
 
-        from xsgent.web.ops.settings import _settings_lock
+        from xsgent.web.ops.settings import settings_lock
 
-        async with _settings_lock(hub):
+        async with settings_lock(hub):
             try:
                 written, _ = await asyncio.to_thread(run_settings_cas_transaction, write)
             except ValueError as exc:

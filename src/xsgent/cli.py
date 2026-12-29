@@ -1964,7 +1964,7 @@ def audit_export(
             render_multi_stats_text,
             write_private_audit_text,
         )
-        from xsgent.app.audit.scoped_export import ExportSelection, _build_scoped_artifacts
+        from xsgent.app.audit.scoped_export import ExportSelection, build_scoped_artifacts
 
         now = datetime.now(UTC)
         selection = ExportSelection(
@@ -1976,7 +1976,7 @@ def audit_export(
             archetypes=[archetype] if archetype else None,
             redact_profile=profile,  # type: ignore[arg-type]
         )
-        _, artifacts, _, red, _ = _build_scoped_artifacts(store, selection)
+        _, artifacts, _, red, _ = build_scoped_artifacts(store, selection)
         multi_doc = project_multi_stats_only(json.loads(artifacts["summary/audit-multi.json"]))
         if dry_run:
             click.echo(
