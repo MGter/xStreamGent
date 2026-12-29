@@ -363,6 +363,7 @@ def _capture_eval_config_files() -> dict[str, bytes]:
         or cfg.get("plugins")
         or cfg.get("hooks")
         or cfg.get("mcp")
+        or cfg.get("mcp_servers")
         or cfg.get("worktree_post_apply_cmd")
     ):
         raise ValueError("真实评测需要隔离配置（禁止额外工作目录和外部执行扩展）")
