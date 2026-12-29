@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
 from xsgent.agent.session import SessionStore
 from xsgent.app.settings_cas import (
@@ -20,8 +21,8 @@ from xsgent.app.settings_cas import (
     settings_recovery_status,
 )
 from xsgent.config import Settings
-from xsgent.web.hub import Hub
-from xsgent.web.hub_types import Client, HubError
+from xsgent.web.hub import Client, Hub
+from xsgent.web.hub_types import HubError
 
 
 def _writer(root: str, revision: str, label: str, barrier: Any, queue: Any) -> None:
@@ -68,7 +69,7 @@ def test_real_processes_serialize_same_revision(tmp_path: Path) -> None:
 
 @pytest.fixture
 def two_hubs(tmp_path: Path) -> tuple[Hub, Hub]:
-    settings = Settings(api_key="test", model="original")
+    settings = Settings(api_key=SecretStr("test"), model="original")
     return tuple(
         Hub(settings=settings, root=tmp_path, store=SessionStore(tmp_path / f"session-{i}"))
         for i in (1, 2)

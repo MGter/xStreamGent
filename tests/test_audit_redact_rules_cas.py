@@ -7,6 +7,7 @@ import stat
 from pathlib import Path
 
 import pytest
+from pydantic import SecretStr
 from starlette.testclient import TestClient
 
 from xsgent.agent.session import SessionStore
@@ -65,7 +66,7 @@ def test_web_redact_rules_cas_idempotency_and_test_endpoint(
     ws.mkdir()
 
     hub = Hub(
-        settings=Settings(api_key="fake-test-key", model="fake-model"),
+        settings=Settings(api_key=SecretStr("fake-test-key"), model="fake-model"),
         root=ws,
         store=SessionStore(tmp_path / "sessions"),
     )
