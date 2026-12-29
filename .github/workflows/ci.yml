@@ -144,4 +144,4 @@ jobs:
       - name: Web browser E2E smoke
         env:
           XSGENT_E2E_REQUIRE: "1"
-        run: uv run --with playwright==1.52.0 pytest -q tests/test_web_e2e_playwright.py
+        run: uv run --with playwright==1.52.0 pytest -q tests/test_web_e2e_playwright.py tests/test_web_audit_export_e2e.py
