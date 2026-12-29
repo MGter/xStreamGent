@@ -5,6 +5,8 @@
 - 上游：[0042 稳定化与证据闭环](0042-stabilization-and-evidence-closure-PLAN.md)、[0038 证据驱动内核收敛](0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)、[内核契约](../architecture/kernel-contract.md)。
 - 本文整合多份实际交互审计及后续交叉复核意见，作为 0042 的运行效率补充。 审计数据分层导出/词库管理与隐私边界由 [0044 PLAN](0044-scoped-audit-export-and-redaction-PLAN.md) 负责，复用本文统计定义而不重复实现。42-E、W、R、V、D 各切片保持原编号和验收要求；本文不另造执行内核、计费框架、工具总线或第二套 RSI。
 
+> 后续模型画像、编排预设、附件访问与模型窗口/压缩比例的作者最新决定，见 §9；以 §9 细化规则为准。
+
 ## 0. 目标与事实边界
 
 核心思想：收敛模型每步承担的不确定性和固定成本，减少没有收益的辅助工作；机制与策略分离，保留安全、审批、验证和恢复等确定性边界。先校准度量，再测量优化，再根据证据做减法。**不可为了令审计绿灯而改弱安全判定。**
@@ -45,10 +47,10 @@
 | A01 | P0 | 正常 rolling 与 hard trim 分离、独立对象去重 | 1 对象/5 exposures；仅 rolling 不触发 R13 | 43-1a |
 | A02 | P0 | 交付与验证证据同源 | 拦截、证据不足、证实错误、实际逃逸分开；版本/范围一致 | 43-1b |
 | A03 | P0 | 按用途延迟低频工具 | 现有能力及安全链不变，首步与稳态 Schema 显著减负 | 43-2b |
-| A04 | P0 | Schema/请求估算校准 | 语义等价表示一致，估算与预算保护分离 | 43-2a |
+| A04 | P0 | Schema/请求估算校准及模型级比例窗口（§9.5） | 语义等价表示一致，估算与预算保护分离 | 43-2a |
 | A05 | P0 | 正确计价与切换成本预览 | 真实服务价格/缓存缺失显式 unknown；不自动切换/收费 | 43-1c |
 | A06 | P0 | 长任务止损与阶段产出 | 无推进才提醒；无额外模型调用；取消后无新副作用 | 43-4 |
-| A07 | P1 | 减少不必要 shell 纯读取 | 合理复合命令保留；减少重复读取和模型往返 | 43-3a |
+| A07 | P1 | 减少不必要 shell 纯读取，核实附件接线（§9.2） | 合理复合命令保留；减少重复读取和模型往返 | 43-3a |
 | A08 | P1 | 确定性输出预算与旧结果回读 | 分页不漏行，旧结果不重跑，权限和版本语义一致 | 43-3a |
 | A09 | P1 | 输出过滤可用性 | 保留错误/退出码/引用；区分安全回退与真实漏报 | 43-3b |
 | A10 | P1 | 摘要模型与压缩成本 | 内容、协议及引用连续；净成本/时延需独立实测 | 43-5b |
@@ -59,7 +61,7 @@
 | A15 | P2 | effort observe/enforce | off 零策略决策；observe 聚合；enforce 单因素评测 | 43-5a |
 | A16 | P2 | 审计分类边角 | 零回合、动态 Skill、取消耗时、混合任务不误归类 | 43-1b |
 | A17 | P2 | 明确错误恢复语义 | 越界仍拒绝；无盲重试；失败、良性及未知分开 | 43-3b |
-| A18 | 待评测 | 真实评测与机制去留 | 42-E 不变；43-E 独立因果试验及决策 | 43-6 |
+| A18 | 待评测 | 模型画像、可选编排预设与真实评测（§9.3–9.6） | 42-E 不变；43-E 独立因果试验及决策 | 43-6 |
 
 ### 实施顺序与 0042 关系
 
@@ -393,3 +395,129 @@ uv run --no-sync pytest -q
 - 每次审计能解释真实硬裁剪、已阻止的未经验证宣称、辅助消耗和未归因成本，不再由噪音主导优化排序。
 - 核心常驻界面与工具可发现性在真实任务中得到验证，用户必要能力和权限边界完整；在证据支持的范围内缩减固定暴露与无收益辅助链。
 - 0042 的 Web/Core/视觉/分发待办不因本计划改写为已完成。仍以强边界、务实实现与真实收益为唯一准入，而非 LOC、模块数、工具数漂亮。
+
+## 9. 补充实施规范：模型画像、编排预设、按比例上下文窗口
+
+本节整合后续模型行为复核、附件访问核验、重轻模型协同和模型级上下文额度的作者决策。它是 A03/A04/A06/A07/A08/A10/A15/A18 的细化，不再增加平行 Core、第二套模型配置或另一个自动编排引擎。依旧仅设计，尚无生产代码或真实付费试验。优先级：43-2a 配额/校准与 43-3a 附件提示一致性先行；43-2b 工具暴露；43-4 进度事实与编排候选；43-5 受控档位/压缩；43-6 独立 A/B。
+
+### 9.1 证据应如何被解释
+
+匿名观测显示，某低成本路线更多使用短 shell 命令、并行取证、快速开始、较少播报和主动委派；另一条路线更常用多行脚本批量处理、清单与阶段汇报。相同型号的不同路线/effort 也呈现明显差异。这是特定任务、网关、参数、Harness 版本的相关性，而非已证实的模型天性、训练奖励机制、任务通过率或价格优势。不得将模型路由标签直接断言为供应商实际响应模型；不同任务的单次工具均价不能直接推导每个正确完成任务的性价比。用户补充/切模型也不全部等于救场。
+
+补充上下文行为：对某路线数百次有用量成功响应重新核对，主线与辅助请求不能混算；该路线已观察 prompt 最大量约 229K。样本内，<50K、50K–100K、≥100K 的平均推理量、时长呈上升趋势，中段复杂步骤及较长上下文的个别请求出现长考，初步定位、用户提供清晰方向后的行动较快。此结论只是候选画像；100K 不是已证实的因果性能拐点，复杂任务、工具类型和阶段可能混杂。早期请求思考本来就少，降低 effort 的边际节省也可能很小。最大成功 prompt 是已观测下界，不是服务真实 context capacity、也不含输出预留。旧 runtime 的样本不能作为当前版本行为声明。公开文件仅保留舍入/匿名统计；真实 model route、成本、原始会话 ID/路径/正文不入 Git。
+
+### 9.2 附件可读、写入受限与提示一致性（43-3a）
+
+真实源码核验：
+- agent/tools.py 的 ToolContext.resolve_path 已支持 readonly_roots，ToolRegistry 和 kernel security 传递读根；web/hub.py、tui/app.py 在构建 registry 时已接入当前会话上传目录，旧样本对应版本亦有该接线。现有 tests/test_vision_and_attachments.py:test_readonly_roots_allows_reading_uploads_but_denies_writing 已覆盖核心语义。原始两次 PATH_OUT_OF_BOUNDS 不是附件上传根中的目标，不能当作附件接线缺失的证据。
+- prompt.py 的兼容模式文字仍将 read_file 描述成仅限 workspace，实际又有合法附加只读根。先修真实能力投影而不是扩大读权限。attachments.py 已有上传、展示与构造附件输入的逻辑；文本文件可由专用工具读取，二进制或归档需要合适的受限解析工具，不硬禁 Shell。
+- prompt.py 已要求多步骤 todo 与实际读/搜索/修改工具同批，已优先建议专用工具、不建议单轮只写 todo。行为差异不能简单归因于该条软引导，更不能靠重复长篇提示解决。
+
+实施：
+1. 列出 CLI/TUI/Web、子分支、fork/resume、remote 的上传入口及实际 registry/执行环境；仅允许当前会话**明确授权**的附件只读访问，禁止整个上传根或其他会话、HOME、宿主全盘可读。branch/fork 仅使用已有合法继承/明确复制；remote 使用真实目标端授权文件，需传输时另走已有授权，不直接把本机路径解释为远端，不暗中上传。
+2. 维持 readonly_roots 作为只读机制，不把附件根变成 writable_roots。使用现有路径与安全校验，覆盖 symlink/junction、hardlink/特殊文件、TOCTOU、删除/替换；无可证明的合法根则拒绝。编辑、命令和归档展开不能写源附件，合法临时展开走现有授权工作区/沙箱，禁止路径逃逸与无界展开。
+3. Prompt 由已冻结 registry/policy/capabilities 生成简洁事实：“使用专用工具读取工作区与已授权的本会话只读附件；二进制/复合分析使用合法工具；路径拒绝时不能改宿主 Shell 绕过权限”。对真正限制的入口明确解释；不把绝对敏感目录写入固定系统前缀，不重复注入每步提示，权限/工具变化沿现有增量语义；兼容模式宿主读取剩余风险仍诚实显示。
+4. 以 simple read/search/list 与 composite/build/remote/binary/unknown 分桶衡量 Shell 替代。优先专用 read_file/grep/glob/list_dir、结果 ref 与并行只读取证；复杂脚本批处理的实际往返和成本可能更少，不按命令行数评优，禁止为了提高“结构化工具比例”自动重写用户命令或降低审批。
+5. 结构化任务按实际复杂度给出可检查的目标、证据来源、假设、范围、验收与停止条件。调查结论应区分已证实/待证实/证伪，并附合法结果 ref、文件行号或实际检查证据；没有实测不宣称通过。简单任务正常直接执行，不强制额外 todo/规划调用；阶段进度使用现有 43-4 projection 而不是新增轮次。
+
+验收：扩展 test_vision_and_attachments.py、test_p0_strict_sandbox_and_env.py、test_context_snapshots_and_diff.py，fake 真入口测试本会话上传可读、其他会话/未授予路径、写入、失效路径拒绝，符号链接/Windows junction、fork/child/remote/重启不越授权。校验模型实际看到的权限描述与 ToolContext.resolve_path 一致。只针对实锤缺口修改接线；不新建开放路径机制。实际收益用 43-E2/E7 对照验证，不承诺 Shell 次数必降。
+
+### 9.3 模型性质：区分配置、画像、角色、预设
+
+| 层 | 字段与所有权 | 约束 |
+|---|---|---|
+| ModelConfig（模型配置） | 现有 provider/settings/model catalog 中的 route/model ref、协议、窗口、输出限制、支持的 effort/工具/多模态、授权价目引用 | 用户配置与实际 provider 能力是唯一真源；不另建模型容量表/计价系统 |
+| ModelProfile（行为画像） | 从现有审计/evals 对指定 cohort 统计：任务类别、样本 n、通过率/未知覆盖、规划可执行性、验收覆盖、工具选择与有效 batching/发现转化、纠错、进度、TTFT、wall P50/P95、缓存/输入/输出/推理 Token、单位已验证成功成本及长上下文行为曲线 | 主线与辅助分开、同模型不同路由/effort 分 cohort；可比性与定义版本、观测期明确；缺失 null/unknown，不自动评分推导权限 |
+| RoleBinding（角色绑定） | planner / executor / reviewer 指向现有 model_ref 与 effort；角色有效 scope/预算/批准 | 同模型可以任不同角色；用户配置优先。权限由任务合同及原执行链决定，不由画像分数决定 |
+| OrchestrationPreset（编排预设） | direct、planner_executor、parallel_investigation、rigorous_review 等少量可选组合，映射至既有 typed runtime 配置/BranchSpec | 策略而非新内核。以显式用户选择为准，不自动付费或跨服务商切换 |
+
+画像按实际 provider/profile/requested model/response model（若可得）/protocol/effort/Harness SHA/Schema profile/任务类别/预设与测量版本分层。固定模型配置能力（context window、功能支持）与推导行为数据严格分开。未知响应版本标 unknown，不用同名冒充同一模型。实际 n/分子/分母、样本偏差、未定价比例同时展示；user_stop 不作模型失败；工具次均价格只是运营统计。使用 0043 reducer 与 0044 的安全投影，图片/分析等可按任务适用性标 N/A，私有路线、价格、含正文的日志/错误不外发。
+
+画像应包括上下文区间（候选 <50K/50K–100K/≥100K，也可采用当前生效窗口的百分位桶）和步骤阶段的 reasoning_tokens、reasoning_ms、TTFT、请求实际 duration、cache 覆盖和真实验收，以证据判断哪种阈值和档位适合任务。不同模型/路由还可能缺少 reasoning usage，显示 unknown 不猜。工具风格如短命令/多行脚本、有效并行批次、播报、todo、委派可作描述性维度，不能代替质量指标。只以同任务同配置对照估计差异。
+
+先从现有审计做只读画像，不加数据库或模型推断调用；如需持久角色预设，仅在现有模型设置中加最小、明确用户选择，使用 42-W3 CAS、现有运行时 snapshot；默认 direct，未配置时沿用现状。不得自动依据一次画像推送全体用户的阈值、切换或提升档位；有建议值只供用户选择。路由、模型、effort、Schema 等变化后旧画像另开 cohort。
+
+### 9.4 可选的重轻模型编排（43-4/43-6 候选）
+
+公开参照：[Google Antigravity 模型文档](https://antigravity.google/docs/models/)说明 Orchestrator 将规划和执行交给不同模型，按进展交接和返工，不等于把整轮入口一次路由给某一模型或 Swarm；[Claude Code 模型配置](https://code.claude.com/docs/en/model-config)也有 opusplan 规划/执行角色组合；[DeepSeek Super-agent 官方研究原型](https://github.com/deepseek-ai/dsh-superagent-prototype)展示控制-执行分离方向，不能据未核对的原文章实验认定特定模型 RL 习性或 xStreamGent 收益。只借鉴概念，不接入外部服务、不承诺外部产品细节或能力复制。
+
+| 预设 | 任务场景 | 行为 |
+|---|---|---|
+| direct（默认） | 简单、有明确范围的单步骤/局部任务 | 现有单模型执行、验证；无额外规划与分支 |
+| planner_executor（候选 Orchestrator） | 跨模块、长程排障、存在多种假设与设计取舍 | 显式配置强规划模型与执行模型/档位；先只读制定任务契约，经确认后执行，有事实冲突才返规划 |
+| parallel_investigation（候选） | 有可独立完成及验收的子问题 | 已有 BranchEngine 按依赖/预算运行只读调查或受限 worktree；主线汇总证据 |
+| rigorous_review（候选） | 高风险交付、验收证据不充分或冲突 | 先确定性 checker/verification gate；有语义判断需求时再按授权绑定 reviewer，不默认付费审阅每次动作 |
+
+现有 /plan 是真实只读计划回合：app/turns.py 过滤 registry，max_branch_depth=0，禁 checkpoint；app/commands.py:_prompt_plan 已要求当需要拆分时明确依赖波次、write_scopes 与确认后委派。需要注意只读能力声明、MCP/外部 wrapper/远程后端真实权限是否一致，不宣称这是全维度 OS 隔离。已有 branch_model、BranchSpec(description,prompt,hypothesis,context,depends_on,write_scopes,acceptance,acceptance_items,isolation,verify,model,reasoning_effort,timeout_seconds) 可承载大部分契约。第一版为显式阶段交接，不在 in-flight 同一 Agent 强行热换 provider；真实收益成立才考虑同任务内自动阶段切换。当前 Core 有能力基础，未声称现有完整 Orchestrator 已实现。
+
+建议配置示意（完全合成，字段仅为设计，不是现存 CLI/JSON）：
+
+~~~json
+{
+  "mode": "planner_executor",
+  "planner": {"model_ref": "synthetic-planner", "effort": "high"},
+  "executor": {"model_ref": "synthetic-executor", "effort": "medium"},
+  "reviewer": null,
+  "plan_confirmation": "explicit",
+  "replan_limit": 1,
+  "budget_ref": "synthetic-approved-budget"
+}
+~~~
+
+reviewer=null 不代表免验证；初始 replan_limit=1 仅为试验默认，可由用户在批准预算内调整。阶段是现有持久运行事实上的投影（不新建万能 Context 或并行状态 owner）：
+
+1. PLAN：用户选择预设后调用既有只读 /plan 或等价 explicit read_only_turn。复杂排查按需要提出 2–3 条可证伪假设、证据位置、验证动作、任务边界、依赖与验收；计划中未知明确标注。只有用户指定/批准模型和预算才启动相应付费模型。不得将任务计划解释为对任何权限扩大或额外费用的授权。
+2. AWAITING_CONFIRMATION：展示当前模型绑定、范围、工作区/只读、总预算、风险、acceptance_items、下一步。使用已有 BranchSpec 与 acceptance_items 作为计划的提交接口，用户确认后冻结 plan revision。用户改向、前提变化、目标路径/权限冲突时旧契约失效；旧 plan 不自动恢复写作业。
+3. EXECUTE：简单任务可继续原模式；选双模型时在已结算安全边界进入执行 turn，或使用现有 BranchEngine 创建受限 worker（只有子问题独立才并行，写入遵循 worktree、scope、合并队列）。必要模型/effort、能力组在任务边界冻结，不能由模型自动切换提供商/扩大权限。交接仅传获得授权的目标、验收、必要摘要与稳定回读 ref，避免把整份父上下文重送给高价模型；计量所有父子、摘要、复审与冷启动，不能只看 executor。取消/待结算、scope / version 和 cross-process writer 沿 0042 R1–R3；0039 Cache-aware Micro-Fork 继续 deferred。
+4. VERIFY：优先确定性 checker 和现有 verification reducer，当前版本/范围证据匹配才 confirmed。失败或不充分不写通过；复杂冲突才交复核角色，批准总预算不能被重计划重置。
+5. REPLAN_REQUIRED：允许一个有界规划反馈，候选条件为原始事实与计划冲突、关键验收连续两次未通过且无实质推进、必须改变已授权范围、用户明确改向、连续无有效证据增长加压缩震荡。只是候选条件，普通长编译、取证持续推进、用户普通补充、单次工具错误不自动改变模型。计划外扩权、未知写者、真实预算不足必须 pause/fail-closed 取得用户新批准，不以返工为由绕过。
+6. COMPLETE/STOP：使用现有 stop→drain→terminal 及 durable pending，终态之后不追加请求/写操作；已发生的副作用不谎称撤销。阶段报告已证实/证伪、待确认、下一步和证据 refs。43-4 的进度 notice 以连续 6–8 已结算只读步骤且没有有效推进为候选，只投影任务事实，不每 8 步调用规划器或注入重复系统提示。阈值可调，累计总预算与明确 user_stop 优先。
+
+回归：扩展 tests/test_commands.py:test_plan_command_registration_and_prompt、test_cli_commands.py:test_run_agent_turn_read_only_strips_write_and_subagent_tools、test_branch_engine.py、test_branch_budget_and_handoff.py、test_38_a1_agent_runtime_inversion.py、test_live_effort_switch.py。建议新 test_orchestration_preset.py：direct 实际调用/能力保持不变；planner 无写、Shell/委派/隐藏工具越权路径，旧 confirm 或 workspace revision 拒绝；role identity/effort/能力符合用户选择、未知模型/费用无暗自切换、用户未确认无付费调用、重规划限额不无限交接、并行独立 scope/预算/验收、取消/重连不复活、父子账本无重复。非 Web 设置变更走相同配置，Web 与 TUI 显示真实状态。
+
+### 9.5 上下文额度：用户模型配置为上限，全部比例可配置
+
+**作者最新决策：新增模型默认 256,000 Token；实际可用窗口小于该值则向下调整，支持更大时用户可主动上调。** 256K 指十进制 256,000，而不是 262,144。不是模型每次必定发送 256K，更不是根据一次请求观察值“证明窗口容量”。此处取代本手册前文任何把某固定绝对 80K/100K/256K 当通用模型上限的候选解释。旧用户显式额度、旧压缩保留量优先保留，不在升级时无声覆盖；未显式配置者在模型配置 UI 呈现新默认及实际生效值，必要时明确一次迁移说明。此项是待开发行为，当前项目未实现新默认。
+
+现有 xStreamGent 实现（基准代码）：config.py DEFAULT_MAX_CONTEXT_TOKENS=128000；model_catalog.py effective_context_budget 优先显式配置、模型目录，其后兜底；round_phases.py assemble_round_request 对已知窗口取 min 并预留输出，ContextPipeline 将估算 Schema 与消息纳入窗口，使用保守校准。compaction.py AUTO_COMPACT_TRIGGER_RATIO=0.8；提前阶段边界 max(96000,0.35×window)、非边界 max(160000,0.50×window)，另有工具批闭合与输出量/收益门禁。model_catalog.py 的默认原文保留约 15% 且最多 48000，并设原文上限 25% 与保守校准调整。这些是**历史原文保留预算**，不是“压缩后完整输入等于 15%”。已有 context_soft_limit 可用于分支早压缩；已有 /compact 手动有效。发现绝对下限与保护性校准需有意区分，不做机械替换。
+
+公开机制复核（2026-12-29，原理而非永久版本承诺）：
+
+| 系统 | 公开的基数/触发规则 | 借鉴边界 |
+|---|---|---|
+| Codex | [ModelInfo 源码](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/openai_models.rs)：通用 effective_context_window_percent 默认 95，resolved window 的 90% 作普通 auto-compact 上界，显式 token limit 可以更早触发；[context_window.rs](https://github.com/openai/codex/blob/main/codex-rs/core/src/session/context_window.rs) 还区分 total 与 body_after_prefix scope 及 full cap | 若 raw=272000，usable=258400、普通 threshold=244800，解释接近 256K 的 UI 现象；非所有模型固定该窗口，scope/override 决定实际触发 |
+| Claude Code | [模型配置](https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction)明确容量与 auto-compact window 分离；支持 /autocompact auto 或自定 tokens；[环境变量](https://code.claude.com/docs/en/env-vars) CLAUDE_AUTOCOMPACT_PCT_OVERRIDE 可在适用情况下提前到指定百分比；部分 1M 模型具有更小默认工作窗口 | 不固定一个跨模型压缩百分比，/compact 可手动提前；保留实际额度与调优窗口两个概念 |
+| Google Antigravity | [上下文说明](https://antigravity.google/docs/learn/context-and-tokens/)在接近限制时自动 checkpoint 并提供 /compact；[SDK](https://antigravity.google/docs/sdk/sessions/) CompactionConfig(token_threshold) 可配置阈值，lightweight preset 给 65536 | 未公开客户端统一百分比，不能把 SDK 预设说成所有客户端默认触发/压缩比例 |
+
+**结论：按模型配置为基数依次递减，允许提前压缩。** 不再要求每个模型的用户手工计算多个裸 Token 数，不需要硬编码模型人格。保留每模型明确的模型容量 + 最小一组可调百分比。
+
+#### 配额计算契约（43-2a / 43-5b）
+
+- W_user：模型配置的上下文额度（新增默认 256000，可编辑）；W_provider：模型目录/已验证 provider 的真实窗口（可 unknown）。C=min(W_user,W_provider)（已知时）；unknown 时 W_user 作为保守配置上限并标“提供方限制未知”，不得宣称真实容量，收到实际 context overflow 按现有失败恢复而非盲增窗口/切模型。模型身份与有效输入/输出限制冻结在每次请求；代理路线实际 model 变化时重新解析，UI 显示来源及裁剪理由。
+- 输出 R 取现有模型/调用配置预留，不得借比例减少真实输出 headroom；S/F 为本次 schema + system/受保护事实等实际固定占用估算；估算校准遵守 A04。定义 usable input cap I=min(模型独立输入上限若有, C-R)，再把所有非输入预算所需的协议/估算安全余量按既有 ContextPipeline 计入一次，不双重扣减、不遗漏。**触发比例按同一个明确基数 C（配置与已知真实窗口较小值）计算**，用实际已观测 prompt usage + 新增消息/Schema 变动估算对比；实际请求必须受 I、conservative_estimate、协议硬门禁保护，即使比例较大也不越界。用户希望全按百分比输入；旧绝对 tokens override 仅兼容，明确显示优先级，不把同一字段在不同模式混用。
+- 对未配置 tuning 的模型，目标兼容默认自动压缩 80%、原文保留 15%；原 35%/50% 提前规则须保留 boundary/输出阈值行为及旧兼容绝对下限，不能凭更改 UI 立即改变已有模型行为。提供 explicit ratio profile；当用户启用按比例控制时，所有用于调优的触发/保留阈值（warning、soft/阶段、normal、原文）以 C 为基数而不是固定 96000/160000 等；安全系统硬上限（输出预留、解析/存储限额、保护的完整工具协议）仍能限定结果，必须显示实际值。若已存在显式 keep_tokens，迁移时由用户明确转换/取消 override，不覆盖。
+- 示例策略（数字仅候选，UI 可自己设置）：window=256000，phase_boundary=35%，ordinary_early=50%，warning=70%，auto_compact=80%，keep_recent=15%，自动保留上限 25% 维持保护；不启用 phase/ordinary 条件时仍支持单独 warning→auto。对应 89600 / 128000 / 179200 / 204800 / 38400 原文预算，实际受 I/校准等限制。另一个用户自选早压缩 profile 可设 warning 30%、trigger 40%、recent keep 12.5%（窗口 256K → 76.8K/102.4K/32K），不用修改原始模型容量达成早压缩；若需要更小工作窗，可下调比例或模型额度。模型额度 128000 时完全相同的 80%/15% → 102400/19200。模型支持 1M 且用户设 512000 时 → 409600/76800（实际保守/系统保留限制应界面显示）。
+- 警告阈值不是自动压缩、阶段提前触发不是硬压力：设比例应满足合法有限数值、0≤early/soft≤normal≤100、phase≤ordinary（若两者启用）、warning≤normal，原文 keep 比例允许 0 的手动/摘要场景并依合同保护必要事实，默认 ≤25%，明显不可能容纳固定 S/F+预留输出时拒绝该策略或提示不可达到目标。所有比率转换为整数 Token 后检查最小差值，防循环；过小模型不会因为基数压缩到负值或整数下溢发送请求。若检测到固定前缀已超过建议早压缩阈值但不超硬窗口，报告无法靠历史压缩达成、不要反复摘要，优先调整工具暴露/工作目标；真实硬窗口不足继续 fail-closed。
+- 压缩后的完整输入并非固定 keep_recent 比例，摘要、固定系统/Schema、保护用户/权限/验证/待结算事实、最近完整 tool-call group、输出 reserve 共同构成后续输入。可显示压缩后估算与实际值、建议目标，不承诺精准 64K；不能为满足目标损失必需事实。若一次压缩收益太低、重复无进展、刚压缩立即 refill，应记录原因并靠 cooldown/hysteresis 和已有 early_compact_failed guard 停止震荡；手动 /compact 与用户较早自动触发合法，硬预算仍禁止发送超限请求。不能因降比例而增加大量付费摘要；总成本/质量独立实测。
+
+设置契约建议（以现有模型设置项为依托，不另建画像配置表）：
+- model context_token_limit（沿用现有 ModelLimits/context_window 与用户 override 区分）；UI 添加/编辑模型额度默认 256000，provider 已知窗口只读提示，对超出允许容量的配置校验和显示 clamp，低于256K自动取已知真实上限，高于256K需用户主动修改。已设置的模型显式额度兼容且来源 clear。
+- 调优比例模式配置 warning_pct/auto_compact_pct/keep_recent_pct 及可选 phase_early_pct/ordinary_early_pct；auto_compact off/手动仍可用；模型级 override > 全局比例默认；旧 absolute keep/trigger override 若存在单独显示。不要为每个字段引入独立的状态所有者或模型路由器。与 42-W3 设置 CAS、model_catalog 与现有 ContextOptions snapshot 连通；CLI/Web/TUI 均显示 declared/configured/effective/usable/trigger/keep 与 source，不被陈旧 UI 或并发保存覆盖。调参仅下一安全边界生效，不改变 in-flight 请求；由现有 session/Agent 生命周期接收新配置。
+- 如已有 manifest/model provider 字段或同义 option，尽量复用，不机械照抄上述建议名称；标注 config_version 与迁移（显式 override 原样保持，旧默认 128K→新增模型 256K 不隐式扩大既有 route 的明确值；未上报容量的现有模型可按新策略提示/选择，不宣称已知支持）。
+- 计量输出采用 A01/A04 definition_version：分别记录 configured/known cap/used/estimated/trigger/keep、calibration、reason、before/after、aux cost、fallback/unknown；不暴露真实私有 route 与未脱敏日志，不把压缩前后估算差当已计费节省。
+
+验收：纯 resolver 对 64K/128K/200K/256K/1M，实际模型容量更小/未知/用户手动大/小值、旧显式值、无模型目录、独立 input/output cap、输出预留与 Schema 固定过大、边界合法性、0/NaN/Inf/负数、跨模型切换、重启/config revision、整数取整；同一比例在不同模型按 C 缩放。compatibility 80% 与旧 keep 可以复现实测配置，profile 切换只在安全点；用户提前 40% 压缩触发、但压缩后无可降部分/摘要失败/取消/重复退化不忙循环，旧原文可依授权回读，工具配对与权限/版本事实保持；fake provider 证明 hard window 不放宽，预算 unknown 不假设容量或定价。目标数值/实际结果 UI 一致、同一回归不额外 LLM。建议扩展 test_context.py、test_context_incremental_optimization.py、test_request_budget.py、test_context_snapshots_and_diff.py、模型目录/config/compaction/多角色上下文测试。
+
+### 9.6 独立试验、画像校准以及实施门禁
+
+原 42-E 60 次保持原定义、SHA 与预算不变；以下新的 43-E 需要各自授权，计入全部实际尝试（包括失败、取消、unknown），不能挪用原试验预算。先离线 fake/合成通过，冻结模型/路线/实际响应身份、effort、窗口和比例、工具 profile、任务/checker、价格快照、调度顺序、总预算与版本，依据 §7 / 0042 的账本/恢复保护执行配对。试验采用单变量策略：
+
+| 候选试验 | 独立变量 | 实测证据 |
+|---|---|---|
+| 43-E6 | 相同冻结任务 direct vs planner_executor，必要时另设轻直/强直/混合三组 | 总通过与正确性、全部角色总 Token/费用、实际进度/重规划、P50/P95、未结算失败和人工介入。三组 2 task×3 repeat×3=18 pilot，不在原 60 次中隐含增加 |
+| 43-E7 | 相同模型/路线/effort 的提示 A/B；另一次只改路由或只改 effort | 文本附件/二进制/非附件分桶，专用工具与合理 Shell 使用/错误、脚本 batch 与短命令、可证实重复读、实际质量。无确认不换模型/档位 |
+| 43-E8 | 相同模型/策略/任务/Schema，固定 C 对照自动压缩比例（比如 40%/60%/80%；其他变量固定）；不同 C 的同一比例另立试验 | 实际 prompt 分桶、reasoning tokens/ms、TTFT、缓存、摘要/回读/冷启动辅助成本、总费用、覆盖正确性、同任务逃逸、压缩次数及低收益/震荡 |
+
+E8 只能把相关性变成经过对照的证据：需记录 actual input bins（如 <50K、50K–100K、≥100K 或按比例）和阶段、是否发生用户改向、复杂读/构建或工具失败分组，明确辅助样本和主线分开；重点关注未缓存输入与总费用而非只看固定前缀估算或者思考 token。高档/低档的测试不与窗口、模型、Schema 同时变动；现有 effort_policy 模式是 off/observe/enforce（不是 apply），早期定位降档只在模型实际支持、用户显式启用下单独灰度，不根据高思考时长强制全局降档，不牺牲验证。观察 actual request 参数，不能只看 applied 事件。若正确性/权限/证据任一退化，先回退；无净收益保持 direct、原配置或原默认，不能用日常样本的 0 次委派、每个工具均价或晚取消次数直接推出多模型必优。
+
+完成要求：本节不另建第十九项 Core 功能。43-2a 补配额 resolver/估算测试与配置 UI（冻结/先兼容），43-3a 修附件描述及入口，43-4 保留只读 Plan→明确确认→受限 Execute→Verify→Replan/Stop 候选能力，43-5 对档位/比例和低成本压缩做可重复实验，43-6 决策编排预设可否成为日常选项。真实模型未授权前仅实现可选、mock/fake 流程，原 direct 使用不受影响。0044 使用相同匿名画像/统计定义，不上传原始材料。
