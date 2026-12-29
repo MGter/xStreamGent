@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 from typing import Any
 
 from pydantic import SecretStr
@@ -25,6 +26,7 @@ from xsgent.app.settings_cas import (
 from xsgent.app.view.keymap import DEFAULT_KEYS, load_keymap
 from xsgent.config import (
     ConfigError,
+    all_providers,
     load_speech_sources_store,
     load_web_search_sources_store,
     normalize_display_name,
@@ -64,6 +66,7 @@ from xsgent.web.protocol import (
     SettingsModelsResponse,
     SettingsSaveRequest,
     SettingsSaveResponse,
+    SourceTestResponse,
     SpeechTestRequest,
     wire_args,
 )
@@ -236,34 +239,92 @@ async def handle_providers_models(hub: Any, client: Client, req: ProvidersModels
     return {"models": await provider_service.fetch_models(settings, provider)}
 
 
-async def handle_speech_test(hub: Any, client: Client, req: SpeechTestRequest) -> Any:
-    del hub, client
-    args = wire_args(req)
-    draft = args.get("draft")
-    if not isinstance(draft, dict):
-        raise HubError("语音测试草稿必须是对象")
-    mode = text_arg(args, "mode").strip() or "connect"
-    try:
-        res = await source_service.test_speech_source(
-            draft, load_speech_sources_store(), mode=mode
+_MAX_SOURCE_PROBES = 2
+_MAX_SOURCE_DRAFT_BYTES = 16 * 1024
+
+
+async def _source_probe(hub: Any, req: SpeechTestRequest | SearchTestRequest) -> Any:
+    """Claim a bounded slot, freeze current credentials, never log raw probe errors.
+
+    Shield a started probe from RPC disconnect cancellation: a synchronous HTTP
+    transport may still be in flight. Its slot stays reserved until settlement.
+    """
+    if not req.confirmed:
+        raise HubError(
+            "请先确认目标服务及可能产生的费用", code="SOURCE_PROBE_CONFIRMATION_REQUIRED"
         )
-    except ValueError as exc:
-        raise HubError(str(exc)) from exc
-    return res.payload()
+    try:
+        size = len(json.dumps(req.draft, ensure_ascii=False).encode("utf-8"))
+    except (ValueError, TypeError, UnicodeError):
+        raise HubError("来源测试草稿格式不合法", code="SOURCE_PROBE_INVALID") from None
+    if size > _MAX_SOURCE_DRAFT_BYTES:
+        raise HubError("来源测试草稿过大", code="SOURCE_PROBE_INVALID")
+
+    active: set[asyncio.Task[Any]] = getattr(hub, "_source_probe_tasks", set())
+    hub._source_probe_tasks = active
+    if len(active) >= _MAX_SOURCE_PROBES:
+        raise HubError("来源测试已达并发上限，请等待结束后重试", code="SOURCE_PROBE_BUSY")
+
+    async def run() -> Any:
+        try:
+            async with settings_lock(hub):
+
+                def snapshot():
+                    _, current = fresh_settings(hub.base)
+                    store = (
+                        load_speech_sources_store()
+                        if isinstance(req, SpeechTestRequest)
+                        else load_web_search_sources_store()
+                    )
+                    return store, all_providers(current, include_disabled=True)
+
+                (store, providers), revision = await asyncio.to_thread(
+                    read_settings_snapshot, snapshot
+                )
+                if revision != req.expected_revision:
+                    raise SettingsConflictError(
+                        "设置已变更，请重新加载后再测试来源",
+                        expected_revision=req.expected_revision,
+                        current_revision=revision,
+                    )
+            if isinstance(req, SpeechTestRequest):
+                result = await source_service.test_speech_source(req.draft, store, mode=req.mode)
+            else:
+                result = await source_service.test_search_source(
+                    req.draft, store, model_providers=providers
+                )
+            return result.payload()
+        except (SettingsConflictError, SettingsRecoveryRequired) as exc:
+            raise _settings_error(exc) from None
+        except (ValueError, ConfigError, OSError):
+            raise HubError(
+                "来源测试配置无效或连接失败，请核查来源设置", code="SOURCE_PROBE_FAILED"
+            ) from None
+        except Exception:
+            # Do not expose arbitrary exception strings or tracebacks; upstream
+            # responses and request construction may embed API keys.
+            raise HubError("来源测试异常，请核查服务配置", code="SOURCE_PROBE_FAILED") from None
+
+    task = hub.spawn(run(), "source-probe")
+    active.add(task)
+
+    def done(completed: asyncio.Task[Any]) -> None:
+        active.discard(completed)
+        if not completed.cancelled():
+            completed.exception()  # retrieve even if original browser disconnected
+
+    task.add_done_callback(done)
+    return await asyncio.shield(task)
+
+
+async def handle_speech_test(hub: Any, client: Client, req: SpeechTestRequest) -> Any:
+    del client
+    return await _source_probe(hub, req)
 
 
 async def handle_search_test(hub: Any, client: Client, req: SearchTestRequest) -> Any:
     del client
-    args = wire_args(req)
-    draft = args.get("draft")
-    if not isinstance(draft, dict):
-        raise HubError("搜索测试草稿必须是对象")
-    res = await source_service.test_search_source(
-        draft,
-        load_web_search_sources_store(),
-        model_providers=hub.settings.providers,
-    )
-    return res.payload()
+    return await _source_probe(hub, req)
 
 
 async def handle_providers_test(hub: Any, client: Client, req: ProvidersTestRequest) -> Any:
@@ -350,7 +411,7 @@ def _settings_payload(hub: Any, client: Client, args: dict[str, Any]) -> dict[st
         ),
         "searchPresets": source_service.search_presets(),
         "searchSources": source_service.redacted_search_sources_payload(
-            load_web_search_sources_store()
+            load_web_search_sources_store(), env=os.environ
         ),
         "webNetwork": network.to_payload(
             active_hosts=active_hosts,
@@ -628,8 +689,8 @@ def register(router: OpRouter) -> None:
         "providers.models", ProvidersModelsRequest, ProvidersModelsResponse, handle_providers_models
     )
     router.register("providers.test", ProvidersTestRequest, None, handle_providers_test)
-    router.register("speech.test", SpeechTestRequest, None, handle_speech_test)
-    router.register("search.test", SearchTestRequest, None, handle_search_test)
+    router.register("speech.test", SpeechTestRequest, SourceTestResponse, handle_speech_test)
+    router.register("search.test", SearchTestRequest, SourceTestResponse, handle_search_test)
     router.register("settings.get", SettingsGetRequest, None, handle_settings_get)
     router.register(
         "settings.models", SettingsModelsRequest, SettingsModelsResponse, handle_settings_models

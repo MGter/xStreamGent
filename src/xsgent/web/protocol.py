@@ -310,17 +310,22 @@ class ProvidersModelsRequest(SessionOpRequest):
     provider: dict[str, Any]
 
 
-class SpeechTestRequest(OpRequest):
-    """测试未保存的语音来源草稿（connect 仅建连关闭，sample 发送短样音）。"""
+class SourceTestRequest(OpRequest):
+    """Explicitly confirmed one-shot probe, bound to the settings snapshot."""
 
     draft: dict[str, Any]
-    mode: str = "connect"
+    confirmed: StrictBool
+    expected_revision: str = Field(alias="expectedRevision", min_length=1, max_length=256)
 
 
-class SearchTestRequest(OpRequest):
+class SpeechTestRequest(SourceTestRequest):
+    """测试未保存的语音来源草稿（connect 建连关闭，sample 发送短样音）。"""
+
+    mode: Literal["connect", "sample"] = "connect"
+
+
+class SearchTestRequest(SourceTestRequest):
     """测试未保存的搜索来源草稿（单条公开查询）。"""
-
-    draft: dict[str, Any]
 
 
 class ProvidersTestRequest(SessionOpRequest):
@@ -552,6 +557,20 @@ class GitDiffResponse(OpResponse):
 
 class ProvidersModelsResponse(OpResponse):
     models: list[str]
+
+
+class SourceTestResponse(OpResponse):
+    ok: bool
+    kind: str
+    mode: str
+    target_host: str = Field(alias="targetHost")
+    billed: bool
+    message: str
+    error_kind: str = Field(default="", alias="errorKind")
+    query: str = ""
+    title: str = ""
+    domain: str = ""
+    empty_result: bool = Field(default=False, alias="emptyResult")
 
 
 class IdentityPayloadResponse(OpResponse):

@@ -247,6 +247,8 @@ export interface SchedulesToggleRequest {
 
 export interface SearchTestRequest {
   draft: Record<string, unknown>;
+  confirmed: boolean;
+  expectedRevision: string;
 }
 
 export interface ServerRestartRequest {
@@ -373,7 +375,9 @@ export interface SettingsSaveRequest {
 
 export interface SpeechTestRequest {
   draft: Record<string, unknown>;
-  mode?: string;
+  confirmed: boolean;
+  expectedRevision: string;
+  mode?: "connect" | "sample";
 }
 
 export interface SshHostsRequest {
@@ -541,6 +545,20 @@ export interface SettingsSaveResponse {
   settingsRevision: string;
   operationId?: string | null;
   deduplicated?: boolean;
+}
+
+export interface SourceTestResponse {
+  ok: boolean;
+  kind: string;
+  mode: string;
+  targetHost: string;
+  billed: boolean;
+  message: string;
+  errorKind?: string;
+  query?: string;
+  title?: string;
+  domain?: string;
+  emptyResult?: boolean;
 }
 
 export interface WorkspacesStateResponse {
@@ -880,7 +898,7 @@ export interface OpResponseMap {
   "schedules.run": OkResponse;
   "schedules.save": Record<string, unknown>[];
   "schedules.toggle": Record<string, unknown>[];
-  "search.test": unknown;
+  "search.test": SourceTestResponse;
   "server.restart": ServerRestartResponse;
   "session.archive": unknown;
   "session.close": unknown;
@@ -898,7 +916,7 @@ export interface OpResponseMap {
   "settings.get": unknown;
   "settings.models": string[];
   "settings.save": SettingsSaveResponse;
-  "speech.test": unknown;
+  "speech.test": SourceTestResponse;
   "ssh.hosts": string[];
   "staged.inject": unknown;
   "staged.remove": unknown;
