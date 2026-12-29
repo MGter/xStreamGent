@@ -13,15 +13,25 @@ from typing import Any
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from xsgent.app.settings_cas import read_settings_snapshot
 from xsgent.app.sources import resolve_active_speech_source
+from xsgent.app.speech_transport import SpeechSlots
 from xsgent.config import load_speech_sources_store
 from xsgent.logs import get_logger
 from xsgent.terminal import TerminalError, TerminalPool, ssh_spec, workspace_spec
 from xsgent.web.hub import Client, Hub, HubError
 from xsgent.web.network import WebNetworkPolicy, extract_client_ip
-from xsgent.web.speech_bridge import SpeechSessionRegistry, run_speech_bridge
+from xsgent.web.speech_bridge import (
+    MAX_PENDING_SPEECH_STARTS,
+    SpeechSessionRegistry,
+    decode_speech_control,
+    run_speech_bridge,
+    valid_recording_id,
+)
 
 _log = get_logger(__name__)
+_SPEECH_START_TIMEOUT_SECONDS = 12.0
+_SPEECH_START_SLOTS = SpeechSlots(MAX_PENDING_SPEECH_STARTS)
 
 
 @dataclass(frozen=True)
@@ -158,80 +168,129 @@ def make_ws_routes(bindings: WebSocketRouteBindings) -> list[WebSocketRoute]:
                 sender.cancel()
 
     async def speech(socket: WebSocket) -> None:
-        """实时语音听写通道：复用登录与同源校验，仅在服务端持有语音密钥。"""
+        """Authorized, bounded start handshake; no upstream until settings snapshot is valid."""
         if await refuse(socket):
             return
-        await socket.accept()
+        if not _SPEECH_START_SLOTS.acquire():
+            await socket.close(code=4429)
+            return
+        recording_id: str | None = None
+        accepted = False
+        released = False
+
+        async def setup_error(code: str, message: str) -> None:
+            payload: dict[str, Any] = {"type": "error", "code": code, "message": message}
+            if recording_id is not None:
+                payload["recordingId"] = recording_id
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect, OSError, TimeoutError):
+                async with asyncio.timeout(2.0):
+                    await socket.send_text(json.dumps(payload, ensure_ascii=False))
+
         try:
-            raw_start = await socket.receive_text()
-            start = json.loads(raw_start)
-            if not isinstance(start, dict) or start.get("type") != "start":
-                await socket.send_text(
-                    json.dumps(
-                        {
-                            "type": "error",
-                            "code": "INVALID_START_FRAME",
-                            "message": "首帧必须为 start 控制消息",
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-                await socket.close(code=4400)
+            await socket.accept()
+            accepted = True
+            try:
+                async with asyncio.timeout(_SPEECH_START_TIMEOUT_SECONDS):
+                    first = await socket.receive()
+                    if first.get("type") == "websocket.disconnect":
+                        return
+                    raw = first.get("text")
+                    if first.get("type") != "websocket.receive":
+                        await setup_error("INVALID_START_FRAME", "首帧必须为 start 控制消息")
+                        return
+                    try:
+                        start = decode_speech_control(raw)
+                    except (ValueError, UnicodeError, RecursionError):
+                        await setup_error("INVALID_START_FRAME", "首帧必须为 start 控制消息")
+                        return
+                    if (
+                        not isinstance(start, dict)
+                        or set(start) != {"type", "session", "recordingId"}
+                        or start.get("type") != "start"
+                        or not valid_recording_id(start.get("recordingId"))
+                    ):
+                        await setup_error("INVALID_START_FRAME", "首帧或录音 ID 不合法")
+                        return
+                    recording_id = start["recordingId"]
+                    session_id = start.get("session")
+                    if (
+                        not isinstance(session_id, str) or not 1 <= len(session_id) <= 128
+                        or not session_id.isascii() or not session_id.isprintable()
+                        or session_id != session_id.strip()
+                    ):
+                        await setup_error("INVALID_START_FRAME", "目标会话 ID 不合法")
+                        return
+                    async def bind_source() -> tuple[bool, dict[str, Any] | None]:
+                        view = await hub.get_view(session_id)
+                        if view is None:
+                            return False, None
+                        # Persisted config + revision under one coordinator lock;
+                        # no stale Hub key or partially written settings.
+                        selected, _ = await asyncio.to_thread(
+                            read_settings_snapshot,
+                            lambda: resolve_active_speech_source(load_speech_sources_store()),
+                        )
+                        return True, selected
+
+                    setup = asyncio.create_task(bind_source())
+                    pre_ready = asyncio.create_task(socket.receive())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {setup, pre_ready}, return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if pre_ready in done:
+                            interrupted = pre_ready.result()
+                            if interrupted.get("type") == "websocket.disconnect":
+                                return
+                            try:
+                                control = decode_speech_control(interrupted.get("text"))
+                            except (ValueError, UnicodeError, RecursionError):
+                                control = {}
+                            if control == {"type": "cancel", "recordingId": recording_id}:
+                                await socket.send_text(json.dumps({
+                                    "type": "closed", "recordingId": recording_id,
+                                    "reason": "cancelled", "finalText": "",
+                                }))
+                            else:
+                                await setup_error("INVALID_CONTROL_FRAME", "语音服务尚未就绪")
+                            return
+                        found, source = setup.result()
+                    finally:
+                        for task in (setup, pre_ready):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(setup, pre_ready, return_exceptions=True)
+                    if not found:
+                        await setup_error("SESSION_NOT_FOUND", "目标会话不存在或未打开")
+                        return
+                    if source is None:
+                        await setup_error("SPEECH_NOT_CONFIGURED", "尚未启用或配置合法默认语音来源")
+                        return
+            except TimeoutError:
+                await setup_error("START_TIMEOUT", "等待录音首帧或会话配置超时")
                 return
-            session_id = str(start.get("session") or "").strip()
-            recording_id = str(start.get("recordingId") or "").strip()
-            if not session_id or not recording_id:
-                await socket.send_text(
-                    json.dumps(
-                        {
-                            "type": "error",
-                            "code": "INVALID_START_FRAME",
-                            "message": "缺少 session 或 recordingId",
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-                await socket.close(code=4400)
+            except WebSocketDisconnect:
                 return
-            view = await hub.get_view(session_id)
-            if view is None:
-                await socket.send_text(
-                    json.dumps(
-                        {
-                            "type": "error",
-                            "recordingId": recording_id,
-                            "code": "SESSION_NOT_FOUND",
-                            "message": "目标会话不存在或未打开",
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-                await socket.close(code=4404)
+            except Exception:
+                # Never echo a config or protocol exception (may contain keys).
+                await setup_error("SPEECH_SETUP_ERROR", "无法核对当前语音设置或会话")
                 return
-            source = resolve_active_speech_source(load_speech_sources_store())
-            if source is None:
-                await socket.send_text(
-                    json.dumps(
-                        {
-                            "type": "error",
-                            "recordingId": recording_id,
-                            "code": "SPEECH_NOT_CONFIGURED",
-                            "message": "尚未启用或配置默认语音来源",
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-                await socket.close(code=4400)
-                return
+            _SPEECH_START_SLOTS.release()
+            released = True
+            assert recording_id is not None
             await run_speech_bridge(
-                socket,
-                session_id=session_id,
-                recording_id=recording_id,
-                source_snapshot=source,
-                registry=speech_registry,
+                socket, session_id=session_id, recording_id=recording_id,
+                source_snapshot=source, registry=speech_registry,
             )
-        except (WebSocketDisconnect, RuntimeError, ValueError):
+        except (WebSocketDisconnect, RuntimeError, OSError):
             pass
+        finally:
+            if not released:
+                _SPEECH_START_SLOTS.release()
+            if accepted:
+                with contextlib.suppress(RuntimeError, WebSocketDisconnect, OSError, TimeoutError):
+                    async with asyncio.timeout(2.0):
+                        await socket.close()
 
     return [
         WebSocketRoute("/ws", control),

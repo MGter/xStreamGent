@@ -1819,23 +1819,64 @@ def speech_sources_store_path() -> Path:
     return xsgent_home() / "speech-sources.json"
 
 
+MAX_SPEECH_SOURCES = 32
+MAX_SPEECH_SOURCE_FIELD_BYTES = 4096
+MAX_SPEECH_SOURCES_STORE_BYTES = 256 * 1024
+
+
 def load_speech_sources_store() -> dict[str, Any]:
-    """读取语音来源配置；文件不存在或损坏时返回默认关闭结构。"""
+    """Only a missing file defaults to disabled. Existing corruption is not empty."""
+    path = speech_sources_store_path()
     try:
-        data = json.loads(speech_sources_store_path().read_text(encoding="utf8"))
-    except (OSError, ValueError):
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_SPEECH_SOURCES_STORE_BYTES + 1)
+    except FileNotFoundError:
         return {"schema_version": 1, "enabled": False, "default_source_id": "", "sources": []}
-    if not isinstance(data, dict):
-        return {"schema_version": 1, "enabled": False, "default_source_id": "", "sources": []}
-    sources = data.get("sources")
-    return {
-        "schema_version": int(data.get("schema_version") or 1),
-        "enabled": bool(data.get("enabled", False)),
-        "default_source_id": str(data.get("default_source_id") or ""),
-        "sources": [dict(item) for item in sources if isinstance(item, dict)]
-        if isinstance(sources, list)
-        else [],
+    except OSError as exc:
+        raise ConfigError("无法读取语音来源配置") from exc
+    if len(raw) > MAX_SPEECH_SOURCES_STORE_BYTES:
+        raise ConfigError("语音来源配置超出上限")
+
+    def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate config key")
+            result[key] = value
+        return result
+
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_pairs)
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise ConfigError("语音来源配置损坏，需人工核对") from exc
+    if (
+        not isinstance(data, dict)
+        or type(data.get("schema_version")) is not int
+        or data["schema_version"] != 1
+        or not isinstance(data.get("enabled"), bool)
+        or not isinstance(data.get("default_source_id"), str)
+        or len(data["default_source_id"]) > 64
+        or not isinstance(data.get("sources"), list)
+        or len(data["sources"]) > MAX_SPEECH_SOURCES
+    ):
+        raise ConfigError("语音来源配置版本或结构不支持，需人工核对")
+    fields = {
+        "id", "name", "company", "protocol", "endpoint", "model", "tier",
+        "api_key_name", "api_key",
     }
+    for row in data["sources"]:
+        if (
+            not isinstance(row, dict)
+            or not all(
+                isinstance(row.get(key), str)
+                and len(row[key].encode("utf-8", errors="replace")) <= MAX_SPEECH_SOURCE_FIELD_BYTES
+                for key in fields
+            )
+            or not isinstance(row.get("enabled"), bool)
+            or not isinstance(row.get("auto_punctuate"), bool)
+        ):
+            raise ConfigError("语音来源配置字段损坏，需人工核对")
+    return data
 
 
 def save_speech_sources_store(data: Mapping[str, object]) -> None:

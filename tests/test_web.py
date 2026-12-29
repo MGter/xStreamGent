@@ -231,7 +231,7 @@ async def test_everything_needs_the_token(site: Site) -> None:
     assert (await site.http("GET", "/"))[0] == 200
 
 
-@pytest.mark.parametrize("path", ["/ws", "/ws/terminal?target="])
+@pytest.mark.parametrize("path", ["/ws", "/ws/terminal?target=", "/ws/speech"])
 async def test_websockets_reject_other_origins_and_strangers(site: Site, path: str) -> None:
     """同主机其他端口上的页面会带上 Cookie，必须靠 Origin 拒绝。"""
     for options in ({"cookie": ""}, {"origin": f"http://127.0.0.1:{site.port + 1}"}):
@@ -1825,3 +1825,100 @@ async def test_background_ask_waits_until_session_opened(
         await browser.call("ask.respond", session=first, ask="ask_1", outcome="answer", option="o2")
         await browser.finished()
         assert responses == [AskResponse(AskOutcome.ANSWERED, option_id="o2")]
+
+
+
+async def test_speech_ws_real_route_auth_setup_close_and_disconnect(
+    site: Site, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xsgent.app.sources import DOUBAO_REALTIME_WSS_URL, validate_speech_sources
+    from xsgent.config import save_speech_sources_store
+    from xsgent.web import speech_bridge
+    from xsgent.web.routes import ws as ws_routes
+
+    key = "fake-only-speech-secret"
+    save_speech_sources_store(validate_speech_sources({
+        "enabled": True, "defaultSourceId": "sp", "sources": [
+            {"id": "sp", "name": "mock", "apiKey": key},
+        ],
+    }))
+    async with site.browser() as browser:
+        sid = (await browser.call("session.open", session=""))["meta"]["id"]
+
+    upstream_calls: list[str] = []
+    entered, exited = asyncio.Event(), asyncio.Event()
+    send_audio: list[dict[str, Any]] = []
+
+    @contextlib.asynccontextmanager
+    async def upstream(endpoint: str, api_key: str, **_: Any):
+        assert endpoint == DOUBAO_REALTIME_WSS_URL and api_key == key
+        upstream_calls.append(endpoint)
+        if len(upstream_calls) == 2:
+            try:
+                entered.set()
+                await asyncio.Event().wait()
+                yield None
+            finally:
+                exited.set()
+            return
+        events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        events.put_nowait({"type": "session.created"})
+
+        class FakeVendor:
+            async def send(self, message: str) -> None:
+                payload = json.loads(message)
+                send_audio.append(payload)
+                if payload["type"] == "session.close":
+                    events.put_nowait({
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "item_id": "item-1", "transcript": "mock transcript",
+                    })
+                    events.put_nowait({"type": "session.closed"})
+
+            async def recv(self) -> str:
+                return json.dumps(await events.get())
+
+        yield FakeVendor()
+
+    monkeypatch.setattr(speech_bridge, "connect_speech_upstream", upstream)
+    monkeypatch.setattr(ws_routes, "_SPEECH_START_TIMEOUT_SECONDS", 0.075)
+
+    # Malformed first frame and idle handshake cannot connect the vendor.
+    async with site.socket("/ws/speech") as sock:
+        await sock.send(b"wrong first frame")
+        error = json.loads(await sock.recv())
+        assert error["code"] == "INVALID_START_FRAME"
+    async with site.socket("/ws/speech") as sock:
+        error = json.loads(await asyncio.wait_for(sock.recv(), 1))
+        assert error["code"] == "START_TIMEOUT"
+    assert not upstream_calls
+    monkeypatch.setattr(ws_routes, "_SPEECH_START_TIMEOUT_SECONDS", 2.0)
+
+    def start(rid: str) -> str:
+        return json.dumps({"type": "start", "session": sid, "recordingId": rid})
+
+    async with site.socket("/ws/speech") as sock:
+        await sock.send(start("recording-1"))
+        ready = json.loads(await asyncio.wait_for(sock.recv(), 1))
+        assert ready == {"type": "ready", "recordingId": "recording-1"}
+        await sock.send(b"\x00" * 16)
+        await sock.send(json.dumps({"type": "stop", "recordingId": "recording-1"}))
+        final = json.loads(await asyncio.wait_for(sock.recv(), 1))
+        closed = json.loads(await asyncio.wait_for(sock.recv(), 1))
+        assert final["text"] == "mock transcript"
+        assert closed["reason"] == "completed" and closed["finalText"] == "mock transcript"
+        assert key not in json.dumps([ready, final, closed])
+
+    # A real browser websocket disconnect while vendor __aenter__ is waiting
+    # cancels that upstream immediately; a new session can enter the same slot.
+    async with site.socket("/ws/speech") as sock:
+        await sock.send(start("recording-2"))
+        await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(exited.wait(), 1)
+    async with site.socket("/ws/speech") as sock:
+        await sock.send(start("recording-3"))
+        assert json.loads(await asyncio.wait_for(sock.recv(), 1))["type"] == "ready"
+        await sock.send(json.dumps({"type": "cancel", "recordingId": "recording-3"}))
+        assert json.loads(await asyncio.wait_for(sock.recv(), 1))["reason"] == "cancelled"
+    assert len(upstream_calls) == 3
+    assert sum(row["type"] == "input_audio_buffer.append" for row in send_audio) == 1

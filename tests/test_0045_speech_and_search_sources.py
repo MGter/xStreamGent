@@ -279,6 +279,9 @@ class _FakeUpstreamWs:
         if not self._responses:
             await asyncio.sleep(0.05)
             raise RuntimeError("closed")
+        if self._responses[0].get("type") == "session.closed":
+            while not any(m["type"] == "session.close" for m in self.sent):
+                await asyncio.sleep(0.001)
         return json.dumps(self._responses.pop(0))
 
 
@@ -354,7 +357,8 @@ class _FakeClientSocket:
 
     async def receive(self) -> dict[str, Any]:
         if not self._incoming:
-            return {"type": "websocket.disconnect"}
+            await asyncio.Event().wait()
+            raise AssertionError("unexpected receive wakeup")
         await asyncio.sleep(0.005)
         return self._incoming.pop(0)
 
@@ -387,7 +391,9 @@ def test_speech_bridge_relay_and_guardrails() -> None:
     client = _FakeClientSocket(
         [
             {"type": "websocket.receive", "bytes": b"\x00" * 2560},
-            {"type": "websocket.receive", "text": json.dumps({"type": "stop"})},
+            {"type": "websocket.receive", "text": json.dumps({
+                "type": "stop", "recordingId": "rec-1",
+            })},
         ]
     )
     registry = SpeechSessionRegistry()

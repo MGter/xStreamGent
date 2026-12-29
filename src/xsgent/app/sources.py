@@ -18,8 +18,21 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from xsgent.app.speech_transport import (
+    DOUBAO_REALTIME_OFFICIAL_HOST,
+    DOUBAO_REALTIME_WSS_URL,
+    SPEECH_UPSTREAM_SLOTS,
+    SpeechProtocolError,
+    connect_speech_upstream,
+    connection_error_kind,
+    decode_speech_event,
+    speech_endpoint,
+    speech_key,
+)
 from xsgent.config import (
     DEFAULT_WEB_SEARCH_MODEL,
+    MAX_SPEECH_SOURCES,
+    MAX_SPEECH_SOURCES_STORE_BYTES,
     ProviderConfig,
     has_web_search_config_toml,
     secret_preview,
@@ -29,10 +42,6 @@ SPEECH_SOURCES_SCHEMA_VERSION = 1
 SEARCH_SOURCES_SCHEMA_VERSION = 2
 
 DOUBAO_REALTIME_PROTOCOL = "doubao-asr-realtime"
-DOUBAO_REALTIME_OFFICIAL_HOST = "openspeech.bytedance.com"
-DOUBAO_REALTIME_WSS_URL = (
-    f"wss://{DOUBAO_REALTIME_OFFICIAL_HOST}/api/v3/speech-to-text/realtime"
-)
 DOUBAO_DEFAULT_MODEL = "seed-asr-realtime-2.0"
 DOUBAO_DEFAULT_TIER = "medium"
 DOUBAO_VALID_TIERS: frozenset[str] = frozenset({"fast", "medium", "accurate"})
@@ -102,6 +111,8 @@ def speech_presets() -> list[dict[str, Any]]:
             "model": DOUBAO_DEFAULT_MODEL,
             "tier": DOUBAO_DEFAULT_TIER,
             "autoPunctuate": True,
+            "tierSupported": False,
+            "autoPunctuateSupported": False,
             "requiresKey": True,
         }
     ]
@@ -180,17 +191,7 @@ def _normalize_endpoint(raw: str, *, protocol: str, kind: str) -> tuple[str, str
     """按协议校验地址合法性，返回 ``(normalized_url, host)``。"""
     url = raw.strip()
     if kind == "speech" and protocol == DOUBAO_REALTIME_PROTOCOL:
-        if not url:
-            url = DOUBAO_REALTIME_WSS_URL
-        parsed = urlsplit(url)
-        if (
-            parsed.scheme != "wss"
-            or (parsed.hostname or "").lower() != DOUBAO_REALTIME_OFFICIAL_HOST
-        ):
-            raise ValueError(
-                f"豆包实时语音仅允许连接官方主机 wss://{DOUBAO_REALTIME_OFFICIAL_HOST}"
-            )
-        return url, DOUBAO_REALTIME_OFFICIAL_HOST
+        return speech_endpoint(raw), DOUBAO_REALTIME_OFFICIAL_HOST
 
     if not url:
         default_ep = _SEARCH_PROTOCOL_DEFAULT_ENDPOINTS.get(protocol, "")
@@ -237,100 +238,144 @@ def _resolve_secret(
     return existing_key
 
 
+def _speech_text(
+    row: Mapping[str, Any], *keys: str, default: str = "", max_bytes: int = 128,
+) -> str:
+    value = _pick(row, *keys, default=default)
+    if not isinstance(value, str):
+        raise ValueError("语音来源字段格式不合法")
+    try:
+        if len(value.encode("utf-8")) > max_bytes or any(ord(c) < 32 for c in value):
+            raise ValueError("语音来源字段超出上限或含控制字符")
+    except UnicodeError as exc:
+        raise ValueError("语音来源字段编码不合法") from exc
+    return value.strip()
+
+
+def _speech_bool(row: Mapping[str, Any], *keys: str, default: bool) -> bool:
+    value = _pick(row, *keys, default=default)
+    if not isinstance(value, bool):
+        raise ValueError("语音来源布尔字段格式不合法")
+    return value
+
+
+def _speech_secret(
+    incoming: str, clear: bool, existing: Mapping[str, Any] | None,
+) -> str:
+    if clear:
+        return ""
+    if incoming:
+        return speech_key(incoming)
+    if existing is None:
+        return ""
+    # A hand-edited or old invalid endpoint must not donate its saved key.
+    if existing.get("protocol") != DOUBAO_REALTIME_PROTOCOL:
+        raise ValueError("语音来源协议不合法，禁止沿用旧密钥")
+    if existing.get("endpoint") != DOUBAO_REALTIME_WSS_URL:
+        raise ValueError("语音来源地址不合法，禁止沿用旧密钥")
+    return speech_key(existing.get("api_key", ""))
+
+
 def validate_speech_sources(
     raw: Any,
     existing_store: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """校验并规范化语音来源列表，返回可直接落盘到 ``speech-sources.json`` 的字典。"""
+    """Validate a complete draft before saving, including bounds and key preservation."""
     if not isinstance(raw, Mapping):
         raise ValueError("语音来源配置必须是对象")
-
+    version = _pick(raw, "schemaVersion", "schema_version", default=SPEECH_SOURCES_SCHEMA_VERSION)
+    if type(version) is not int or version != SPEECH_SOURCES_SCHEMA_VERSION:
+        raise ValueError("语音来源配置版本不支持")
     existing_map: dict[str, Mapping[str, Any]] = {}
-    if isinstance(existing_store, Mapping):
-        for item in existing_store.get("sources") or ():
-            if isinstance(item, Mapping) and isinstance(item.get("id"), str):
-                existing_map[item["id"]] = item
+    if existing_store is not None:
+        if not isinstance(existing_store, Mapping) or (
+            existing_store.get("schema_version") != SPEECH_SOURCES_SCHEMA_VERSION
+        ):
+            raise ValueError("已保存语音来源版本不支持")
+        # Verify the complete old configuration before any overwrite.
+        existing = _validate_stored_speech_sources(existing_store)
+        existing_map = {item["id"]: item for item in existing["sources"]}
 
-    enabled = bool(_pick(raw, "enabled", default=False))
-    default_id = str(_pick(raw, "defaultSourceId", "default_source_id", default="") or "").strip()
+    enabled = _speech_bool(raw, "enabled", default=False)
+    default_id = _speech_text(raw, "defaultSourceId", "default_source_id", max_bytes=64)
     raw_sources = _pick(raw, "sources", default=[])
-    if not isinstance(raw_sources, list):
-        raise ValueError("语音来源列表必须是数组")
+    if not isinstance(raw_sources, list) or len(raw_sources) > MAX_SPEECH_SOURCES:
+        raise ValueError("语音来源列表不合法或超出上限")
 
     seen_ids: set[str] = set()
     normalized: list[dict[str, Any]] = []
-    for idx, entry in enumerate(raw_sources):
+    for entry in raw_sources:
         if not isinstance(entry, Mapping):
-            raise ValueError(f"第 {idx + 1} 条语音来源必须是对象")
-        source_id = str(entry.get("id") or "").strip()
-        if not _SOURCE_ID_RE.fullmatch(source_id):
-            raise ValueError(f"语音来源 ID 不合法：{source_id!r}")
-        if source_id in seen_ids:
-            raise ValueError(f"语音来源 ID 重复：{source_id!r}")
+            raise ValueError("语音来源必须是对象")
+        source_id = _speech_text(entry, "id", max_bytes=64)
+        if not _SOURCE_ID_RE.fullmatch(source_id) or source_id in seen_ids:
+            raise ValueError("语音来源 ID 不合法或重复")
         seen_ids.add(source_id)
-
-        name = str(entry.get("name") or "").strip()
+        name = _speech_text(entry, "name")
         if not name:
-            raise ValueError(f"语音来源 {source_id!r} 缺少昵称")
-        company = str(entry.get("company") or "自定义").strip() or "自定义"
-        protocol = str(entry.get("protocol") or DOUBAO_REALTIME_PROTOCOL).strip()
-        if protocol not in SPEECH_PROTOCOLS:
-            raise ValueError(f"不支持的语音协议：{protocol!r}")
-
-        endpoint_raw = str(entry.get("endpoint") or "").strip()
-        endpoint, host = _normalize_endpoint(endpoint_raw, protocol=protocol, kind="speech")
-
-        model = str(entry.get("model") or DOUBAO_DEFAULT_MODEL).strip() or DOUBAO_DEFAULT_MODEL
-        tier = str(entry.get("tier") or DOUBAO_DEFAULT_TIER).strip() or DOUBAO_DEFAULT_TIER
+            raise ValueError("语音来源缺少昵称")
+        company = _speech_text(entry, "company", default="自定义") or "自定义"
+        protocol = _speech_text(entry, "protocol", default=DOUBAO_REALTIME_PROTOCOL)
+        if protocol != DOUBAO_REALTIME_PROTOCOL:
+            raise ValueError("不支持的语音协议")
+        endpoint = speech_endpoint(_speech_text(entry, "endpoint", max_bytes=512))
+        model = _speech_text(entry, "model", default=DOUBAO_DEFAULT_MODEL) or DOUBAO_DEFAULT_MODEL
+        tier = _speech_text(entry, "tier", default=DOUBAO_DEFAULT_TIER)
         if tier not in DOUBAO_VALID_TIERS:
-            raise ValueError(f"不支持的识别档位：{tier!r}")
-        auto_punctuate = bool(_pick(entry, "autoPunctuate", "auto_punctuate", default=True))
-        item_enabled = bool(_pick(entry, "enabled", default=True))
-        api_key_name = str(_pick(entry, "apiKeyName", "api_key_name", default="") or "").strip()
-        incoming_key = str(_pick(entry, "apiKey", "api_key", default="") or "")
-        clear_key = bool(_pick(entry, "clearApiKey", "clear_api_key", default=False))
-
-        secret = _resolve_secret(
-            incoming_key=incoming_key,
-            clear_key=clear_key,
-            existing=existing_map.get(source_id),
-            new_protocol=protocol,
-            new_host=host,
-            label=f"语音来源「{name}」",
-        )
+            raise ValueError("不支持的识别档位")
+        auto_punctuate = _speech_bool(entry, "autoPunctuate", "auto_punctuate", default=True)
+        item_enabled = _speech_bool(entry, "enabled", default=True)
+        api_key_name = _speech_text(entry, "apiKeyName", "api_key_name", max_bytes=256)
+        incoming_key = _speech_text(entry, "apiKey", "api_key", max_bytes=4096)
+        clear_key = _speech_bool(entry, "clearApiKey", "clear_api_key", default=False)
+        secret = _speech_secret(incoming_key, clear_key, existing_map.get(source_id))
         normalized.append(
             {
-                "id": source_id,
-                "name": name,
-                "company": company,
-                "protocol": protocol,
-                "endpoint": endpoint,
-                "model": model,
-                "tier": tier,
-                "auto_punctuate": auto_punctuate,
-                "enabled": item_enabled,
-                "api_key_name": api_key_name,
-                "api_key": secret,
+                "id": source_id, "name": name, "company": company, "protocol": protocol,
+                "endpoint": endpoint, "model": model, "tier": tier,
+                "auto_punctuate": auto_punctuate, "enabled": item_enabled,
+                "api_key_name": api_key_name, "api_key": secret,
             }
         )
 
     if default_id:
         match = next((s for s in normalized if s["id"] == default_id), None)
         if match is None:
-            raise ValueError(f"默认语音来源不存在：{default_id!r}")
+            raise ValueError("默认语音来源不存在")
         if enabled and not match["enabled"]:
-            raise ValueError(f"默认语音来源「{match['name']}」已停用，请先启用或更换默认项")
+            raise ValueError("默认语音来源已停用，请先启用或更换默认项")
         if enabled and not match["api_key"]:
-            raise ValueError(f"默认语音来源「{match['name']}」缺少 API Key")
+            raise ValueError("默认语音来源缺少 API Key")
     elif enabled:
         raise ValueError("启用语音听写前必须选择一个默认语音来源")
-
-    return {
+    result = {
         "schema_version": SPEECH_SOURCES_SCHEMA_VERSION,
         "enabled": enabled,
         "default_source_id": default_id,
         "sources": normalized,
     }
+    if len(json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")) > (
+        MAX_SPEECH_SOURCES_STORE_BYTES
+    ):
+        raise ValueError("语音来源配置超出上限")
+    return result
+
+
+def _validate_stored_speech_sources(store: Mapping[str, Any]) -> dict[str, Any]:
+    if (
+        type(store.get("schema_version")) is not int
+        or store.get("schema_version") != SPEECH_SOURCES_SCHEMA_VERSION
+        or not isinstance(store.get("sources"), list)
+    ):
+        raise ValueError("已保存语音来源版本或结构不支持")
+    for row in store["sources"]:
+        if (
+            not isinstance(row, Mapping)
+            or row.get("endpoint") != DOUBAO_REALTIME_WSS_URL
+            or row.get("protocol") != DOUBAO_REALTIME_PROTOCOL
+        ):
+            raise ValueError("已保存语音来源端点或协议不合法")
+    return validate_speech_sources(store)
 
 
 def validate_search_sources(
@@ -460,7 +505,7 @@ def check_model_provider_references(
 
 def redacted_speech_sources_payload(store: Mapping[str, Any] | None) -> dict[str, Any]:
     """返回脱敏后的语音来源前端展示结构（绝不回传原始密钥）。"""
-    data = store if isinstance(store, Mapping) else {}
+    data = _validate_stored_speech_sources(store) if isinstance(store, Mapping) else {}
     rows: list[dict[str, Any]] = []
     for item in data.get("sources") or ():
         if not isinstance(item, Mapping):
@@ -534,18 +579,20 @@ def redacted_search_sources_payload(
 
 
 def resolve_active_speech_source(store: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """解析当前启用且合法的默认语音来源（供 ``/ws/speech`` 桥接使用）。"""
-    if not isinstance(store, Mapping) or not store.get("enabled"):
+    """Fail closed on hand-edited, malformed or unsupported persisted settings."""
+    if not isinstance(store, Mapping):
         return None
-    default_id = str(store.get("default_source_id") or "").strip()
-    if not default_id:
+    try:
+        checked = _validate_stored_speech_sources(store)
+    except ValueError:
         return None
-    for item in store.get("sources") or ():
-        if isinstance(item, Mapping) and item.get("id") == default_id:
-            if not item.get("enabled", True) or not str(item.get("api_key") or "").strip():
-                return None
-            return dict(item)
-    return None
+    if not checked["enabled"]:
+        return None
+    return next(
+        (dict(item) for item in checked["sources"]
+         if item["id"] == checked["default_source_id"] and item["enabled"] and item["api_key"]),
+        None,
+    )
 
 
 async def test_speech_source(
@@ -555,168 +602,110 @@ async def test_speech_source(
     mode: str = "connect",
     ws_connect: Callable[..., Any] | None = None,
 ) -> SourceTestResult:
-    """用未保存的语音草稿执行服务端测试（``connect`` 建连并关闭，``sample`` 发短样音）。"""
+    """Probe the official wire. Sample means only a fixed silent PCM upload."""
     if mode not in ("connect", "sample"):
-        raise ValueError(f"不支持的语音测试模式：{mode!r}")
+        raise ValueError("不支持的语音测试模式")
 
-    existing_map = {
-        str(s.get("id")): s
-        for s in ((existing_store or {}).get("sources") or ())
-        if isinstance(s, Mapping) and s.get("id")
-    }
-    source_id = str(draft.get("id") or "").strip()
-    protocol = str(draft.get("protocol") or DOUBAO_REALTIME_PROTOCOL).strip()
-    if protocol not in SPEECH_PROTOCOLS:
+    billed = False
+
+    def fail(kind: str, message: str, *, host: str = DOUBAO_REALTIME_OFFICIAL_HOST):
         return SourceTestResult(
-            ok=False,
-            kind="speech",
-            mode=mode,
-            target_host="",
-            billed=False,
-            error_kind="protocol",
-            message=f"不支持的语音协议：{protocol}",
-        )
-    try:
-        endpoint, host = _normalize_endpoint(
-            str(draft.get("endpoint") or ""), protocol=protocol, kind="speech"
-        )
-    except ValueError as exc:
-        return SourceTestResult(
-            ok=False,
-            kind="speech",
-            mode=mode,
-            target_host="",
-            billed=False,
-            error_kind="protocol",
-            message=str(exc),
+            ok=False, kind="speech", mode=mode, target_host=host, billed=billed,
+            error_kind=kind, message=message,
         )
 
     try:
-        secret = _resolve_secret(
-            incoming_key=str(_pick(draft, "apiKey", "api_key", default="") or ""),
-            clear_key=bool(_pick(draft, "clearApiKey", "clear_api_key", default=False)),
-            existing=existing_map.get(source_id),
-            new_protocol=protocol,
-            new_host=host,
-            label="语音草稿",
+        if not isinstance(draft, Mapping):
+            raise ValueError("语音草稿必须是对象")
+        protocol = _speech_text(draft, "protocol", default=DOUBAO_REALTIME_PROTOCOL)
+        if protocol != DOUBAO_REALTIME_PROTOCOL:
+            raise ValueError("语音协议不支持")
+        endpoint = speech_endpoint(_speech_text(draft, "endpoint", max_bytes=512))
+        model = _speech_text(draft, "model", default=DOUBAO_DEFAULT_MODEL) or DOUBAO_DEFAULT_MODEL
+        tier = _speech_text(draft, "tier", default=DOUBAO_DEFAULT_TIER)
+        if tier not in DOUBAO_VALID_TIERS:
+            raise ValueError("识别档位不合法")
+        _speech_bool(draft, "autoPunctuate", "auto_punctuate", default=True)
+        source_id = _speech_text(draft, "id", max_bytes=64)
+        if source_id and not _SOURCE_ID_RE.fullmatch(source_id):
+            raise ValueError("语音来源 ID 不合法")
+        existing_map = (
+            {
+                item["id"]: item
+                for item in _validate_stored_speech_sources(existing_store)["sources"]
+            }
+            if existing_store is not None else {}
         )
-    except ValueError as exc:
-        return SourceTestResult(
-            ok=False,
-            kind="speech",
-            mode=mode,
-            target_host=host,
-            billed=False,
-            error_kind="auth",
-            message=str(exc),
+    except ValueError:
+        return fail("protocol", "语音来源协议、地址、配置或草稿不合法", host="")
+    try:
+        secret = _speech_secret(
+            _speech_text(draft, "apiKey", "api_key", max_bytes=4096),
+            _speech_bool(draft, "clearApiKey", "clear_api_key", default=False),
+            existing_map.get(source_id),
         )
-
+    except ValueError:
+        return fail("auth", "语音密钥不合法或不能沿用")
     if not secret:
-        return SourceTestResult(
-            ok=False,
-            kind="speech",
-            mode=mode,
-            target_host=host,
-            billed=False,
-            error_kind="missing_key",
-            message="请先填写豆包语音 API Key",
-        )
+        return fail("missing_key", "请先填写豆包语音 API Key")
 
-    if ws_connect is None:
-        import websockets
-
-        ws_connect = websockets.connect
-
-    model = str(draft.get("model") or DOUBAO_DEFAULT_MODEL).strip() or DOUBAO_DEFAULT_MODEL
-    billed = mode == "sample"
+    if not SPEECH_UPSTREAM_SLOTS.acquire():
+        return fail("rate_limit", "语音服务并发已满，请稍后重试")
     try:
         async with asyncio.timeout(_TEST_TIMEOUT_SECONDS):
-            async with ws_connect(
-                endpoint,
-                additional_headers={"X-Api-Key": secret},
-                open_timeout=_TEST_TIMEOUT_SECONDS,
+            async with connect_speech_upstream(
+                endpoint, secret, timeout_seconds=_TEST_TIMEOUT_SECONDS, ws_connect=ws_connect,
             ) as conn:
-                await conn.send(
-                    json.dumps(
-                        {
-                            "type": "session.create",
-                            "model": model,
-                            "audio": {"format": "pcm", "sample_rate": 16000, "channels": 1},
-                        }
-                    )
-                )
-                first = json.loads(await conn.recv())
-                if first.get("type") != "session.created":
-                    return SourceTestResult(
-                        ok=False,
-                        kind="speech",
-                        mode=mode,
-                        target_host=host,
-                        billed=billed,
-                        error_kind="protocol",
-                        message=f"上游未返回 session.created（收到 {first.get('type')!r}）",
-                    )
+                await conn.send(json.dumps({
+                    "type": "session.create", "model": model,
+                    "audio": {"format": "pcm", "sample_rate": 16000, "channels": 1},
+                }))
+                first = decode_speech_event(await conn.recv())
+                if first["type"] != "session.created":
+                    return fail("protocol", "语音服务未正常建立会话")
                 if mode == "sample":
-                    # 80ms 静音 PCM16 样音（Base64）用于验证音频上行通道
                     import base64
 
-                    silent_b64 = base64.b64encode(b"\x00" * 2560).decode("ascii")
-                    await conn.send(
-                        json.dumps({"type": "input_audio_buffer.append", "audio": silent_b64})
-                    )
+                    # Never forward a browser-provided recording or text.
+                    # This only validates audio upload, not recognition accuracy.
+                    billed = True  # send attempted; upstream billing is unknown
+                    await conn.send(json.dumps({
+                        "type": "input_audio_buffer.append",
+                        "audio": base64.b64encode(b"\x00" * 2560).decode("ascii"),
+                    }))
                 await conn.send(json.dumps({"type": "session.close"}))
-                closed = json.loads(await conn.recv())
-                if closed.get("type") != "session.closed":
-                    return SourceTestResult(
-                        ok=False,
-                        kind="speech",
-                        mode=mode,
-                        target_host=host,
-                        billed=billed,
-                        error_kind="protocol",
-                        message=f"上游关闭异常（收到 {closed.get('type')!r}）",
-                    )
+                for _ in range(128):
+                    closed = decode_speech_event(await conn.recv())
+                    if closed["type"] == "session.closed":
+                        break
+                    if closed["type"] == "error":
+                        return fail("protocol", "语音服务返回异常")
+                else:
+                    return fail("protocol", "语音服务未正常关闭会话")
     except TimeoutError:
-        return SourceTestResult(
-            ok=False,
-            kind="speech",
-            mode=mode,
-            target_host=host,
-            billed=billed,
-            error_kind="network",
-            message="连接语音服务超时",
-        )
+        return fail("network", "连接或关闭语音服务超时")
+    except SpeechProtocolError:
+        return fail("protocol", "语音服务消息格式异常")
     except Exception as exc:
-        msg = str(exc)
-        status_code = getattr(getattr(exc, "response", None), "status_code", None)
-        if status_code in (401, 403) or "401" in msg or "403" in msg:
-            err_kind = "auth"
-            human = "鉴权失败（请确认使用的是豆包语音 Key，而非方舟模型 Key）"
-        elif status_code == 429 or "429" in msg:
-            err_kind = "rate_limit"
-            human = "请求触发上游限流（429）"
-        else:
-            err_kind = "network"
-            human = f"无法连接语音服务：{type(exc).__name__}"
-        return SourceTestResult(
-            ok=False,
-            kind="speech",
-            mode=mode,
-            target_host=host,
-            billed=billed,
-            error_kind=err_kind,
-            message=human,
-        )
+        kind = connection_error_kind(exc)
+        messages = {
+            "auth": "鉴权失败，请确认使用豆包语音 Key",
+            "rate_limit": "语音服务限流，请稍后重试",
+            "protocol": "语音服务协议异常或重定向被拒绝",
+            "network": "无法连接或关闭语音服务",
+        }
+        return fail(kind, messages[kind])
+    finally:
+        SPEECH_UPSTREAM_SLOTS.release()
 
+    suffix = "；识别档位与自动标点未接线，计费以厂商实际规则为准"
     return SourceTestResult(
-        ok=True,
-        kind="speech",
-        mode=mode,
-        target_host=host,
+        ok=True, kind="speech", mode=mode, target_host=DOUBAO_REALTIME_OFFICIAL_HOST,
         billed=billed,
-        message="连接测试成功，已正常建立并关闭实时会话"
-        if mode == "connect"
-        else "试识别测试成功，已发送短样音并正常关闭",
+        message=(
+            "已正常建立并关闭语音会话，未发送音频" if mode == "connect"
+            else "已上传固定静音样帧并正常关闭，不表示识别准确率"
+        ) + suffix,
     )
 
 
