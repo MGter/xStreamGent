@@ -6,6 +6,7 @@ import { api, callHere, state } from "./api.js";
 import { currentSkin, getSkins, initInitialSkin, isCurrentComicVariant, onCatalogChange, refreshCatalog, setSkin as applySkinSelection, setTheme as applyThemeTarget, toggleTheme as toggleAppearanceTheme } from "./appearance.js";
 import { createAuditPanel } from "./audit.js";
 import { openAvatarDialog, setAvatars, syncIdentityNames } from "./avatars.js";
+import { openPresetManagerDialog } from "./preset_manager.js";
 import { ChatPane, invalidatePrefetch, prefetchSession } from "./chat.js";
 import { downloadPath } from "./download.js";
 import { addApproval, addAsk, dropApprovals, dropAsks, helpDialog, pickRemote, promptText, remoteDialog, removeApproval, removeAsk, setApprovals, setAsks, setPromptDockResolver, settingsDialog, showProgress } from "./dialogs.js";
@@ -495,7 +496,16 @@ async function openSkinMenu(anchor) {
     ...darkSkins.map(renderOption),
     h("hr"),
     h("div.skin-menu-section", {}, "浅色皮肤"),
-    ...lightSkins.map(renderOption));
+    ...lightSkins.map(renderOption),
+    h("hr"),
+    h("button.skin-manage-btn", {
+      type: "button",
+      role: "menuitem",
+      onclick: () => {
+        box.hidePopover();
+        openPresetManagerDialog({ initialTab: "skins" });
+      },
+    }, icon("layout"), h("span", {}, "管理外观预设…")));
   const entries = [...box.querySelectorAll("button")];
   box.addEventListener("keydown", (event) => {
     const at = entries.indexOf(document.activeElement);

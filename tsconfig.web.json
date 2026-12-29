@@ -20,6 +20,7 @@
     "src/xsgent/web/static/js/audit_state.js",
     "src/xsgent/web/static/js/subagents_state.js",
     "src/xsgent/web/static/js/skin_state.js",
+    "src/xsgent/web/static/js/preset_pack.js",
     "tests/js/protocol_types.check.js"
   ]
 }

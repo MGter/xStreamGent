@@ -202,7 +202,7 @@ async function cropToSquareDataUrl(src, { targetSize = AVATAR_SIZE, preferWebp =
   return canvas.toDataURL("image/png");
 }
 
-async function processImageFile(file) {
+export async function processImageFile(file) {
   if (!file || (!file.type.startsWith("image/") && !/\.(png|jpe?g|webp|gif)$/i.test(file.name || ""))) {
     throw new Error("请选择 PNG、JPG、WebP 或 GIF 图片");
   }
@@ -521,7 +521,15 @@ export function openAvatarDialog(initialRole = "user") {
           previewHint,
           h("div.avatar-preview-actions", {}, uploadBtn, resetBtn))),
       dropZone,
-      h("div.avatar-section-label", {}, "内置预设（点击即时生效）"),
+      h("div.avatar-section-head", {},
+        h("div.avatar-section-label", {}, "预设头像（点击即时生效）"),
+        h("button.avatar-manage-link", {
+          type: "button",
+          onclick: async () => {
+            const { openPresetManagerDialog } = await import("./preset_manager.js");
+            openPresetManagerDialog({ initialTab: "avatars" });
+          },
+        }, "管理预设…")),
       presetGrid,
       h("div.identity-fields", {},
         h("label", {},

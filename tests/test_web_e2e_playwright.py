@@ -685,3 +685,150 @@ def test_web_e2e_custom_skin_tokens_and_delete_fallback(
             browser.close()
     finally:
         server.stop()
+
+
+def test_web_e2e_manage_presets_import_export_delete(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """41-E: browser file import, download, crop/ZIP group creation, avatar independence."""
+    server = LiveWebE2EServer(tmp_path)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+            page.locator('#topbar [data-hint="theme"]').click()
+            page.get_by_role("menuitem", name="管理外观预设…").click()
+            dialog = page.locator(".preset-manager-dialog")
+            dialog.wait_for(state="visible")
+            refresh = dialog.get_by_role("button", name="刷新预设目录")
+            playwright_sync.expect(refresh).to_be_enabled()
+            manifest = {
+                "schemaVersion": 1, "kind": "skin", "id": "test-cyan", "name": "Test Cyan",
+                "mode": "dark", "variant": "comic",
+                "tokens": {"bg": "#101418", "primary": "#00e5ff", "radius": 13},
+            }
+            dialog.locator('input[type="file"][accept^=".json"]').set_input_files({
+                "name": "skin.json", "mimeType": "application/json",
+                "buffer": json.dumps(manifest).encode(),
+            })
+            row = dialog.locator('[data-preset-id="test-cyan"]')
+            row.wait_for(state="visible")
+            assert page.locator("html").get_attribute("data-skin") != "test-cyan"
+            dialog.get_by_role("button", name="立即应用").click()
+            assert page.locator("html").get_attribute("data-skin") == "test-cyan"
+            with page.expect_download() as downloaded:
+                row.get_by_role("button", name="导出").click()
+            export_path = tmp_path / "exported.json"
+            downloaded.value.save_as(export_path)
+            assert json.loads(export_path.read_text(encoding="utf-8"))["id"] == "test-cyan"
+            row.get_by_role("button", name="删除").click()
+            page.locator("dialog.small").get_by_role("button", name="删除").click()
+            row.wait_for(state="detached")
+            page.locator("html[data-skin=nebula]").wait_for(state="attached")
+            assert not (isolated_home / "presets/skins/test-cyan").exists()
+            dialog.get_by_role("button", name="从图片创建头像组").click()
+            dialog.get_by_role("textbox", name="头像组名称").fill("My Cats")
+            source = (
+                Path(__file__).resolve().parents[1]
+                / "src/xsgent/web/static/avatars/p5r/joker-mask.png"
+            )
+            dialog.locator('input[type="file"][multiple]').set_input_files(str(source))
+            dialog.get_by_role("button", name="创建并导入").click()
+            group = dialog.locator('[data-preset-id="my-cats"]')
+            group.wait_for(state="visible")
+            with page.expect_download() as downloaded_group:
+                group.get_by_role("button", name="导出").click()
+            zip_path = tmp_path / "exported.zip"
+            downloaded_group.value.save_as(zip_path)
+            assert zip_path.read_bytes().startswith(b"PK")
+            dialog.get_by_role("button", name="关闭", exact=True).click()
+            page.get_by_role("button", name="当前对话操作").click()
+            page.get_by_text("设置头像与角色身份…", exact=True).click()
+            avatar = page.locator(".avatar-dialog")
+            avatar.get_by_role("button", name="使用预设 My Cats joker-mask").click()
+            avatar.get_by_text("当前使用自定义头像", exact=True).wait_for(state="visible")
+            selected = isolated_home / "avatars/user.png"
+            assert selected.is_file()
+            avatar_bytes = selected.read_bytes()
+            avatar.get_by_role("button", name="管理预设…").click()
+            page.set_viewport_size({"width": 390, "height": 844})
+            assert dialog.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+            group = dialog.locator('[data-preset-id="my-cats"]')
+            group.get_by_role("button", name="删除").click()
+            page.locator("dialog.small").get_by_role("button", name="删除").click()
+            group.wait_for(state="detached")
+            assert selected.read_bytes() == avatar_bytes
+            dialog.locator('input[type="file"][accept^=".json"]').set_input_files(str(zip_path))
+            group.wait_for(state="visible")
+            playwright_sync.expect(refresh).to_be_enabled()
+            dialog.get_by_role("button", name="关闭", exact=True).click()
+            avatar.get_by_role("button", name="使用预设 My Cats joker-mask").wait_for(
+                state="visible"
+            )
+            assert console_errors == []
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()
+
+
+def test_web_e2e_preset_write_unknown_requires_catalog_refresh(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """丢失写入响应且目录刷新失败时，不自动重试或假装成功。"""
+    server = LiveWebE2EServer(tmp_path)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context()
+            page = context.new_page()
+            _, page_errors, _ = _login_and_wait_hello(page, server.base_url, server.token)
+            page.locator('#topbar [data-hint="theme"]').click()
+            page.get_by_role("menuitem", name="管理外观预设…").click()
+            dialog = page.locator(".preset-manager-dialog")
+            refresh = dialog.get_by_role("button", name="刷新预设目录")
+            playwright_sync.expect(refresh).to_be_enabled()
+            writes = []
+
+            def lose_response(route: Any) -> None:
+                result = route.fetch()
+                writes.append(result.status)
+                route.abort()
+
+            page.route("**/api/presets/import", lose_response)
+            page.route("**/api/presets", lambda route: route.abort())
+            manifest = {
+                "schemaVersion": 1, "kind": "skin", "id": "unknown-write", "name": "Unknown",
+                "mode": "dark", "variant": "standard", "tokens": {"primary": "#63a4ff"},
+            }
+            dialog.locator('input[type="file"][accept^=".json"]').set_input_files({
+                "name": "skin.json", "mimeType": "application/json",
+                "buffer": json.dumps(manifest).encode(),
+            })
+            dialog.get_by_text("预设操作结果或目录尚未确认", exact=False).wait_for(
+                state="visible"
+            )
+            playwright_sync.expect(refresh).to_be_enabled()
+            import_btn = dialog.get_by_role("button", name="导入 JSON / ZIP")
+            playwright_sync.expect(import_btn).to_be_disabled()
+            assert writes == [201]
+            assert "操作结果未知" in dialog.locator(".preset-mgr-status").inner_text()
+            assert (isolated_home / "presets/skins/unknown-write/manifest.json").is_file()
+            page.unroute("**/api/presets")
+            refresh.click()
+            dialog.locator('[data-preset-id="unknown-write"]').wait_for(state="visible")
+            playwright_sync.expect(import_btn).to_be_enabled()
+            assert writes == [201]
+            assert page.locator("html").get_attribute("data-skin") != "unknown-write"
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()

@@ -753,8 +753,10 @@ def _is_reparse_or_symlink(path: Path) -> bool:
     return bool(file_attrs & reparse_flag)
 
 
-def _read_bounded_regular_file(path: Path, max_bytes: int, *, expected_parent: Path) -> bytes:
-    """以不跟随符号链接的方式有界读取常规文件，防路径穿越与超大读取。"""
+def _read_bounded_regular_file(
+    path: Path, max_bytes: int, *, expected_parent: Path, trusted_builtin: bool = False
+) -> bytes:
+    """有界读取常规文件；仅发行包自带的可信资产允许包管理器使用硬链接。"""
     if _is_reparse_or_symlink(path):
         raise PresetValidationError(f"拒绝读取符号链接或重解析点：{path.name}")
     flags = (
@@ -773,7 +775,7 @@ def _read_bounded_regular_file(path: Path, max_bytes: int, *, expected_parent: P
         if path.resolve(strict=True).parent != parent_resolved:
             raise PresetValidationError(f"文件越界：{path.name}")
         before = path.lstat()
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        if not stat.S_ISREG(before.st_mode) or (not trusted_builtin and before.st_nlink != 1):
             raise PresetValidationError(f"不是独立常规文件：{path.name}")
         fd = os.open(path, flags)
     except (OSError, RuntimeError) as exc:
@@ -783,7 +785,7 @@ def _read_bounded_regular_file(path: Path, max_bytes: int, *, expected_parent: P
         st = os.fstat(fd)
         if (
             not stat.S_ISREG(st.st_mode)
-            or st.st_nlink != 1
+            or (not trusted_builtin and st.st_nlink != 1)
             or (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino)
         ):
             raise PresetValidationError(f"不是常规文件：{path.name}")
@@ -933,6 +935,7 @@ def _validate_avatar_group_dir(
         manifest_path,
         MAX_MANIFEST_BYTES,
         expected_parent=pack_dir,
+        trusted_builtin=origin == "builtin",
     )
     data = _decode_manifest(raw_bytes)
 
@@ -1000,6 +1003,7 @@ def _validate_avatar_group_dir(
             img_path,
             limit,
             expected_parent=pack_dir,
+            trusted_builtin=origin == "builtin",
         )
         if read_budget is not None:
             read_budget[0] -= len(img_bytes)
@@ -1117,6 +1121,7 @@ def _scan_skins_dir(
                 entry / "manifest.json",
                 MAX_MANIFEST_BYTES,
                 expected_parent=entry,
+                trusted_builtin=origin == "builtin",
             )
             data = _decode_manifest(raw_bytes)
             skin = validate_skin_manifest(data, origin=origin, expected_id=pack_id)
@@ -1292,6 +1297,7 @@ def read_preset_avatar_asset(
             pack_dir / item.file,
             MAX_AVATAR_IMAGE_BYTES,
             expected_parent=pack_dir,
+            trusted_builtin=origin == "builtin",
         )
         media_type = _validate_avatar_image_bytes(data, filename=item.file, origin=origin)
         digest = hashlib.sha256(data).hexdigest()[:16]
@@ -1777,6 +1783,7 @@ def export_preset(
                     pack_dir / item.file,
                     MAX_AVATAR_IMAGE_BYTES,
                     expected_parent=pack_dir,
+                    trusted_builtin=group.origin == "builtin",
                 )
                 _validate_avatar_image_bytes(img_bytes, filename=item.file, origin=group.origin)
                 if hashlib.sha256(img_bytes).hexdigest()[:16] != item.digest:
@@ -1785,7 +1792,8 @@ def export_preset(
                 if item.media_type == "image/svg+xml":
                     export_name = item.file[:-4] + ".png"
                     img_bytes = _read_bounded_regular_file(
-                        pack_dir / export_name, MAX_AVATAR_IMAGE_BYTES, expected_parent=pack_dir
+                        pack_dir / export_name, MAX_AVATAR_IMAGE_BYTES, expected_parent=pack_dir,
+                        trusted_builtin=group.origin == "builtin",
                     )
                     _validate_avatar_image_bytes(img_bytes, filename=export_name, origin="user")
                 total_unpacked += len(img_bytes)

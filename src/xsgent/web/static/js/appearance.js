@@ -158,10 +158,15 @@ export function initInitialSkin() {
 /**
  * 从 GET /api/presets 拉取最新目录快照（带序号防乱序，失败保留旧目录不白屏）。
  */
-export function refreshCatalog() {
-  if (pendingCatalog) return pendingCatalog;
-  pendingCatalog = fetchCatalog().finally(() => { pendingCatalog = null; });
-  return pendingCatalog;
+export async function refreshCatalog({ afterMutation = false, requireSuccess = false } = {}) {
+  // 写入完成前发出的 GET 可能返回旧快照；等待它结束，再读取一次。
+  if (afterMutation && pendingCatalog) await pendingCatalog;
+  if (!pendingCatalog) {
+    pendingCatalog = fetchCatalog().finally(() => { pendingCatalog = null; });
+  }
+  const success = await pendingCatalog;
+  if (!success && requireSuccess) throw new Error("无法确认最新预设目录，请刷新重试");
+  return catalog;
 }
 
 async function fetchCatalog() {
@@ -175,11 +180,13 @@ async function fetchCatalog() {
       signal: controller.signal,
       headers: { Accept: "application/json" },
     });
-    if (!response.ok) return catalog;
+    if (!response.ok) return false;
     const payload = await response.json();
-    if (!shouldAcceptCatalogReply(catalogSeq, seq)) return catalog;
-    if (!payload || typeof payload !== "object" || payload.schemaVersion !== 1 || !Array.isArray(payload.skins)) {
-      return catalog;
+    if (!shouldAcceptCatalogReply(catalogSeq, seq)) return false;
+    if (!payload || typeof payload !== "object" || payload.schemaVersion !== 1 ||
+        typeof payload.revision !== "string" || !Array.isArray(payload.skins) ||
+        !Array.isArray(payload.avatarGroups) || !Array.isArray(payload.warnings)) {
+      return false;
     }
     const changed = !catalog.loaded || catalog.revision !== payload.revision;
     catalog = createCatalogState(payload);
@@ -199,9 +206,9 @@ async function fetchCatalog() {
       setSkin(reconciled.skin.id, { persist: false });
     }
     if (changed) notifyCatalogListeners();
-    return catalog;
+    return true;
   } catch {
-    return catalog;
+    return false;
   } finally {
     clearTimeout(timeout);
   }

@@ -122,7 +122,8 @@ async def test_web_hello_asset_version_points_to_real_static_dir() -> None:
         settings=SimpleNamespace(user_name="tester"),
     )
     res = await handle_hello(hub, None, HelloRequest())  # type: ignore[arg-type]
-    assert int(res["assetVersion"]) > 0
+    assert len(res["assetVersion"]) == 16
+    assert int(res["assetVersion"], 16) > 0
 
 
 def test_telemetry_harness_fingerprint_safe_when_frozen(monkeypatch: pytest.MonkeyPatch) -> None:

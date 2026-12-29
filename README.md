@@ -78,6 +78,8 @@ xsgent remote check user@host:~/repo       # SSH 连接及只读自检
 xsgent run --remote user@host:~/repo "查看测试失败原因"
 ```
 
+Web 外观：顶栏皮肤菜单或身份头像弹窗中的「管理外观预设」支持 JSON 皮肤与 ZIP 头像组导入、导出、删除自定义包，也可以从本地图片创建头像组。预设存放在 `XSGENT_HOME/presets/{skins,avatars}/<id>/`，无需修改前端代码；删除预设不删除当前已选头像。详见[使用手册](docs/usage.md#web-界面)。
+
 其他控制面：`xsgent sessions`、`xsgent branch --help`、`xsgent worktree --help`、`xsgent audit --help`、`xsgent schedule --help`、`xsgent plugins --help`、`xsgent langs`。
 
 交互模式中的常用命令：

@@ -931,3 +931,125 @@ def test_delete_does_not_follow_redirected_kind_directory(tmp_path: Path) -> Non
     with pytest.raises(PresetForbiddenError):
         delete_preset("skin", "test-theme", user_root=root)
     assert sentinel.read_bytes() == _skin_body()
+
+
+def test_static_asset_version_tracks_nested_presets_and_ignores_vendor_and_user_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """41-F：assetVersion 覆盖嵌套 skins/avatars/variants 增删改，忽略 vendor 与用户目录。"""
+    from xsgent.web.ops.sessions import compute_static_asset_version
+
+    static_dir = tmp_path / "static"
+    (static_dir / "index.html").parent.mkdir(parents=True, exist_ok=True)
+    (static_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    (static_dir / "app.css").write_text("body {}", encoding="utf-8")
+    (static_dir / "js").mkdir()
+    (static_dir / "js" / "app.js").write_text("console.log(1);", encoding="utf-8")
+    (static_dir / "variants").mkdir()
+    (static_dir / "variants" / "comic.css").write_text(":root {}", encoding="utf-8")
+    (static_dir / "skins" / "nebula").mkdir(parents=True)
+    skin_manifest = static_dir / "skins" / "nebula" / "manifest.json"
+    skin_manifest.write_text('{"id":"nebula"}', encoding="utf-8")
+    (static_dir / "avatars" / "plush").mkdir(parents=True)
+    avatar_img = static_dir / "avatars" / "plush" / "a.png"
+    avatar_img.write_bytes(_make_png_bytes(4, 4))
+    (static_dir / "vendor").mkdir()
+    vendor_file = static_dir / "vendor" / "lib.js"
+    vendor_file.write_text("/* vendor */", encoding="utf-8")
+
+    v0 = compute_static_asset_version(static_dir)
+    assert len(v0) == 16
+
+    # 修改 vendor 或 XSGENT_HOME/presets 不应改变静态资产版本
+    vendor_file.write_text("/* vendor v2 with different size */", encoding="utf-8")
+    user_presets = tmp_path / "home" / "presets" / "skins" / "u1"
+    user_presets.mkdir(parents=True)
+    (user_presets / "manifest.json").write_text('{"id":"u1"}', encoding="utf-8")
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "home"))
+    assert compute_static_asset_version(static_dir) == v0
+
+    # 修改嵌套皮肤 manifest 应触发变化
+    skin_manifest.write_text('{"id":"nebula","v":2}', encoding="utf-8")
+    v1 = compute_static_asset_version(static_dir)
+    assert v1 != v0
+
+    # 新增嵌套头像图片应触发变化
+    extra_img = static_dir / "avatars" / "plush" / "b.png"
+    extra_img.write_bytes(_make_png_bytes(4, 4))
+    v2 = compute_static_asset_version(static_dir)
+    assert v2 != v1
+
+    # 删除嵌套头像图片也应触发变化（回归：旧 max(mtime) 无法识别删文件）
+    extra_img.unlink()
+    v3 = compute_static_asset_version(static_dir)
+    assert v3 != v2
+    assert v3 == v1
+    # 同尺寸、同 mtime 的内容替换也应改变版本（安装包可保留时间戳）。
+    previous = skin_manifest.stat()
+    skin_manifest.write_text('{"id":"nebula","v":3}', encoding="utf-8")
+    os.utime(skin_manifest, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    assert compute_static_asset_version(static_dir) != v3
+
+
+def test_stored_zip_avatar_pack_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """41-E：验证前端零依赖 STORE（无压缩）ZIP 格式可被 import_preset_zip 完整接受并加载。"""
+    user_home = tmp_path / "xsgent-home"
+    monkeypatch.setenv("XSGENT_HOME", str(user_home))
+
+    manifest = {
+        "schemaVersion": 1,
+        "kind": "avatars",
+        "id": "stored-pack",
+        "name": "无压缩头像组",
+        "description": "模拟前端 buildStoredZip 输出",
+        "items": [
+            {"id": "one", "label": "一号", "file": "one.png"},
+            {"id": "two", "label": "二号", "file": "two.png"},
+        ],
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False).encode("utf-8"))
+        zf.writestr("one.png", _make_png_bytes(8, 8))
+        zf.writestr("two.png", _make_png_bytes(10, 10))
+
+    result = import_preset_zip(buf.getvalue(), user_root=user_home / "presets")
+    assert result.kind == "avatars"
+    assert result.id == "stored-pack"
+
+    catalog = load_preset_catalog(user_root=user_home / "presets")
+    found = [g for g in catalog.avatar_groups if g.id == "stored-pack"]
+    assert len(found) == 1
+    assert [it.label for it in found[0].items] == ["一号", "二号"]
+
+
+def test_builtin_package_manager_hardlinks_are_readable(tmp_path: Path) -> None:
+    """uv 等包管理器可硬链接可信发行资源；用户目录仍拒绝硬链接。"""
+    import shutil
+
+    from xsgent.web.presets import default_builtin_presets_root
+
+    builtin = tmp_path / "static"
+    user = tmp_path / "user"
+    source = tmp_path / "cache"
+    shutil.copytree(default_builtin_presets_root(), source, ignore=shutil.ignore_patterns("vendor"))
+    try:
+        shutil.copytree(source, builtin, copy_function=os.link)
+    except OSError as exc:
+        pytest.skip(f"environment does not support hardlinks: {exc}")
+    catalog = load_preset_catalog(builtin_root=builtin, user_root=user)
+    assert catalog.warnings == ()
+    assert len(catalog.skins) == 7
+    assert sum(len(group.items) for group in catalog.avatar_groups) == 32
+    for group in catalog.avatar_groups:
+        for item in group.items:
+            assert read_preset_avatar_asset(
+                group.id, item.id, builtin_root=builtin, user_root=user
+            )
+        assert export_preset(
+            "avatars", group.id, builtin_root=builtin, user_root=user
+        )[0].startswith(b"PK")
+    for skin in catalog.skins:
+        assert export_preset(
+            "skin", skin.id, builtin_root=builtin, user_root=user
+        )[0].startswith(b"{")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import time
 from pathlib import Path
 from typing import Any
@@ -73,22 +74,87 @@ from xsgent.web.protocol import (
 _log = get_logger(__name__)
 
 
+def _iter_first_party_static_files(static_dir: Path) -> list[Path]:
+    """收集第一方静态资源文件（含嵌套 skins/avatars/variants，排除 vendor 与隐藏项）。"""
+    files: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(candidate: Path) -> None:
+        if candidate in seen or candidate.name.startswith("."):
+            return
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                return
+        except OSError:
+            return
+        seen.add(candidate)
+        files.append(candidate)
+
+    for top_name in ("index.html", "icon.svg", "cat.png", "user-slate.png"):
+        _add(static_dir / top_name)
+    with contextlib.suppress(OSError):
+        for css in static_dir.glob("*.css"):
+            _add(css)
+    for sub_dir, pattern in (("js", "*.js"), ("variants", "*.css")):
+        root = static_dir / sub_dir
+        if root.is_dir() and not root.is_symlink() and not root.is_junction():
+            with contextlib.suppress(OSError):
+                for item in root.glob(pattern):
+                    _add(item)
+    for nested_name in ("skins", "avatars"):
+        nested_root = static_dir / nested_name
+        if not nested_root.is_dir() or nested_root.is_symlink() or nested_root.is_junction():
+            continue
+        stack = [nested_root]
+        while stack:
+            current = stack.pop()
+            try:
+                entries = list(current.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_symlink() or entry.is_junction():
+                        continue
+                    if entry.is_dir():
+                        stack.append(entry)
+                    elif entry.is_file():
+                        _add(entry)
+                except OSError:
+                    continue
+    files.sort(key=lambda p: p.relative_to(static_dir).as_posix())
+    return files
+
+
+def compute_static_asset_version(static_dir: Path | None = None) -> str:
+    """计算第一方静态资源版本摘要（覆盖增删改与嵌套预设目录，不读取 XSGENT_HOME/presets）。"""
+    root = static_dir or (Path(__file__).resolve().parents[1] / "static")
+    if not root.is_dir():
+        return "0"
+    digest = hashlib.sha256()
+    count = 0
+    for asset in _iter_first_party_static_files(root):
+        try:
+            data = asset.read_bytes()
+        except OSError:
+            continue
+        rel = asset.relative_to(root).as_posix()
+        digest.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
+        count += 1
+    if count == 0:
+        return "0"
+    return digest.hexdigest()[:16]
+
+
 async def handle_hello(hub: Any, client: Client, req: HelloRequest) -> Any:
     del client
-    static_dir = Path(__file__).resolve().parents[1] / "static"
-    latest_mtime = 0
-    with contextlib.suppress(OSError):
-        for path in (
-            static_dir / "index.html",
-            *static_dir.glob("*.css"),
-            *(static_dir / "js").glob("*.js"),
-            *(static_dir / "variants").glob("*.css"),
-        ):
-            latest_mtime = max(latest_mtime, path.stat().st_mtime_ns)
+    asset_version = await asyncio.to_thread(compute_static_asset_version)
     return {
         "version": __version__,
         "gitSha": harness_fingerprint().get("harness_git_sha") or "",
-        "assetVersion": str(latest_mtime),
+        "assetVersion": asset_version,
         "root": str(hub.root),
         "home": str(Path.home()),
         "userName": hub.settings.user_name,
