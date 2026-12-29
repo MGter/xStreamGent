@@ -1,17 +1,16 @@
 """语音与搜索多来源管理、校验、脱敏回显与服务端探测（0045）。
 
-分层约束：本模块属于 L3（``xsgent.app``），仅依赖标准库、L0（``xsgent.config``）
-与通用网络库（``httpx`` / ``websockets``），严禁导入 ``xsgent.web``。
+分层约束：本模块属于 L3（``xsgent.app``），复用 L0 配置、L1 搜索协议及网络库，
+严禁导入 ``xsgent.web``。
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,11 +30,20 @@ from xsgent.app.speech_transport import (
 )
 from xsgent.config import (
     DEFAULT_WEB_SEARCH_MODEL,
+    MAX_SEARCH_SOURCES,
+    MAX_SEARCH_STORE_BYTES,
     MAX_SPEECH_SOURCES,
     MAX_SPEECH_SOURCES_STORE_BYTES,
+    SEARCH_SOURCE_TUNING_KEYS,
+    ConfigError,
     ProviderConfig,
     has_web_search_config_toml,
+    normalize_web_search_base,
+    resolve_search_provider_reference,
+    resolve_search_source_config,
+    search_origin,
     secret_preview,
+    web_search_default_base,
 )
 
 SPEECH_SOURCES_SCHEMA_VERSION = 1
@@ -56,13 +64,33 @@ _TEST_TIMEOUT_SECONDS = 12.0
 _MAX_TEST_RESPONSE_BYTES = 256 * 1024
 _DEFAULT_TEST_QUERY = "Python"
 
-_SEARCH_PROTOCOL_DEFAULT_ENDPOINTS: dict[str, str] = {
-    "deepseek": "https://api.deepseek.com/v1",
-    "deepseek-official": "https://api.deepseek.com/v1",
-    "tavily": "https://api.tavily.com/search",
-    "brave": "https://api.search.brave.com/res/v1/web/search",
-    "serper": "https://google.serper.dev/search",
-    "searxng": "",
+_SEARCH_PROTOCOL_DEFAULT_ENDPOINTS = {
+    protocol: web_search_default_base(protocol) for protocol in SEARCH_PROTOCOLS
+}
+_SEARCH_TUNING_CAMEL = {
+    "max_tokens": "maxTokens",
+    "max_uses": "maxUses",
+    "max_results": "maxResults",
+    "search_max_queries": "searchMaxQueries",
+    "timeout_seconds": "timeoutSeconds",
+    "requests_per_second": "requestsPerSecond",
+    "send_original_question": "sendOriginalQuestion",
+    "fetch": "fetch",
+    "fetch_base_url": "fetchBaseUrl",
+    "fetch_max_chars": "fetchMaxChars",
+    "digest": "digest",
+    "digest_threshold_chars": "digestThresholdChars",
+    "max_inflight_async": "maxInflightAsync",
+}
+_SEARCH_TUNING_LIMITS = {
+    "max_tokens": (1, 32768),
+    "max_uses": (1, 20),
+    "max_results": (1, 50),
+    "search_max_queries": (1, 10),
+    "requests_per_second": (1, 50),
+    "fetch_max_chars": (1000, 1_000_000),
+    "digest_threshold_chars": (500, 50_000),
+    "max_inflight_async": (1, 10),
 }
 
 
@@ -193,19 +221,11 @@ def _normalize_endpoint(raw: str, *, protocol: str, kind: str) -> tuple[str, str
     if kind == "speech" and protocol == DOUBAO_REALTIME_PROTOCOL:
         return speech_endpoint(raw), DOUBAO_REALTIME_OFFICIAL_HOST
 
-    if not url:
-        default_ep = _SEARCH_PROTOCOL_DEFAULT_ENDPOINTS.get(protocol, "")
-        if default_ep:
-            url = default_ep
-        elif protocol == "searxng":
-            raise ValueError("SearXNG 搜索来源必须填写实例地址")
-    parsed = urlsplit(url)
-    allowed_schemes = ("https", "http")
-    if parsed.scheme not in allowed_schemes or not parsed.hostname:
-        raise ValueError(f"来源地址不合法：{raw!r}")
-    if parsed.username or parsed.password:
-        raise ValueError("来源地址不得内嵌用户名或密码")
-    return url, parsed.hostname.lower()
+    try:
+        url = normalize_web_search_base(protocol, url)
+        return url, search_origin(url)[1]
+    except ConfigError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _resolve_secret(
@@ -378,129 +398,242 @@ def _validate_stored_speech_sources(store: Mapping[str, Any]) -> dict[str, Any]:
     return validate_speech_sources(store)
 
 
+def _search_text(value: Any, *, limit: int = 4096) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value) > limit:
+        raise ValueError("搜索来源文本字段格式或长度非法")
+    return value.strip()
+
+
+def _search_flag(value: Any, label: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"{label} 必须为布尔值")
+    return value
+
+
+def _search_tuning(entry: Mapping[str, Any], old: Mapping[str, Any] | None) -> dict[str, Any]:
+    tuning: dict[str, Any] = {}
+    for key in sorted(SEARCH_SOURCE_TUNING_KEYS):
+        camel = _SEARCH_TUNING_CAMEL[key]
+        value = _pick(entry, camel, key, default=(old or {}).get(key))
+        if value is None:
+            continue
+        if key in _SEARCH_TUNING_LIMITS:
+            lo, hi = _SEARCH_TUNING_LIMITS[key]
+            if type(value) is not int or not lo <= value <= hi:
+                raise ValueError(f"搜索来源 {key} 超出范围")
+        elif key == "timeout_seconds":
+            if type(value) not in (int, float) or not 0 < value <= 120:
+                raise ValueError("搜索来源 timeout_seconds 超出范围")
+        elif key == "fetch_base_url":
+            value = _search_text(value, limit=2048)
+            if value:
+                try:
+                    search_origin(value)
+                except ConfigError as exc:
+                    raise ValueError(str(exc)) from exc
+        else:
+            value = _search_flag(value, key)
+        tuning[key] = value
+    return tuning
+
+
+def _build_search_source(
+    entry: Mapping[str, Any],
+    old: Mapping[str, Any] | None,
+    model_providers: Sequence[ProviderConfig],
+    env: Mapping[str, str],
+    *,
+    require_key: bool = False,
+    probe: bool = False,
+) -> dict[str, Any]:
+    """Normalize one source; reference and independent credentials cannot be combined."""
+    source_id = _search_text(entry.get("id"), limit=64)
+    protocol = _search_text(entry.get("protocol"), limit=40).lower()
+    if protocol not in SEARCH_PROTOCOLS:
+        raise ValueError("不支持的搜索协议")
+    name = _search_text(entry.get("name"), limit=128)
+    if not probe and (not _SOURCE_ID_RE.fullmatch(source_id) or not name):
+        raise ValueError("搜索来源 ID 或昵称非法")
+    company = _search_text(entry.get("company"), limit=128) or "自定义"
+    endpoint_raw = _search_text(entry.get("endpoint"), limit=2048)
+    provider_ref = _search_text(_pick(entry, "providerRef", "provider_ref"), limit=64)
+    item_enabled = _search_flag(_pick(entry, "enabled", default=True), "搜索来源 enabled")
+    api_key_name = _search_text(_pick(entry, "apiKeyName", "api_key_name"), limit=128)
+    incoming_key = _search_text(_pick(entry, "apiKey", "api_key"), limit=4096)
+    clear_key = _search_flag(
+        _pick(entry, "clearApiKey", "clear_api_key", default=False), "clearApiKey"
+    )
+    if incoming_key and clear_key:
+        raise ValueError("不能同时填写新 API Key 和清空密钥")
+    model = _search_text(entry.get("model"), limit=256)
+    tuning = _search_tuning(entry, old)
+    try:
+        if provider_ref:
+            if incoming_key:
+                raise ValueError("搜索来源不能同时填写 API Key 和引用模型来源")
+            endpoint, _ = resolve_search_provider_reference(
+                protocol,
+                provider_ref,
+                endpoint_raw,
+                model_providers,
+                env,
+                fetch_base_url=str(tuning.get("fetch_base_url") or ""),
+                require_key=require_key,
+            )
+            # Persist the reference, never the borrowed secret. Switching to ref discards own key.
+            secret = ""
+        else:
+            endpoint = normalize_web_search_base(protocol, endpoint_raw)
+            secret = "" if clear_key else incoming_key
+            if protocol == "searxng" and secret:
+                raise ValueError("当前 SearXNG 搜索协议不发送认证密钥")
+            if not clear_key and not incoming_key and old is not None:
+                old_key = _search_text(old.get("api_key"), limit=4096)
+                if old_key:
+                    old_protocol = _search_text(old.get("protocol"), limit=40)
+                    old_base = normalize_web_search_base(
+                        old_protocol, _search_text(old.get("endpoint"), limit=2048)
+                    )
+                    old_fetch = _search_text(old.get("fetch_base_url"), limit=2048)
+                    new_fetch = str(tuning.get("fetch_base_url") or "")
+                    if (
+                        old.get("provider_ref")
+                        or old_protocol != protocol
+                        or search_origin(old_base) != search_origin(endpoint)
+                        or search_origin(old_fetch or old_base)
+                        != search_origin(new_fetch or endpoint)
+                    ):
+                        raise ValueError("搜索来源协议或目标 origin 已变更，禁止沿用原密钥")
+                    secret = old_key
+            if require_key and protocol != "searxng" and not secret:
+                raise ValueError("该搜索协议需要 API Key")
+    except ConfigError as exc:
+        raise ValueError(str(exc)) from exc
+    if protocol == "searxng" and secret:
+        raise ValueError("当前 SearXNG 搜索协议不发送认证密钥")
+    if secret:
+        try:
+            secure = search_origin(endpoint)[0] == "https" and (
+                not tuning.get("fetch_base_url")
+                or search_origin(str(tuning["fetch_base_url"]))[0] == "https"
+            )
+        except ConfigError as exc:
+            raise ValueError(str(exc)) from exc
+        if not secure:
+            raise ValueError("含凭据的多来源搜索及抓取端点必须使用 HTTPS")
+    return {
+        "id": source_id,
+        "name": name,
+        "company": company,
+        "protocol": protocol,
+        "endpoint": endpoint,
+        "model": model,
+        "provider_ref": provider_ref,
+        "enabled": item_enabled,
+        "api_key_name": api_key_name,
+        "api_key": secret,
+        **tuning,
+    }
+
+
 def validate_search_sources(
     raw: Any,
     existing_store: Mapping[str, Any] | None = None,
     *,
     model_providers: Sequence[ProviderConfig] = (),
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """校验并规范化搜索来源列表，返回可直接落盘到 ``web-search.json``（v2）的字典。"""
+    """Pure source-list validation. Resolve active candidate before a settings transaction."""
     if not isinstance(raw, Mapping):
         raise ValueError("搜索来源配置必须是对象")
-
-    existing_map: dict[str, Mapping[str, Any]] = {}
-    if isinstance(existing_store, Mapping):
-        for item in existing_store.get("sources") or ():
-            if isinstance(item, Mapping) and isinstance(item.get("id"), str):
-                existing_map[item["id"]] = item
-
-    provider_ids = {p.id for p in model_providers}
-    enabled = bool(_pick(raw, "enabled", default=False))
-    default_id = str(_pick(raw, "defaultSourceId", "default_source_id", default="") or "").strip()
+    version = _pick(raw, "schemaVersion", "schema_version", default=2)
+    if type(version) is not int or version != SEARCH_SOURCES_SCHEMA_VERSION:
+        raise ValueError("不支持的搜索来源配置版本")
+    if existing_store is not None and existing_store.get("schema_version", 2) != 2:
+        raise ValueError("未知旧搜索来源配置版本，拒绝覆盖")
+    existing_map = {
+        str(item["id"]): item
+        for item in (existing_store or {}).get("sources") or ()
+        if isinstance(item, Mapping) and isinstance(item.get("id"), str)
+    }
+    enabled = _search_flag(_pick(raw, "enabled", default=False), "搜索来源 enabled")
+    default_id = _search_text(_pick(raw, "defaultSourceId", "default_source_id"), limit=64)
     raw_sources = _pick(raw, "sources", default=[])
-    if not isinstance(raw_sources, list):
-        raise ValueError("搜索来源列表必须是数组")
-
+    if not isinstance(raw_sources, list) or len(raw_sources) > MAX_SEARCH_SOURCES:
+        raise ValueError("搜索来源列表格式或数量非法")
+    eff_env = os.environ if env is None else env
     seen_ids: set[str] = set()
-    normalized: list[dict[str, Any]] = []
-    for idx, entry in enumerate(raw_sources):
+    normalized = []
+    for entry in raw_sources:
         if not isinstance(entry, Mapping):
-            raise ValueError(f"第 {idx + 1} 条搜索来源必须是对象")
-        source_id = str(entry.get("id") or "").strip()
-        if not _SOURCE_ID_RE.fullmatch(source_id):
-            raise ValueError(f"搜索来源 ID 不合法：{source_id!r}")
-        if source_id in seen_ids:
-            raise ValueError(f"搜索来源 ID 重复：{source_id!r}")
-        seen_ids.add(source_id)
-
-        name = str(entry.get("name") or "").strip()
-        if not name:
-            raise ValueError(f"搜索来源 {source_id!r} 缺少昵称")
-        company = str(entry.get("company") or "自定义").strip() or "自定义"
-        protocol = str(entry.get("protocol") or "").strip().lower()
-        if protocol not in SEARCH_PROTOCOLS:
-            raise ValueError(f"不支持的搜索协议：{protocol!r}")
-
-        endpoint_raw = str(entry.get("endpoint") or "").strip()
-        endpoint, host = _normalize_endpoint(endpoint_raw, protocol=protocol, kind="search")
-
-        provider_ref = str(_pick(entry, "providerRef", "provider_ref", default="") or "").strip()
-        if provider_ref:
-            if protocol not in ("deepseek", "deepseek-official"):
-                raise ValueError(f"搜索协议 {protocol!r} 不支持引用模型来源")
-            if provider_ids and provider_ref not in provider_ids:
-                raise ValueError(f"搜索来源「{name}」引用的模型来源不存在：{provider_ref!r}")
-
-        item_enabled = bool(_pick(entry, "enabled", default=True))
-        api_key_name = str(_pick(entry, "apiKeyName", "api_key_name", default="") or "").strip()
-        incoming_key = str(_pick(entry, "apiKey", "api_key", default="") or "")
-        clear_key = bool(_pick(entry, "clearApiKey", "clear_api_key", default=False))
-        model = str(entry.get("model") or "").strip()
-        if protocol in ("deepseek", "deepseek-official") and not model:
-            model = DEFAULT_WEB_SEARCH_MODEL
-
-        secret = _resolve_secret(
-            incoming_key=incoming_key,
-            clear_key=clear_key,
-            existing=existing_map.get(source_id),
-            new_protocol=protocol,
-            new_host=host,
-            label=f"搜索来源「{name}」",
+            raise ValueError("搜索来源必须是对象")
+        sid = _search_text(entry.get("id"), limit=64)
+        if sid in seen_ids:
+            raise ValueError("搜索来源 ID 重复")
+        seen_ids.add(sid)
+        row = _build_search_source(
+            entry,
+            existing_map.get(sid),
+            model_providers,
+            eff_env,
+            require_key=enabled and sid == default_id,
         )
-        normalized.append(
-            {
-                "id": source_id,
-                "name": name,
-                "company": company,
-                "protocol": protocol,
-                "endpoint": endpoint,
-                "model": model,
-                "provider_ref": provider_ref,
-                "enabled": item_enabled,
-                "api_key_name": api_key_name,
-                "api_key": secret,
-            }
-        )
-
-    if default_id:
-        match = next((s for s in normalized if s["id"] == default_id), None)
-        if match is None:
-            raise ValueError(f"默认搜索来源不存在：{default_id!r}")
-        if enabled and not match["enabled"]:
-            raise ValueError(f"默认搜索来源「{match['name']}」已停用，请先启用或更换默认项")
-    elif enabled and normalized:
-        raise ValueError("启用网页搜索前必须选择一个默认搜索来源")
-
-    return {
+        normalized.append(row)
+    selected = next((row for row in normalized if row["id"] == default_id), None)
+    if default_id and selected is None:
+        raise ValueError("默认搜索来源不存在")
+    if enabled:
+        if selected is None or not selected["enabled"]:
+            raise ValueError("启用网页搜索前必须选择有效的已启用默认搜索来源")
+        try:
+            resolve_search_source_config(selected, model_providers, eff_env)
+        except ConfigError as exc:
+            raise ValueError(str(exc)) from exc
+    payload = {
         "schema_version": SEARCH_SOURCES_SCHEMA_VERSION,
         "enabled": enabled,
         "default_source_id": default_id,
         "sources": normalized,
     }
 
+    if (
+        len(json.dumps(payload, ensure_ascii=False, indent=2).encode("utf8"))
+        > MAX_SEARCH_STORE_BYTES
+    ):
+        raise ValueError("网页搜索配置超过大小上限")
+    return payload
+
 
 def check_model_provider_references(
     new_providers: Sequence[ProviderConfig],
     search_sources_store: Mapping[str, Any] | None,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> None:
-    """删除模型来源前校验是否被启用中/默认的搜索来源引用。"""
+    """Block provider deletions/endpoint, scheme or protocol changes before writes."""
     if not isinstance(search_sources_store, Mapping):
         return
-    if not search_sources_store.get("enabled"):
-        return
-    default_id = str(search_sources_store.get("default_source_id") or "").strip()
-    if not default_id:
-        return
-    provider_ids = {p.id for p in new_providers}
-    for src in search_sources_store.get("sources") or ():
-        if not isinstance(src, Mapping) or src.get("id") != default_id:
+    active = search_sources_store.get("enabled") is True
+    default_id = search_sources_store.get("default_source_id")
+    for row in search_sources_store.get("sources") or ():
+        if not isinstance(row, Mapping) or not row.get("provider_ref"):
             continue
-        ref = str(src.get("provider_ref") or "").strip()
-        if ref and ref not in provider_ids:
-            raise ValueError(
-                f"模型来源 {ref!r} 正被默认搜索来源「{src.get('name', default_id)}」引用，"
-                "请先切换或解绑搜索来源后再删除"
+        try:
+            resolve_search_provider_reference(
+                str(row.get("protocol") or ""),
+                str(row["provider_ref"]),
+                str(row.get("endpoint") or ""),
+                new_providers,
+                os.environ if env is None else env,
+                fetch_base_url=str(row.get("fetch_base_url") or ""),
+                require_key=bool(active and row.get("id") == default_id),
             )
+        except ConfigError as exc:
+            raise ValueError(
+                "模型来源正被默认搜索来源或其他搜索来源引用，请先修正或解绑：" + str(exc)
+            ) from exc
 
 
 def redacted_speech_sources_payload(store: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -544,7 +677,12 @@ def redacted_search_sources_payload(
     """返回脱敏后的搜索来源前端展示结构，并标注外部覆盖来源。"""
     data = store if isinstance(store, Mapping) else {}
     override_source = ""
-    if env and any(k.startswith("XSGENT_WEB_SEARCH_") and env.get(k, "").strip() for k in env):
+    eff_env = os.environ if env is None else env
+    if any(
+        (k.startswith("XSGENT_WEB_SEARCH_") or k == "DEEPSEEK_SEARCH_BASE_URL")
+        and eff_env.get(k, "").strip()
+        for k in eff_env
+    ):
         override_source = "env"
     if not override_source and has_web_search_config_toml(cfg_path):
         override_source = "config.toml"
@@ -567,6 +705,7 @@ def redacted_search_sources_payload(
                 "apiKeyName": str(item.get("api_key_name") or ""),
                 "hasKey": bool(secret),
                 "apiKeyPreview": secret_preview(secret) if secret else "",
+                **{camel: item[key] for key, camel in _SEARCH_TUNING_CAMEL.items() if key in item},
             }
         )
     return {
@@ -709,16 +848,7 @@ async def test_speech_source(
     )
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """拒绝跟随任何 HTTP 重定向，防止密钥转发到第三方主机。"""
-
-    def redirect_request(
-        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
-    ) -> Any:
-        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
-
-
-def _default_http_request(
+async def _request_search_sample(
     method: str,
     url: str,
     *,
@@ -726,15 +856,63 @@ def _default_http_request(
     body: bytes | None,
     timeout: float,
 ) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    """Cancellable single real probe, no redirects, total deadline and response byte cap."""
+    import httpx2
+
+    async with asyncio.timeout(timeout):
+        async with (
+            httpx2.AsyncClient(
+                follow_redirects=False,
+                timeout=httpx2.Timeout(timeout),
+            ) as client,
+            client.stream(method, url, headers=dict(headers), content=body) as response,
+        ):
+            status = response.status_code
+            if not 200 <= status < 300:
+                return status, b""
+            content = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(content) + len(chunk) > _MAX_TEST_RESPONSE_BYTES:
+                    raise ValueError("上游响应体超出测试大小上限")
+                content.extend(chunk)
+            return status, bytes(content)
+
+
+async def _request_injected(
+    requester: Callable[..., tuple[int, bytes]],
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    body: bytes | None,
+    timeout: float,
+) -> tuple[int, bytes]:
+    # Only the synchronous dependency-injection seam needs a thread; wait for it to
+    # settle before releasing a caller's concurrency guard on cancellation.
+    task = asyncio.create_task(
+        asyncio.to_thread(
+            requester,
+            method,
+            url,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+        )
+    )
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = int(getattr(resp, "status", 200))
-            raw = resp.read(_MAX_TEST_RESPONSE_BYTES + 1)
-            return status, raw
-    except urllib.error.HTTPError as exc:
-        return int(exc.code), b""
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.shield(task)
+        raise
+
+
+def _safe_sample_text(value: str, secret: str, *, limit: int = 160) -> str:
+    cleaned = " ".join(value.split())
+    if secret:
+        decoded = urllib.parse.unquote_plus(cleaned)
+        if secret.casefold() in decoded.casefold() or secret.casefold() in cleaned.casefold():
+            return "[已脱敏]"
+    return cleaned[:limit]
 
 
 async def test_search_source(
@@ -743,264 +921,120 @@ async def test_search_source(
     *,
     model_providers: Sequence[ProviderConfig] = (),
     http_requester: Callable[..., tuple[int, bytes]] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> SourceTestResult:
-    """用未保存的搜索草稿发起一次有界公开词测试，不落盘、不转发重定向密钥。"""
-    existing_map = {
-        str(s.get("id")): s
-        for s in ((existing_store or {}).get("sources") or ())
-        if isinstance(s, Mapping) and s.get("id")
-    }
-    source_id = str(draft.get("id") or "").strip()
-    protocol = str(draft.get("protocol") or "").strip().lower()
-    if protocol not in SEARCH_PROTOCOLS:
-        return SourceTestResult(
-            ok=False,
-            kind="search",
-            mode="query",
-            target_host="",
-            billed=False,
-            error_kind="protocol",
-            message=f"不支持的搜索协议：{protocol}",
-        )
-    try:
-        endpoint, host = _normalize_endpoint(
-            str(draft.get("endpoint") or ""), protocol=protocol, kind="search"
-        )
-    except ValueError as exc:
-        return SourceTestResult(
-            ok=False,
-            kind="search",
-            mode="query",
-            target_host="",
-            billed=False,
-            error_kind="protocol",
-            message=str(exc),
-        )
+    """Probe the same actual request/parser as runtime; credentials are never echoed."""
+    import httpx2
 
-    provider_ref = str(_pick(draft, "providerRef", "provider_ref", default="") or "").strip()
-    secret = ""
-    if provider_ref:
-        matched = next((p for p in model_providers if p.id == provider_ref), None)
-        if matched is None:
-            return SourceTestResult(
-                ok=False,
-                kind="search",
-                mode="query",
-                target_host=host,
-                billed=False,
-                error_kind="auth",
-                message=f"引用的模型来源不存在：{provider_ref}",
-            )
-        secret = matched.api_key.get_secret_value().strip() if matched.api_key is not None else ""
-        if not str(draft.get("endpoint") or "").strip():
-            endpoint = matched.base_url.rstrip("/")
-            host = (urlsplit(endpoint).hostname or "").lower()
-    else:
-        try:
-            secret = _resolve_secret(
-                incoming_key=str(_pick(draft, "apiKey", "api_key", default="") or ""),
-                clear_key=bool(_pick(draft, "clearApiKey", "clear_api_key", default=False)),
-                existing=existing_map.get(source_id),
-                new_protocol=protocol,
-                new_host=host,
-                label="搜索草稿",
-            )
-        except ValueError as exc:
-            return SourceTestResult(
-                ok=False,
-                kind="search",
-                mode="query",
-                target_host=host,
-                billed=False,
-                error_kind="auth",
-                message=str(exc),
-            )
+    from xsgent.agent.tools import ToolError
+    from xsgent.agent.web_search import build_search_request, parse_search_response
 
-    if protocol != "searxng" and not secret:
-        return SourceTestResult(
-            ok=False,
-            kind="search",
-            mode="query",
-            target_host=host,
-            billed=False,
-            error_kind="missing_key",
-            message="该搜索协议需要 API Key",
-        )
-
-    billed = protocol != "searxng"
-    method = "GET"
-    url = endpoint
-    headers: dict[str, str] = {"Accept": "application/json"}
-    body_bytes: bytes | None = None
-
-    if protocol == "tavily":
-        method = "POST"
-        headers["Content-Type"] = "application/json"
-        body_bytes = json.dumps(
-            {"api_key": secret, "query": _DEFAULT_TEST_QUERY, "max_results": 1}
-        ).encode("utf-8")
-    elif protocol == "brave":
-        qs = urllib.parse.urlencode({"q": _DEFAULT_TEST_QUERY, "count": 1})
-        url = f"{endpoint}?{qs}"
-        headers["X-Subscription-Token"] = secret
-    elif protocol == "serper":
-        method = "POST"
-        headers["Content-Type"] = "application/json"
-        headers["X-API-KEY"] = secret
-        body_bytes = json.dumps({"q": _DEFAULT_TEST_QUERY, "num": 1}).encode("utf-8")
-    elif protocol == "searxng":
-        qs = urllib.parse.urlencode({"q": _DEFAULT_TEST_QUERY, "format": "json"})
-        url = f"{endpoint.rstrip('/')}/search?{qs}"
-        if secret:
-            headers["Authorization"] = f"Bearer {secret}"
-    else:
-        url = f"{endpoint.rstrip('/')}/models"
-        headers["Authorization"] = f"Bearer {secret}"
-
-    requester = http_requester or _default_http_request
-    try:
-        status_code, content = await asyncio.to_thread(
-            requester,
-            method,
-            url,
-            headers=headers,
-            body=body_bytes,
-            timeout=_TEST_TIMEOUT_SECONDS,
-        )
-    except TimeoutError:
-        return SourceTestResult(
-            ok=False,
-            kind="search",
-            mode="query",
-            target_host=host,
-            billed=billed,
-            error_kind="network",
-            query=_DEFAULT_TEST_QUERY,
-            message="搜索测试请求超时",
-        )
-    except OSError as exc:
-        return SourceTestResult(
-            ok=False,
-            kind="search",
-            mode="query",
-            target_host=host,
-            billed=billed,
-            error_kind="network",
-            query=_DEFAULT_TEST_QUERY,
-            message=f"搜索测试网络失败：{type(exc).__name__}",
-        )
-
-    if 300 <= status_code < 400:
-        return SourceTestResult(
-            ok=False,
-            kind="search",
-            mode="query",
-            target_host=host,
-            billed=billed,
-            error_kind="protocol",
-            query=_DEFAULT_TEST_QUERY,
-            message=f"目标返回重定向（HTTP {status_code}），为防止密钥泄露已拒绝跟随",
-        )
-    if status_code in (401, 403):
-        return SourceTestResult(
-            ok=False,
-            kind="search",
-            mode="query",
-            target_host=host,
-            billed=billed,
-            error_kind="auth",
-            query=_DEFAULT_TEST_QUERY,
-            message=f"鉴权失败（HTTP {status_code}）",
-        )
-    if status_code == 429:
-        return SourceTestResult(
-            ok=False,
-            kind="search",
-            mode="query",
-            target_host=host,
-            billed=billed,
-            error_kind="rate_limit",
-            query=_DEFAULT_TEST_QUERY,
-            message="触发上游限流（HTTP 429）",
-        )
-    if status_code >= 400:
-        return SourceTestResult(
-            ok=False,
-            kind="search",
-            mode="query",
-            target_host=host,
-            billed=billed,
-            error_kind="protocol",
-            query=_DEFAULT_TEST_QUERY,
-            message=f"上游返回异常状态码 HTTP {status_code}",
-        )
-    if len(content) > _MAX_TEST_RESPONSE_BYTES:
-        return SourceTestResult(
-            ok=False,
-            kind="search",
-            mode="query",
-            target_host=host,
-            billed=billed,
-            error_kind="protocol",
-            query=_DEFAULT_TEST_QUERY,
-            message="上游响应体超出测试大小上限",
-        )
-
-    try:
-        body = json.loads(content.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return SourceTestResult(
-            ok=False,
-            kind="search",
-            mode="query",
-            target_host=host,
-            billed=billed,
-            error_kind="protocol",
-            query=_DEFAULT_TEST_QUERY,
-            message="上游响应不是有效 JSON",
-        )
-
-    title, domain, empty = _extract_search_sample(protocol, body)
-    return SourceTestResult(
-        ok=True,
-        kind="search",
-        mode="query",
-        target_host=host,
-        billed=billed,
-        query=_DEFAULT_TEST_QUERY,
-        title=title,
-        domain=domain,
-        empty_result=empty,
-        message="测试通过（返回空结果，鉴权正常）"
-        if empty
-        else f"测试通过：{title or host}（{domain or host}）",
+    source_id = str(draft.get("id") or "")
+    old = next(
+        (
+            row
+            for row in (existing_store or {}).get("sources") or ()
+            if isinstance(row, Mapping) and row.get("id") == source_id
+        ),
+        None,
     )
+    eff_env = os.environ if env is None else env
+    try:
+        row = _build_search_source(
+            draft,
+            old,
+            model_providers,
+            eff_env,
+            require_key=True,
+            probe=True,
+        )
+        config = resolve_search_source_config(row, model_providers, eff_env)
+        request = build_search_request(config, _DEFAULT_TEST_QUERY, 1)
+        host = search_origin(config.base_url)[1]
+    except (ConfigError, ValueError, ToolError):
+        return SourceTestResult(
+            ok=False,
+            kind="search",
+            mode="query",
+            target_host="",
+            billed=False,
+            error_kind="auth",
+            message="搜索草稿的协议、地址或认证引用非法，请核对来源设置",
+        )
 
+    secret = config.api_key.get_secret_value() if config.api_key is not None else ""
+    billed = config.provider != "searxng"
+    headers = {"Accept": "application/json", "User-Agent": "xsgent/0.1", **request.headers}
+    body = None
+    if request.json_body is not None:
+        headers.setdefault("Content-Type", "application/json")
+        body = json.dumps(request.json_body, ensure_ascii=False).encode("utf8")
 
-def _extract_search_sample(protocol: str, body: Any) -> tuple[str, str, bool]:
-    if not isinstance(body, Mapping):
-        return "", "", True
-    items: list[Any] = []
-    if protocol == "tavily" or protocol == "searxng":
-        items = list(body.get("results") or [])
-    elif protocol == "brave":
-        web = body.get("web")
-        if isinstance(web, Mapping):
-            items = list(web.get("results") or [])
-    elif protocol == "serper":
-        items = list(body.get("organic") or [])
-    else:
-        data = body.get("data")
-        if isinstance(data, list) and data:
-            first_model = data[0]
-            mid = str(first_model.get("id") or "") if isinstance(first_model, Mapping) else ""
-            return mid or "models", "api.deepseek.com", False
-        return "", "", True
+    def result(
+        ok: bool,
+        message: str,
+        *,
+        error: str = "",
+        title: str = "",
+        domain: str = "",
+        empty: bool = False,
+    ) -> SourceTestResult:
+        return SourceTestResult(
+            ok=ok,
+            kind="search",
+            mode="query",
+            target_host=_safe_sample_text(host, secret),
+            billed=billed,
+            query=_DEFAULT_TEST_QUERY,
+            message=message,
+            error_kind=error,
+            title=title,
+            domain=domain,
+            empty_result=empty,
+        )
 
-    if not items or not isinstance(items[0], Mapping):
-        return "", "", True
-    first = items[0]
-    title = str(first.get("title") or "").strip()
-    url = str(first.get("url") or first.get("link") or "").strip()
-    domain = (urlsplit(url).hostname or "").lower() if url else ""
-    return title, domain, False
+    try:
+        kwargs = {
+            "headers": headers,
+            "body": body,
+            "timeout": min(_TEST_TIMEOUT_SECONDS, config.timeout_seconds),
+        }
+        if http_requester is not None:
+            status, content = await _request_injected(
+                http_requester,
+                request.method,
+                request.url,
+                **kwargs,
+            )
+        else:
+            status, content = await _request_search_sample(
+                request.method,
+                request.url,
+                **kwargs,
+            )
+    except (TimeoutError, httpx2.TimeoutException):
+        return result(False, "搜索测试请求超时", error="network")
+    except (OSError, httpx2.HTTPError):
+        return result(False, "搜索测试网络失败", error="network")
+    except ValueError:
+        return result(False, "搜索测试响应体或协议非法", error="protocol")
+    if not 200 <= status < 300:
+        if status in (401, 403):
+            return result(False, f"鉴权失败（HTTP {status}）", error="auth")
+        if status == 429:
+            return result(False, "触发上游限流（HTTP 429）", error="rate_limit")
+        if 300 <= status < 400:
+            return result(False, f"拒绝跟随重定向（HTTP {status}）", error="protocol")
+        return result(False, f"上游返回异常状态码 HTTP {status}", error="protocol")
+    if len(content) > _MAX_TEST_RESPONSE_BYTES:
+        return result(False, "上游响应体超出测试大小上限", error="protocol")
+    try:
+        hits = parse_search_response(config, status, content, endpoint=request.url, limit=1)
+    except (ToolError, ValueError):
+        return result(False, "上游未返回有效的搜索协议结果", error="protocol")
+    if not hits:
+        return result(True, "测试通过（协议返回空结果）", empty=True)
+    hit = hits[0]
+    title = _safe_sample_text(hit.title, secret)
+    domain = _safe_sample_text(urlsplit(hit.url).hostname or "", secret)
+    return result(True, "测试通过，收到有效搜索结果", title=title, domain=domain)

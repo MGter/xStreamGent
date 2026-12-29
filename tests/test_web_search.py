@@ -196,9 +196,7 @@ def test_web_search_validation_errors(tmp_path: Path) -> None:
     for extra, message in cases:
         with pytest.raises(ConfigError, match=message):
             load_settings(env=_base_env(**extra), path=path)
-    unknown = _write_config(
-        tmp_path, 'api_key = "m"\n[web_search]\napi_key = "k"\nfoo = "bar"\n'
-    )
+    unknown = _write_config(tmp_path, 'api_key = "m"\n[web_search]\napi_key = "k"\nfoo = "bar"\n')
     with pytest.raises(ConfigError, match="未知配置项"):
         load_settings(env={}, path=unknown)
 
@@ -273,9 +271,7 @@ def test_search_web_providers_parse_responses(monkeypatch: pytest.MonkeyPatch) -
             ]
         },
         "http://searx.local": {
-            "results": [
-                {"title": "SearX 结果", "url": "https://searx.example", "content": "内容"}
-            ]
+            "results": [{"title": "SearX 结果", "url": "https://searx.example", "content": "内容"}]
         },
     }
     seen: list[dict[str, Any]] = []
@@ -508,9 +504,17 @@ def test_redirect_rejected_and_error_does_not_leak_raw_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """3xx 拒绝跟随；非 2xx 只提取 JSON error 字段，不泄露原始响应体。"""
-    assert web_common._NoRedirect().redirect_request(
-        None, None, 302, "Found", {}, "https://evil.example"  # type: ignore[arg-type]
-    ) is None
+    assert (
+        web_common._NoRedirect().redirect_request(
+            None,
+            None,
+            302,
+            "Found",
+            {},
+            "https://evil.example",  # type: ignore[arg-type]
+        )
+        is None
+    )
 
     monkeypatch.setattr(web_search, "_http_request", lambda url, **kwargs: (302, b"redirect"))
     with pytest.raises(ToolError, match="HTTP 302 重定向"):
@@ -531,8 +535,9 @@ def test_redirect_rejected_and_error_does_not_leak_raw_body(
         "_http_request",
         lambda url, **kwargs: (400, json.dumps({"error": {"message": "bad param"}}).encode()),
     )
-    with pytest.raises(ToolError, match="bad param"):
+    with pytest.raises(ToolError, match="HTTP 400") as upstream_error:
         search_web(_deepseek(), "q")
+    assert "bad param" not in str(upstream_error.value)
 
 
 async def test_rate_limiter_sliding_window() -> None:
@@ -916,9 +921,7 @@ def test_deepseek_official_request_parsing_citations_and_errors(
     assert body["model"] == "deepseek-v4-flash"
     assert body["max_tokens"] == 4096
     assert body["thinking"] == {"type": "disabled"}
-    assert body["tools"] == [
-        {"type": "web_search_20250305", "name": "web_search", "max_uses": 4}
-    ]
+    assert body["tools"] == [{"type": "web_search_20250305", "name": "web_search", "max_uses": 4}]
     assert body["messages"] == [
         {
             "role": "user",

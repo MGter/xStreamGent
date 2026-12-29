@@ -14,7 +14,7 @@ import json
 import os
 import threading
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
@@ -153,9 +153,7 @@ def _parse_deepseek_results(data: dict[str, Any], *, endpoint: str = "") -> list
             summary = raw_summary
         date = item.get("date")
         if date is not None and not isinstance(date, str):
-            raise ToolError(
-                f"DeepSeek 官方接口返回格式不正确：date 必须是字符串或 null{suffix}"
-            )
+            raise ToolError(f"DeepSeek 官方接口返回格式不正确：date 必须是字符串或 null{suffix}")
         chosen_snippet = summary.strip() if summary and summary.strip() else snippet.strip()
         published_at = date.strip() if isinstance(date, str) and date.strip() else None
         hits.append(
@@ -176,25 +174,7 @@ def _search_deepseek_api(
     *,
     ori_question: str | None = None,
 ) -> list[SearchHit]:
-    """DeepSeek Search API: POST {search_base}/search，Bearer 鉴权与严格校验。"""
-    api_key = config.api_key.get_secret_value() if config.api_key is not None else ""
-    endpoint = search_endpoint(config.base_url)
-    payload: dict[str, Any] = {
-        "query": query,
-        "count": max(1, min(limit, 50)),
-        "need_content": False,
-    }
-    if ori_question:
-        payload["ori_question"] = ori_question
-    status, body = _http_request(
-        endpoint,
-        method="POST",
-        headers={"Authorization": f"Bearer {api_key}"},
-        json_body=payload,
-        timeout=config.timeout_seconds,
-    )
-    data = _decode(status, body, endpoint=endpoint)
-    return _parse_deepseek_results(data, endpoint=endpoint)[:limit]
+    return _execute_search_request(config, query, limit, ori_question=ori_question)
 
 
 def _parse_deepseek_official_response(
@@ -237,16 +217,16 @@ def _parse_deepseek_official_response(
     for block in content:
         if not isinstance(block, dict) or block.get("type") != "web_search_tool_result":
             continue
-        found_tool_result = True
         items = block.get("content")
         if not isinstance(items, list):
-            continue
+            raise ToolError("DeepSeek 原生搜索响应的工具结果必须为数组")
+        found_tool_result = True
         for item in items:
             if not isinstance(item, dict) or item.get("type") != "web_search_result":
-                continue
+                raise ToolError("DeepSeek 原生搜索响应含无效或错误结果")
             raw_url = item.get("url")
             if not isinstance(raw_url, str) or not raw_url.strip():
-                continue
+                raise ToolError("DeepSeek 原生搜索响应含无效链接")
             url = raw_url.strip()
             dedup_key = url_key(url)
             if dedup_key in seen_keys:
@@ -275,50 +255,214 @@ def _parse_deepseek_official_response(
     return hits
 
 
-def _search_deepseek_official(config: WebSearchConfig, query: str, limit: int) -> list[SearchHit]:
-    """DeepSeek native Messages 搜索（web_search_20250305）；不带 ori_question、不经限速。"""
+@dataclass(frozen=True)
+class SearchRequest:
+    method: str
+    url: str
+    headers: dict[str, str]
+    json_body: dict[str, Any] | None = None
+
+
+def build_search_request(
+    config: WebSearchConfig,
+    query: str,
+    limit: int,
+    *,
+    ori_question: str | None = None,
+) -> SearchRequest:
+    """Build the actual provider request used by both runtime and source probes."""
+    provider = config.provider
     api_key = config.api_key.get_secret_value() if config.api_key is not None else ""
-    endpoint = messages_endpoint(config.base_url)
-    model = (config.model or "").strip() or DEFAULT_WEB_SEARCH_MODEL
-    payload: dict[str, Any] = {
-        "model": model,
-        "max_tokens": config.max_tokens,
-        "messages": [
+    from xsgent.config import ConfigError, normalize_web_search_base
+
+    try:
+        base = normalize_web_search_base(provider, config.base_url)
+    except ConfigError as exc:
+        raise ToolError(str(exc)) from exc
+    if provider == "deepseek":
+        payload: dict[str, Any] = {
+            "query": query,
+            "count": max(1, min(limit, 50)),
+            "need_content": False,
+        }
+        if ori_question:
+            payload["ori_question"] = ori_question
+        return SearchRequest(
+            "POST", search_endpoint(base), {"Authorization": f"Bearer {api_key}"}, payload
+        )
+    if provider == "deepseek-official":
+        return SearchRequest(
+            "POST",
+            messages_endpoint(base),
             {
-                "role": "user",
-                "content": [
+                "x-api-key": api_key,
+                "Authorization": f"Bearer {api_key}",
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+                "accept": "application/json",
+            },
+            {
+                "model": (config.model or "").strip() or DEFAULT_WEB_SEARCH_MODEL,
+                "max_tokens": config.max_tokens,
+                "messages": [
                     {
-                        "type": "text",
-                        "text": f"Perform a web search for the query: {query}",
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"Perform a web search for the query: {query}",
+                            }
+                        ],
                     }
                 ],
-            }
-        ],
-        "tools": [
+                "tools": [
+                    {
+                        "type": "web_search_20250305",
+                        "name": "web_search",
+                        "max_uses": config.max_uses,
+                    }
+                ],
+                "thinking": {"type": "disabled"},
+            },
+        )
+    if provider == "tavily":
+        return SearchRequest(
+            "POST",
+            f"{base}/search",
+            {"Authorization": f"Bearer {api_key}"},
             {
-                "type": "web_search_20250305",
-                "name": "web_search",
-                "max_uses": config.max_uses,
-            }
-        ],
-        "thinking": {"type": "disabled"},
-    }
-    headers = {
-        "x-api-key": api_key,
-        "Authorization": f"Bearer {api_key}",
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-        "accept": "application/json",
-    }
+                "api_key": api_key,
+                "query": query,
+                "max_results": limit,
+                "search_depth": "basic",
+                "include_answer": False,
+            },
+        )
+    if provider == "brave":
+        query_string = urllib.parse.urlencode({"q": query, "count": limit})
+        return SearchRequest(
+            "GET",
+            f"{base}/res/v1/web/search?{query_string}",
+            {"X-Subscription-Token": api_key},
+        )
+    if provider == "serper":
+        return SearchRequest(
+            "POST",
+            f"{base}/search",
+            {"X-API-KEY": api_key},
+            {"q": query, "num": limit},
+        )
+    if provider == "searxng":
+        query_string = urllib.parse.urlencode({"q": query, "format": "json"})
+        return SearchRequest("GET", f"{base}/search?{query_string}", {})
+    raise ToolError("不支持的网页搜索提供方")
+
+
+def parse_search_response(
+    config: WebSearchConfig,
+    status: int,
+    body: bytes,
+    *,
+    endpoint: str,
+    limit: int,
+) -> list[SearchHit]:
+    """Parse real search protocol results; 2xx arbitrary JSON is not an empty result."""
+    provider = config.provider
+    # Never echo query strings or upstream response details from failures.
+    endpoint = endpoint.partition("?")[0]
+    if not 200 <= status < 300:
+        _decode(status, b"", endpoint=endpoint)
+        raise ToolError("搜索接口返回非成功状态")
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ToolError("搜索接口响应不是有效 UTF-8 JSON") from exc
+    data = _decode(status, body, endpoint=endpoint)
+    if data.get("error") is not None or data.get("errors"):
+        raise ToolError("搜索接口返回错误对象")
+    if provider == "deepseek":
+        hits = _parse_deepseek_results(data, endpoint=endpoint)
+    elif provider == "deepseek-official":
+        hits = _parse_deepseek_official_response(data, endpoint=endpoint)
+    else:
+        if provider == "brave":
+            web = data.get("web")
+            items = web.get("results") if isinstance(web, dict) else None
+            title_key, url_key, snippet_key = "title", "url", "description"
+        elif provider == "serper":
+            items = data.get("organic")
+            title_key, url_key, snippet_key = "title", "link", "snippet"
+        elif provider in ("tavily", "searxng"):
+            items = data.get("results")
+            title_key, url_key, snippet_key = "title", "url", "content"
+        else:
+            raise ToolError("不支持的网页搜索提供方")
+        if not isinstance(items, list):
+            raise ToolError("搜索接口响应缺少协议结果数组")
+        hits = _as_hits(items, title_key=title_key, url_key=url_key, snippet_key=snippet_key)
+        if items and not hits:
+            raise ToolError("搜索接口返回无效结果项")
+    for hit in hits:
+        try:
+            parsed = urllib.parse.urlsplit(hit.url)
+            valid = (
+                parsed.scheme in ("http", "https")
+                and bool(parsed.hostname)
+                and parsed.username is None
+                and parsed.password is None
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ToolError("搜索接口返回无效 HTTP(S) 链接")
+    return hits[:limit]
+
+
+def _execute_search_request(
+    config: WebSearchConfig,
+    query: str,
+    limit: int,
+    *,
+    ori_question: str | None = None,
+) -> list[SearchHit]:
+    request = build_search_request(config, query, limit, ori_question=ori_question)
     status, body = _http_request(
-        endpoint,
-        method="POST",
-        headers=headers,
-        json_body=payload,
+        request.url,
+        method=request.method,
+        headers=request.headers,
+        json_body=request.json_body,
         timeout=config.timeout_seconds,
     )
-    data = _decode(status, body, endpoint=endpoint)
-    return _parse_deepseek_official_response(data, endpoint=endpoint)[:limit]
+    hits = parse_search_response(config, status, body, endpoint=request.url, limit=limit)
+    secret = config.api_key.get_secret_value() if config.api_key is not None else ""
+    if not secret:
+        return hits
+
+    def contains_credential(value: str) -> bool:
+        return (
+            secret.casefold() in value.casefold()
+            or secret.casefold() in urllib.parse.unquote_plus(value).casefold()
+        )
+
+    cleaned = [
+        replace(
+            hit,
+            title="[已脱敏]" if contains_credential(hit.title) else hit.title,
+            snippet="[已脱敏]" if contains_credential(hit.snippet) else hit.snippet,
+            published_at="[已脱敏]"
+            if hit.published_at and contains_credential(hit.published_at)
+            else hit.published_at,
+        )
+        for hit in hits
+        if not contains_credential(hit.url)
+    ]
+    if hits and not cleaned:
+        raise ToolError("搜索响应含敏感链接，拒绝显示")
+    return cleaned
+
+
+def _search_deepseek_official(config: WebSearchConfig, query: str, limit: int) -> list[SearchHit]:
+    return _execute_search_request(config, query, limit)
 
 
 def _search_deepseek(config: WebSearchConfig, query: str, limit: int) -> list[SearchHit]:
@@ -326,69 +470,19 @@ def _search_deepseek(config: WebSearchConfig, query: str, limit: int) -> list[Se
 
 
 def _search_tavily(config: WebSearchConfig, query: str, limit: int) -> list[SearchHit]:
-    api_key = config.api_key.get_secret_value() if config.api_key is not None else ""
-    endpoint = f"{config.base_url}/search"
-    status, body = _http_request(
-        endpoint,
-        method="POST",
-        headers={"Authorization": f"Bearer {api_key}"},
-        json_body={
-            "api_key": api_key,
-            "query": query,
-            "max_results": limit,
-            "search_depth": "basic",
-            "include_answer": False,
-        },
-        timeout=config.timeout_seconds,
-    )
-    data = _decode(status, body, endpoint=endpoint)
-    return _as_hits(data.get("results"), title_key="title", url_key="url", snippet_key="content")[
-        :limit
-    ]
+    return _execute_search_request(config, query, limit)
 
 
 def _search_brave(config: WebSearchConfig, query: str, limit: int) -> list[SearchHit]:
-    api_key = config.api_key.get_secret_value() if config.api_key is not None else ""
-    query_string = urllib.parse.urlencode({"q": query, "count": limit})
-    endpoint = f"{config.base_url}/res/v1/web/search"
-    status, body = _http_request(
-        f"{endpoint}?{query_string}",
-        headers={"X-Subscription-Token": api_key},
-        timeout=config.timeout_seconds,
-    )
-    data = _decode(status, body, endpoint=endpoint)
-    web = data.get("web")
-    items = web.get("results") if isinstance(web, dict) else None
-    return _as_hits(items, title_key="title", url_key="url", snippet_key="description")[:limit]
+    return _execute_search_request(config, query, limit)
 
 
 def _search_serper(config: WebSearchConfig, query: str, limit: int) -> list[SearchHit]:
-    api_key = config.api_key.get_secret_value() if config.api_key is not None else ""
-    endpoint = f"{config.base_url}/search"
-    status, body = _http_request(
-        endpoint,
-        method="POST",
-        headers={"X-API-KEY": api_key},
-        json_body={"q": query, "num": limit},
-        timeout=config.timeout_seconds,
-    )
-    data = _decode(status, body, endpoint=endpoint)
-    return _as_hits(data.get("organic"), title_key="title", url_key="link", snippet_key="snippet")[
-        :limit
-    ]
+    return _execute_search_request(config, query, limit)
 
 
 def _search_searxng(config: WebSearchConfig, query: str, limit: int) -> list[SearchHit]:
-    query_string = urllib.parse.urlencode({"q": query, "format": "json"})
-    endpoint = f"{config.base_url}/search"
-    status, body = _http_request(
-        f"{endpoint}?{query_string}",
-        timeout=config.timeout_seconds,
-    )
-    data = _decode(status, body, endpoint=endpoint)
-    return _as_hits(data.get("results"), title_key="title", url_key="url", snippet_key="content")[
-        :limit
-    ]
+    return _execute_search_request(config, query, limit)
 
 
 _SEARCHERS = {
@@ -588,8 +682,7 @@ def register_web_search_tool(registry: ToolRegistry, config: WebSearchConfig | N
         # 网络与磁盘操作不持锁。按完成顺序原子更新去重集合与预算。
         runtime = context.web_digest if isinstance(context.web_digest, WebDigestRuntime) else None
         raw_hits_len = sum(
-            len(h.title) + len(h.url) + len(h.snippet) + len(h.published_at or "")
-            for h in all_hits
+            len(h.title) + len(h.url) + len(h.snippet) + len(h.published_at or "") for h in all_hits
         )
         digested = None
         if (
@@ -650,9 +743,7 @@ def register_web_search_tool(registry: ToolRegistry, config: WebSearchConfig | N
         )
 
     async def handler(args: WebSearchArgs, context: ToolContext) -> str:
-        queries = normalize_queries(
-            args.query, args.queries, max_queries=config.search_max_queries
-        )
+        queries = normalize_queries(args.query, args.queries, max_queries=config.search_max_queries)
         limit = _effective_limit(config, args.max_results)
         ori_question = (
             bounded_question(context.user_prompt)

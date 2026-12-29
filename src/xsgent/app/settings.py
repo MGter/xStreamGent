@@ -31,6 +31,7 @@ from xsgent.app.settings_cas import (
 )
 from xsgent.app.sources import (
     check_model_provider_references,
+    redacted_search_sources_payload,
     validate_search_sources,
     validate_speech_sources,
 )
@@ -76,7 +77,9 @@ from xsgent.config import (
     Settings,
     WebSearchConfig,
     config_path,
+    default_provider,
     has_web_search_config_toml,
+    has_web_search_sources_store,
     load_settings,
     load_speech_sources_store,
     load_web_search_sources_store,
@@ -85,11 +88,14 @@ from xsgent.config import (
     normalize_display_name,
     normalize_model_name,
     normalize_reasoning_effort,
+    normalize_web_search_base,
+    project_web_search_sources_store,
     read_web_search_toml,
     resolve_web_search_config,
     save_speech_sources_store,
     save_web_search_sources_store,
     save_web_search_store,
+    search_origin,
     secret_preview,
 )
 from xsgent.extensions import features as feat
@@ -373,7 +379,9 @@ def _ws_key_source(
 ) -> str:
     if any(env.get(name, "").strip() for name in WEB_SEARCH_API_KEY_ENV):
         return "env"
-    if any(env.get(name, "").strip() for name in _WEB_SEARCH_PROVIDER_KEY_ENVS.get(provider, ())):
+    if not store_cfg.get("_v2_source") and any(
+        env.get(name, "").strip() for name in _WEB_SEARCH_PROVIDER_KEY_ENVS.get(provider, ())
+    ):
         return "env"
     if toml_cfg is not None:
         raw_key = toml_cfg.get("api_key")
@@ -407,7 +415,14 @@ def web_search_settings_payload(
     locked = toml_cfg is not None
     store_cfg = load_web_search_store()
     ws = settings.web_search
-    env_configured = _ws_env_has_config(eff_env)
+    env_configured = (
+        any(
+            (name.startswith("XSGENT_WEB_SEARCH_") or name == "DEEPSEEK_SEARCH_BASE_URL")
+            and eff_env.get(name, "").strip()
+            for name in eff_env
+        )
+        if store_cfg.get("_v2_source") and not locked else _ws_env_has_config(eff_env)
+    )
 
     raw_source: Mapping[str, object] = toml_cfg if toml_cfg is not None else store_cfg
     raw_enabled = raw_source.get("enabled") if isinstance(raw_source, Mapping) else None
@@ -625,6 +640,7 @@ def _validate_web_search_update(
     providers: Sequence[ProviderConfig],
     default_api_key: str,
     default_base_url: str,
+    default_api: str = "openai-chat",
     env: Mapping[str, str],
     path: Path,
 ) -> tuple[dict[str, object], WebSearchConfig | None]:
@@ -782,6 +798,24 @@ def _validate_web_search_update(
         store[snake] = _ws_bool(raw_flag, label)
 
     try:
+        if existing_store.get("api_key") and not new_key and not clear_key and enabled is not False:
+            old_protocol = str(existing_store.get("provider") or DEFAULT_WEB_SEARCH_PROVIDER)
+            old_base = normalize_web_search_base(
+                old_protocol, str(existing_store.get("base_url") or "")
+            )
+            new_base = normalize_web_search_base(
+                provider_effective, str(store.get("base_url") or "")
+            )
+            if (
+                search_origin(old_base) != search_origin(new_base)
+                or search_origin(str(existing_store.get("fetch_base_url") or old_base))
+                != search_origin(str(store.get("fetch_base_url") or new_base))
+                or (
+                    old_protocol != provider_effective
+                    and not {old_protocol, provider_effective} <= {"deepseek", "deepseek-official"}
+                )
+            ):
+                raise ValueError("网页搜索协议或目标 origin 已变更，禁止沿用原密钥")
         effective = resolve_web_search_config(
             env=env,
             path=path,
@@ -789,6 +823,7 @@ def _validate_web_search_update(
             providers=providers,
             default_api_key=default_api_key,
             default_base_url=default_base_url,
+            default_api=default_api,
         )
     except ConfigError as exc:
         raise ValueError(str(exc)) from exc
@@ -803,20 +838,68 @@ def fresh_settings(base: Settings) -> tuple[Settings, Settings]:
         except ConfigError as exc:
             raise ValueError("无法读取最新配置文件，请修正配置后重试") from exc
     current = persona.with_saved_identity(load_tui_settings(base))
-    if config_path().exists() or load_web_search_store():
+    try:
+        stored_search = load_web_search_store()
+    except ConfigError:
+        stored_search = {"enabled": False}
+    if config_path().exists() or stored_search:
         try:
             ws = resolve_web_search_config(
                 env=os.environ,
                 path=config_path(),
-                store_cfg=load_web_search_store(),
+                store_cfg=stored_search,
                 providers=current.providers,
                 default_api_key=current.api_key.get_secret_value(),
                 default_base_url=current.base_url,
+                default_api=current.api,
             )
         except ConfigError:
             ws = None
         current = current.model_copy(update={"web_search": ws})
     return base, current
+
+
+def _search_sources_unchanged(raw: Any, existing: Mapping[str, Any]) -> bool:
+    """Old clients may echo the read-only current list alongside the flat form."""
+    if raw is _SENTINEL or raw is None:
+        return True
+    if not isinstance(raw, Mapping):
+        return False
+    current = redacted_search_sources_payload(existing)
+    version = raw.get("schemaVersion", raw.get("schema_version", 2))
+    if type(version) is not int or version != 2:
+        return False
+    if (
+        type(raw.get("enabled")) is not bool
+        or raw.get("enabled") != current["enabled"]
+        or raw.get("defaultSourceId", raw.get("default_source_id")) != current["defaultSourceId"]
+    ):
+        return False
+    rows = raw.get("sources")
+    if not isinstance(rows, list) or len(rows) != len(current["sources"]):
+        return False
+    for incoming, old in zip(rows, current["sources"], strict=True):
+        if not isinstance(incoming, Mapping) or incoming.get("id") != old["id"] or (
+            incoming.get("protocol") != old["protocol"]
+        ):
+            return False
+        if (
+            incoming.get("apiKey")
+            or incoming.get("api_key")
+            or incoming.get("clearApiKey")
+            or incoming.get("clear_api_key")
+        ):
+            return False
+        # Do not confuse an omission of a hidden tuning field with changing its value.
+        if any(
+            key not in ("hasKey", "apiKeyPreview") and key in incoming and incoming[key] != val
+            for key, val in old.items()
+        ):
+            return False
+        # Newly supplied tuning fields not in old payload also constitute an edit.
+        if set(incoming) - set(old) - {"apiKey", "clearApiKey"}:
+            return False
+    return True
 
 
 def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], SettingsSaveResult]:
@@ -985,6 +1068,20 @@ def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], Setting
     effective_providers = (
         merge_providers(fixed_providers, managed) if managed is not None else current.providers
     )
+    try:
+        v2_search_on_disk = has_web_search_sources_store()
+        existing_search_sources = load_web_search_sources_store()
+        old_ws_store = load_web_search_store()
+    except ConfigError as exc:
+        raise ValueError(str(exc)) from exc
+    search_sources_changed = not _search_sources_unchanged(
+        request.search_sources, existing_search_sources
+    )
+    default_api = str(choices.get("api", settings.api))
+    model_refs = (
+        default_provider(settings.model_copy(update=credentials | {"api": default_api})),
+        *effective_providers,
+    )
     validated_ws_store: dict[str, object] | None = None
     recomputed_ws: WebSearchConfig | None = current.web_search
     ws_updated = False
@@ -1021,35 +1118,46 @@ def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], Setting
                 incoming_fields[k] != current_fields.get(k) for k in incoming_fields
             )
             if ws_changed:
-                existing_ws_store = load_web_search_store()
+                if v2_search_on_disk or search_sources_changed:
+                    raise ValueError("网页搜索已迁移到多来源，请使用来源设置保存")
                 validated_ws_store, recomputed_ws = _validate_web_search_update(
                     request.web_search,
-                    existing_store=existing_ws_store,
+                    existing_store=old_ws_store,
                     providers=effective_providers,
                     default_api_key=credentials["api_key"].get_secret_value(),
                     default_base_url=settings.base_url,
+                    default_api=default_api,
                     env=eff_env,
                     path=cfg_path,
                 )
                 ws_updated = True
     if (
         not ws_updated
-        and not has_web_search_config_toml(cfg_path)
-        and (managed is not None or api_key is not None)
+        and (
+            managed is not None
+            or api_key is not None
+            or settings.base_url != current.base_url
+            or default_api != current.api
+        )
+        and not search_sources_changed
     ):
         try:
             recomputed_ws = resolve_web_search_config(
                 env=eff_env,
                 path=cfg_path,
-                store_cfg=load_web_search_store(),
+                store_cfg=old_ws_store,
                 providers=effective_providers,
                 default_api_key=credentials["api_key"].get_secret_value(),
                 default_base_url=settings.base_url,
+                default_api=default_api,
             )
-            ws_updated = True
-        except ConfigError:
-            # 仅顺带更新模型来源时，若旧网页搜索配置暂缺密钥则不阻断主流程
-            pass
+        except ConfigError as exc:
+            if v2_search_on_disk:
+                raise ValueError(str(exc)) from exc
+            # A legacy unavailable source may be disabled by an unrelated model update;
+            # never retain the previous route or cached model credential.
+            recomputed_ws = None
+        ws_updated = True
 
     if ws_updated:
         choices["web_search"] = recomputed_ws
@@ -1063,18 +1171,32 @@ def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], Setting
             load_speech_sources_store(),
         )
 
-    existing_search_sources = load_web_search_sources_store()
     validated_search_sources: dict[str, Any] | None = None
-    if request.search_sources is not _SENTINEL and request.search_sources is not None:
+    if search_sources_changed:
         candidate_search_sources = validate_search_sources(
             request.search_sources,
             existing_search_sources,
-            model_providers=effective_providers,
+            model_providers=model_refs,
+            env=eff_env,
         )
-        if candidate_search_sources != existing_search_sources:
+        # Resolve the complete in-memory candidate BEFORE commit, including external overrides.
+        try:
+            recomputed_from_sources = resolve_web_search_config(
+                env=eff_env,
+                path=cfg_path,
+                store_cfg=project_web_search_sources_store(candidate_search_sources),
+                providers=effective_providers,
+                default_api_key=credentials["api_key"].get_secret_value(),
+                default_base_url=settings.base_url,
+                default_api=default_api,
+            )
+        except ConfigError as exc:
+            raise ValueError(str(exc)) from exc
+        if candidate_search_sources != existing_search_sources or not v2_search_on_disk:
             validated_search_sources = candidate_search_sources
+        settings = settings.model_copy(update={"web_search": recomputed_from_sources})
     else:
-        check_model_provider_references(effective_providers, existing_search_sources)
+        check_model_provider_references(model_refs, existing_search_sources, env=eff_env)
 
     # ---- 阶段 2：在共享锁 + CAS 保护下校验世代并依次原子落盘 ---------------------
     def _commit_writes() -> SettingsSaveResult:
@@ -1093,15 +1215,6 @@ def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], Setting
             save_speech_sources_store(validated_speech_sources)
         if validated_search_sources is not None:
             save_web_search_sources_store(validated_search_sources)
-            recomputed_from_sources = resolve_web_search_config(
-                env=eff_env,
-                path=cfg_path,
-                store_cfg=load_web_search_store(),
-                providers=effective_providers,
-                default_api_key=credentials["api_key"].get_secret_value(),
-                default_base_url=settings.base_url,
-            )
-            settings = settings.model_copy(update={"web_search": recomputed_from_sources})
 
         updated_base = base.model_copy(update=credentials)
         eff_managed = managed

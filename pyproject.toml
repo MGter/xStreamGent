@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "click>=8.1",
+    "httpx2>=2.0",
     "mcp>=2.4",
     "openai>=1.0",
     "pydantic>=2.0",
@@ -52,7 +53,6 @@ storage = [
 
 [dependency-groups]
 dev = [
-    "httpx2>=2.0",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "pyright>=1.1.380",

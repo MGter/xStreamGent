@@ -1894,91 +1894,218 @@ def save_speech_sources_store(data: Mapping[str, object]) -> None:
             os.unlink(temp)
 
 
-def _project_v2_web_search_to_flat(data: Mapping[str, object]) -> dict[str, object]:
-    """将 v2 多来源 web-search.json 投影为 _parse_web_search 消费的扁平字典。"""
-    enabled = bool(data.get("enabled", False))
+# Search source v2: keep old tuning values with the source that uses them.
+SEARCH_SOURCE_TUNING_KEYS = _WEB_SEARCH_STORE_KEYS - {
+    "provider",
+    "source",
+    "api_key",
+    "base_url",
+    "model",
+    "enabled",
+}
+_SEARCH_STORE_V2_MARKER = "_v2_source"
+
+
+def web_search_default_base(protocol: str) -> str:
+    return _WEB_SEARCH_DEFAULT_BASES.get(protocol, "")
+
+
+def search_origin(url: str) -> tuple[str, str, int]:
+    """Strict scheme/host/effective port identity; never include userinfo or URL parameters."""
+    try:
+        clean = url.strip()
+        if any(ch.isspace() or ord(ch) < 32 for ch in clean) or "\\" in clean:
+            raise ValueError
+        parts = urlsplit(clean)
+        if (
+            parts.scheme not in ("http", "https")
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+        ):
+            raise ValueError
+        port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
+        if not 1 <= port <= 65535:
+            raise ValueError
+        return parts.scheme.lower(), parts.hostname.lower(), port
+    except ValueError as exc:
+        raise ConfigError(
+            "网页搜索地址必须以 http:// 或 https:// 开头的合法 base URL，不得包含凭据、查询或片段"
+        ) from exc
+
+
+def normalize_web_search_base(protocol: str, raw: str = "") -> str:
+    """Persist base URLs, accepting historical full request endpoints as input."""
+    if protocol not in WEB_SEARCH_PROVIDERS:
+        raise ConfigError("不支持的搜索协议")
+    base = (raw.strip() or web_search_default_base(protocol)).rstrip("/")
+    if not base:
+        raise ConfigError("web_search 使用 searxng 需要 base_url")
+    search_origin(base)
+    suffix = {
+        "tavily": "/search",
+        "serper": "/search",
+        "brave": "/res/v1/web/search",
+        "searxng": "/search",
+    }.get(protocol)
+    if suffix and urlsplit(base).path.endswith(suffix):
+        base = base[: -len(suffix)].rstrip("/")
+    # The old official-search preset accidentally used the ordinary model endpoint.
+    if protocol == "deepseek-official" and (
+        search_origin(base) == ("https", _DEEPSEEK_OFFICIAL_HOST, 443)
+        and urlsplit(base).path.rstrip("/") == "/v1"
+    ):
+        return web_search_default_base(protocol)
+    return base
+
+
+MAX_SEARCH_SOURCES = 32
+MAX_SEARCH_STORE_BYTES = 512 * 1024
+
+
+def _read_web_search_disk() -> dict[str, Any] | None:
+    try:
+        with web_search_store_path().open("rb") as stream:
+            raw = stream.read(MAX_SEARCH_STORE_BYTES + 1)
+        if len(raw) > MAX_SEARCH_STORE_BYTES:
+            raise ConfigError("网页搜索配置超过大小上限")
+        data = json.loads(raw)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ConfigError("无法读取网页搜索配置，拒绝覆盖") from exc
+    if not isinstance(data, dict):
+        raise ConfigError("网页搜索配置必须为对象")
+    if "sources" in data:
+        if type(data.get("schema_version", 2)) is not int or data.get("schema_version", 2) != 2:
+            raise ConfigError("不支持的网页搜索配置版本，拒绝覆盖")
+        if (
+            not isinstance(data.get("sources"), list)
+            or len(data["sources"]) > MAX_SEARCH_SOURCES
+            or any(not isinstance(row, dict) for row in data["sources"])
+        ):
+            raise ConfigError("网页搜索多来源列表格式错误")
+    elif "schema_version" in data and (
+        type(data["schema_version"]) is not int or data["schema_version"] != 1
+    ):
+        raise ConfigError("不支持的网页搜索配置版本，拒绝覆盖")
+    return data
+
+
+def has_web_search_sources_store() -> bool:
+    data = _read_web_search_disk()
+    return data is not None and "sources" in data
+
+
+def project_web_search_sources_store(data: Mapping[str, object]) -> dict[str, object]:
+    """Pure v2 -> runtime projection, with explicit disable when no valid active default."""
+    if type(data.get("schema_version", 2)) is not int or data.get("schema_version", 2) != 2:
+        raise ConfigError("不支持的网页搜索配置版本")
+    enabled = data.get("enabled", False) is True
     default_id = str(data.get("default_source_id") or "").strip()
     sources = data.get("sources")
     chosen: Mapping[str, object] | None = None
     if isinstance(sources, list) and default_id:
-        for item in sources:
-            if isinstance(item, Mapping) and str(item.get("id") or "") == default_id:
-                chosen = item
-                break
-    flat: dict[str, object] = {"enabled": enabled}
-    if chosen is not None:
-        if not chosen.get("enabled", True):
-            flat["enabled"] = False
-        protocol = str(chosen.get("protocol") or "").strip()
-        if protocol:
-            flat["provider"] = protocol
-        api_key = str(chosen.get("api_key") or "").strip()
-        if api_key:
-            flat["api_key"] = api_key
-        endpoint = str(chosen.get("endpoint") or "").strip()
-        if endpoint:
-            flat["base_url"] = endpoint
-        model = str(chosen.get("model") or "").strip()
-        if model:
-            flat["model"] = model
+        matches = [
+            row for row in sources if isinstance(row, Mapping) and row.get("id") == default_id
+        ]
+        if len(matches) == 1:
+            chosen = matches[0]
+    flat: dict[str, object] = {
+        "enabled": enabled and chosen is not None and chosen.get("enabled", True) is True,
+        _SEARCH_STORE_V2_MARKER: True,
+    }
+    if chosen is None:
+        return flat
+    for source_key, flat_key in (
+        ("protocol", "provider"),
+        ("provider_ref", "source"),
+        ("api_key", "api_key"),
+        ("endpoint", "base_url"),
+        ("model", "model"),
+    ):
+        value = chosen.get(source_key)
+        if isinstance(value, str) and value.strip():
+            limit = {
+                "protocol": 40,
+                "provider_ref": 64,
+                "api_key": 4096,
+                "endpoint": 2048,
+                "model": 256,
+            }[source_key]
+            if len(value) > limit:
+                raise ConfigError("网页搜索来源文本字段超过长度上限")
+            flat[flat_key] = value
+        elif value is not None and not isinstance(value, str):
+            raise ConfigError("网页搜索来源字段必须为文本")
+    for key in SEARCH_SOURCE_TUNING_KEYS:
+        if key in chosen:
+            flat[key] = chosen[key]
+    # A source with an empty/missing protocol is not another default provider.
+    if "provider" not in flat:
+        flat["enabled"] = False
     return flat
 
 
+def _project_v2_web_search_to_flat(data: Mapping[str, object]) -> dict[str, object]:
+    return project_web_search_sources_store(data)
+
+
 def load_web_search_sources_store() -> dict[str, Any]:
-    """读取多来源搜索配置；遇到旧版单项 web-search.json 时在内存兼容映射为单条来源。"""
-    try:
-        data = json.loads(web_search_store_path().read_text(encoding="utf8"))
-    except (OSError, ValueError):
+    """Read v2 or losslessly map a legacy flat source without writing."""
+    data = _read_web_search_disk()
+    if data is None:
         return {"schema_version": 2, "enabled": False, "default_source_id": "", "sources": []}
-    if not isinstance(data, dict):
-        return {"schema_version": 2, "enabled": False, "default_source_id": "", "sources": []}
-    if isinstance(data.get("sources"), list):
+    if "sources" in data:
         return {
-            "schema_version": int(data.get("schema_version") or 2),
-            "enabled": bool(data.get("enabled", False)),
+            "schema_version": 2,
+            "enabled": data.get("enabled", False) is True,
             "default_source_id": str(data.get("default_source_id") or ""),
-            "sources": [dict(item) for item in data["sources"] if isinstance(item, dict)],
+            "sources": [dict(item) for item in data["sources"]],
         }
-    # 兼容映射旧版扁平单项配置（不改写磁盘）
     provider = str(data.get("provider") or "").strip().lower()
-    if not provider and not data.get("api_key") and not data.get("base_url"):
+    if not any(key in data for key in _WEB_SEARCH_STORE_KEYS - {"enabled"}):
         return {
             "schema_version": 2,
             "enabled": bool(data.get("enabled", False)),
             "default_source_id": "",
             "sources": [],
         }
-    protocol = provider or "deepseek"
+    protocol = provider or DEFAULT_WEB_SEARCH_PROVIDER
     legacy_id = f"legacy-{protocol}"
+    row = {
+        "id": legacy_id,
+        "name": f"原有 {protocol} 搜索",
+        "company": protocol,
+        "protocol": protocol,
+        "endpoint": str(data.get("base_url") or ""),
+        "model": str(data.get("model") or ""),
+        "provider_ref": str(data.get("source") or ""),
+        "enabled": True,
+        "api_key_name": "",
+        "api_key": str(data.get("api_key") or ""),
+        **{key: data[key] for key in SEARCH_SOURCE_TUNING_KEYS if key in data},
+    }
     return {
         "schema_version": 2,
         "enabled": bool(data.get("enabled", True)),
         "default_source_id": legacy_id,
-        "sources": [
-            {
-                "id": legacy_id,
-                "name": f"原有 {protocol} 搜索",
-                "company": protocol,
-                "protocol": protocol,
-                "endpoint": str(data.get("base_url") or ""),
-                "model": str(data.get("model") or ""),
-                "provider_ref": "",
-                "enabled": True,
-                "api_key_name": "",
-                "api_key": str(data.get("api_key") or ""),
-            }
-        ],
+        "sources": [row],
     }
 
 
-def save_web_search_sources_store(data: Mapping[str, object]) -> None:
-    """原子写入 v2 多来源 web-search.json（临时文件 + 0600 + os.replace）。"""
+def _write_web_search_data(payload: Mapping[str, object]) -> None:
     path = web_search_store_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".web-search-", suffix=".json")
     try:
         with os.fdopen(handle, "w", encoding="utf8") as stream:
-            json.dump(dict(data), stream, ensure_ascii=False, indent=2)
+            encoded = json.dumps(dict(payload), ensure_ascii=False, indent=2)
+            if len(encoded.encode("utf8")) > MAX_SEARCH_STORE_BYTES:
+                raise ConfigError("网页搜索配置超过大小上限")
+            stream.write(encoded)
         os.chmod(temp, 0o600)
         os.replace(temp, path)
     finally:
@@ -1986,53 +2113,69 @@ def save_web_search_sources_store(data: Mapping[str, object]) -> None:
             os.unlink(temp)
 
 
+def save_web_search_sources_store(data: Mapping[str, object]) -> None:
+    """Write validated v2 sources without overwriting unknown/corrupt schemas."""
+    _read_web_search_disk()
+    if type(data.get("schema_version")) is not int or data.get("schema_version") != 2:
+        raise ConfigError("不支持的网页搜索配置版本，拒绝覆盖")
+    rows = data.get("sources")
+    if (
+        not isinstance(rows, list) or len(rows) > MAX_SEARCH_SOURCES
+        or any(
+            not isinstance(row, Mapping) or not isinstance(row.get("id"), str)
+            or not row["id"] for row in rows
+        )
+        or type(data.get("enabled")) is not bool
+        or not isinstance(data.get("default_source_id"), str)
+    ):
+        raise ConfigError("网页搜索多来源列表格式错误")
+    ids = [row["id"] for row in rows]
+    if len(ids) != len(set(ids)):
+        raise ConfigError("网页搜索来源 ID 重复")
+    projected = project_web_search_sources_store(data)
+    if data["enabled"] and not projected.get("enabled"):
+        raise ConfigError("启用网页搜索前必须选择有效的已启用默认搜索来源")
+    _write_web_search_data(data)
+
+
 def load_web_search_store() -> dict[str, object]:
-    """读取界面保存的网页搜索配置；兼容旧版单项与 v2 多来源格式。"""
-    try:
-        data = json.loads(web_search_store_path().read_text(encoding="utf8"))
-    except (OSError, ValueError):
+    """Read the current flat runtime view (v2 carries a private parsing marker)."""
+    data = _read_web_search_disk()
+    if data is None:
         return {}
-    if not isinstance(data, dict):
-        return {}
-    if isinstance(data.get("sources"), list):
-        return _project_v2_web_search_to_flat(data)
+    if "sources" in data:
+        return project_web_search_sources_store(data)
     return {k: v for k, v in data.items() if k in _WEB_SEARCH_STORE_KEYS}
 
 
 def save_web_search_store(data: Mapping[str, object]) -> None:
-    """将界面管理的网页搜索配置写入 web-search.json（临时文件 + 0600 + 原子替换）。
-
-    这是 web-search.json 的唯一写入点；config.toml 的 [web_search] 只读优先，绝不写回它。
-    """
+    """Legacy writer may update legacy data, but never erase a v2 list."""
+    existing = _read_web_search_disk()
     payload: dict[str, object] = {}
     for key in sorted(_WEB_SEARCH_STORE_KEYS):
-        if key not in data:
-            continue
-        value = data[key]
+        value = data.get(key)
         if value is None:
             continue
         if key == "api_key":
-            if isinstance(value, SecretStr):
-                secret = value.get_secret_value().strip()
-            elif isinstance(value, str):
-                secret = value.strip()
-            else:
-                continue
+            secret = (
+                value.get_secret_value().strip()
+                if isinstance(value, SecretStr)
+                else (value.strip() if isinstance(value, str) else "")
+            )
             if secret:
                 payload[key] = secret
-            continue
-        payload[key] = value
-    path = web_search_store_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".web-search-", suffix=".json")
-    try:
-        with os.fdopen(handle, "w", encoding="utf8") as stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=2)
-        os.chmod(temp, 0o600)
-        os.replace(temp, path)
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(temp)
+        else:
+            payload[key] = value
+    if existing is not None and "sources" in existing:
+        old = {
+            key: value
+            for key, value in project_web_search_sources_store(existing).items()
+            if key in _WEB_SEARCH_STORE_KEYS
+        }
+        if payload != old:
+            raise ConfigError("网页搜索已迁移到多来源，请使用来源设置保存")
+        return
+    _write_web_search_data(payload)
 
 
 def read_web_search_toml(path: Path | None = None) -> dict[str, object] | None:
@@ -2064,6 +2207,7 @@ def resolve_web_search_config(
     providers: Sequence[ProviderConfig] = (),
     default_api_key: str | None = None,
     default_base_url: str = DEFAULT_BASE_URL,
+    default_api: str = DEFAULT_API_KIND,
 ) -> WebSearchConfig | None:
     """按 环境变量 > config.toml [web_search] > web-search.json > 默认值 解析网页搜索配置。"""
     eff_env = os.environ if env is None else env
@@ -2077,7 +2221,44 @@ def resolve_web_search_config(
         providers=providers,
         default_api_key=default_api_key,
         default_base_url=default_base_url,
+        default_api=default_api,
     )
+
+
+def resolve_search_source_config(
+    row: Mapping[str, object],
+    providers: Sequence[ProviderConfig],
+    env: Mapping[str, str],
+) -> WebSearchConfig:
+    """Resolve an explicit draft as it would run, ignoring unrelated global source overrides."""
+    projected = project_web_search_sources_store(
+        {
+            "schema_version": 2,
+            "enabled": True,
+            "default_source_id": "draft",
+            "sources": [{**row, "id": "draft", "enabled": True}],
+        }
+    )
+    protocol = str(projected.get("provider") or "")
+    reference = str(projected.get("source") or "")
+    if reference:
+        if projected.get("api_key"):
+            raise ConfigError("搜索来源不能同时填写 API Key 和引用模型来源")
+        base_url, secret = resolve_search_provider_reference(
+            protocol,
+            reference,
+            str(projected.get("base_url") or ""),
+            providers,
+            env,
+            fetch_base_url=str(projected.get("fetch_base_url") or ""),
+        )
+        projected["base_url"] = base_url
+        projected["api_key"] = secret or ""
+        projected.pop("source", None)
+    resolved = _parse_web_search({}, {}, store_cfg=projected)
+    if resolved is None:
+        raise ConfigError("未选定有效的搜索来源")
+    return resolved.model_copy(update={"source": reference or None})
 
 
 def _web_search_value(
@@ -2196,12 +2377,11 @@ def _infer_web_search_provider(env: Mapping[str, str]) -> str:
 
 
 def _is_deepseek_official_host(url: str) -> bool:
-    """严格匹配主机名是否为 api.deepseek.com（禁止子串匹配以防仿冒域名）。"""
+    """Only the canonical HTTPS origin may inherit automatic DeepSeek credentials."""
     try:
-        host = urlsplit(url.strip()).hostname
-    except ValueError:
+        return search_origin(url) == ("https", _DEEPSEEK_OFFICIAL_HOST, 443)
+    except ConfigError:
         return False
-    return host is not None and host.lower() == _DEEPSEEK_OFFICIAL_HOST
 
 
 def _origin_url(url: str) -> str:
@@ -2226,6 +2406,41 @@ def _provider_secret_value(provider: ProviderConfig, env: Mapping[str, str]) -> 
         if val:
             return val
     return None
+
+
+_WEB_SEARCH_REFERENCE_APIS = frozenset({"openai", "openai-chat", "openai-responses", "anthropic"})
+
+
+def resolve_search_provider_reference(
+    protocol: str,
+    reference: str,
+    endpoint: str,
+    providers: Sequence[ProviderConfig],
+    env: Mapping[str, str],
+    *,
+    fetch_base_url: str = "",
+    require_key: bool = True,
+) -> tuple[str, str | None]:
+    """Resolve exactly one enabled same-origin HTTPS model source; shared by tests/runtime."""
+    if protocol not in _DEEPSEEK_WEB_PROVIDERS:
+        raise ConfigError("该搜索协议不支持引用模型来源")
+    matched = next((row for row in providers if row.id == reference), None)
+    if matched is None:
+        raise ConfigError("web_search.source 指定的模型来源不存在")
+    if not matched.enabled or matched.api not in _WEB_SEARCH_REFERENCE_APIS:
+        raise ConfigError("引用的模型来源已停用或协议不支持")
+    model_origin = search_origin(matched.base_url)
+    if model_origin[0] != "https":
+        raise ConfigError("引用模型来源的密钥必须使用 HTTPS")
+    base = normalize_web_search_base(protocol, endpoint or _origin_url(matched.base_url))
+    if search_origin(base) != model_origin:
+        raise ConfigError("搜索端点必须与引用的模型来源同源（scheme/host/port）")
+    if fetch_base_url and search_origin(fetch_base_url) != model_origin:
+        raise ConfigError("抓取端点必须与引用的模型来源同源（scheme/host/port）")
+    key = _provider_secret_value(matched, env)
+    if require_key and not key:
+        raise ConfigError("引用的模型来源缺少 API Key")
+    return base, key
 
 
 def _find_deepseek_fallback_key(
@@ -2334,6 +2549,7 @@ def _parse_web_search(
     providers: Sequence[ProviderConfig] = (),
     default_api_key: str | None = None,
     default_base_url: str = DEFAULT_BASE_URL,
+    default_api: str = DEFAULT_API_KIND,
 ) -> WebSearchConfig | None:
     """解析 [web_search] / web-search.json 与 XSGENT_WEB_SEARCH_* 环境变量。
 
@@ -2353,6 +2569,24 @@ def _parse_web_search(
         table = {}
         has_file_or_store = False
     provider_key_envs = tuple(name for names in _WEB_SEARCH_KEY_ENVS.values() for name in names)
+    v2 = raw is None and table.get(_SEARCH_STORE_V2_MARKER) is True
+    external_route = False
+    if v2:
+        table = {key: value for key, value in table.items() if key != _SEARCH_STORE_V2_MARKER}
+        route_envs = (
+            *WEB_SEARCH_PROVIDER_ENV,
+            *WEB_SEARCH_SOURCE_ENV,
+            *WEB_SEARCH_API_KEY_ENV,
+            *WEB_SEARCH_BASE_URL_ENV,
+            *WEB_SEARCH_FETCH_BASE_URL_ENV,
+            *DEEPSEEK_SEARCH_BASE_URL_ENV,
+        )
+        # An external route/auth override is its own source; never mix it with a saved key/ref.
+        if any(env.get(key, "").strip() for key in route_envs):
+            table = {}
+            external_route = True
+        elif table.get("enabled") is False:
+            return None
     env_configured = any(
         env.get(name, "").strip()
         for names in (
@@ -2405,60 +2639,67 @@ def _parse_web_search(
         raise ConfigError(f"web_search.provider 只能是 {choices}：{provider!r}")
 
     source = _web_search_value(env, table, WEB_SEARCH_SOURCE_ENV, "source")
-    source_api_key: str | None = None
-    source_base_url = ""
-    if source is not None:
-        source_api_key, source_base_url = _resolve_web_search_source(
-            source, default_api_key, default_base_url, providers, env
-        )
-
     explicit_base_url = _web_search_value(env, table, WEB_SEARCH_BASE_URL_ENV, "base_url")
-    if explicit_base_url:
-        base_url = explicit_base_url
-    elif provider == "deepseek-official" and env.get(DEEPSEEK_SEARCH_BASE_URL_ENV[0], "").strip():
-        base_url = env[DEEPSEEK_SEARCH_BASE_URL_ENV[0]].strip()
-    elif source is not None and source_base_url:
-        base_url = _origin_url(source_base_url) or _WEB_SEARCH_DEFAULT_BASES[provider]
-    else:
-        base_url = _WEB_SEARCH_DEFAULT_BASES[provider]
-
-    # 凭据解析顺序：
-    # 1. XSGENT_WEB_SEARCH_API_KEY
-    # 2. provider 专属 env
-    # 3. [web_search] api_key
-    # 4. [web_search] source 指定模型来源的密钥
-    # 5. 未指定 source 且为 deepseek/deepseek-official、且目标端点严格为 api.deepseek.com 时自动回退
-    key_envs = (*WEB_SEARCH_API_KEY_ENV, *_WEB_SEARCH_KEY_ENVS[provider])
-    api_key = _web_search_value(env, table, key_envs, "api_key")
-    if not api_key and source_api_key:
-        api_key = source_api_key
-    if (
-        not api_key
-        and source is None
-        and provider in _DEEPSEEK_WEB_PROVIDERS
-        and _is_deepseek_official_host(base_url)
-    ):
-        api_key = _find_deepseek_fallback_key(default_api_key, default_base_url, providers, env)
-    if base_url and not base_url.startswith(("http://", "https://")):
-        raise ConfigError(f"web_search.base_url 必须以 http:// 或 https:// 开头：{base_url}")
+    if not explicit_base_url and provider == "deepseek-official":
+        explicit_base_url = env.get(DEEPSEEK_SEARCH_BASE_URL_ENV[0], "").strip()
     fetch_base_url = (
         _web_search_value(env, table, WEB_SEARCH_FETCH_BASE_URL_ENV, "fetch_base_url") or ""
     )
-    if fetch_base_url and not fetch_base_url.startswith(("http://", "https://")):
-        raise ConfigError(
-            f"web_search.fetch_base_url 必须以 http:// 或 https:// 开头：{fetch_base_url}"
+    if fetch_base_url:
+        search_origin(fetch_base_url)
+
+    key_envs = (*WEB_SEARCH_API_KEY_ENV, *_WEB_SEARCH_KEY_ENVS[provider])
+    api_key = _web_search_value(
+        env, table, () if v2 and not external_route else key_envs, "api_key"
+    )
+    if source is not None:
+        refs = [
+            ProviderConfig(
+                id=DEFAULT_PROVIDER_ID,
+                api=default_api,
+                base_url=default_base_url,
+                api_key=SecretStr(default_api_key) if default_api_key else None,
+            ),
+            *providers,
+        ]
+        if v2 and api_key:
+            raise ConfigError("搜索来源不能同时填写 API Key 和引用模型来源")
+        base_url, source_key = resolve_search_provider_reference(
+            provider,
+            source,
+            explicit_base_url or "",
+            refs,
+            env,
+            fetch_base_url=fetch_base_url,
+            require_key=not bool(api_key),
         )
-    if not fetch_base_url and provider == "deepseek-official" and base_url:
-        origin = _origin_url(base_url)
-        if origin:
-            fetch_base_url = f"{origin}/v1/tools"
+        api_key = api_key or source_key
+    else:
+        base_url = normalize_web_search_base(provider, explicit_base_url or "")
+        if (
+            not v2
+            and not api_key
+            and provider in _DEEPSEEK_WEB_PROVIDERS
+            and _is_deepseek_official_host(base_url)
+            and (not fetch_base_url or _is_deepseek_official_host(fetch_base_url))
+        ):
+            api_key = _find_deepseek_fallback_key(default_api_key, default_base_url, providers, env)
+    if not fetch_base_url and provider == "deepseek-official":
+        fetch_base_url = f"{_origin_url(base_url)}/v1/tools"
+    if (
+        v2
+        and api_key
+        and (
+            search_origin(base_url)[0] != "https"
+            or (fetch_base_url and search_origin(fetch_base_url)[0] != "https")
+        )
+    ):
+        raise ConfigError("含凭据的多来源搜索及抓取端点必须使用 HTTPS")
     if provider != "searxng" and not api_key:
         raise ConfigError(
             f"web_search 使用 {provider} 需要 api_key（配置文件 [web_search] 或 "
             f"环境变量 {' / '.join(key_envs)}）"
         )
-    if provider == "searxng" and not base_url:
-        raise ConfigError("web_search 使用 searxng 需要 base_url（例如 http://127.0.0.1:8080）")
     model_raw = _web_search_value(env, table, WEB_SEARCH_MODEL_ENV, "model")
     if model_raw is not None:
         try:
@@ -3120,6 +3361,7 @@ def load_settings(
         providers=providers,
         default_api_key=api_key,
         default_base_url=base_url or DEFAULT_BASE_URL,
+        default_api=api,
     )
     auto_review = _parse_auto_review(env, file_cfg)
     name_cfg = {**file_cfg, **load_identity()}
