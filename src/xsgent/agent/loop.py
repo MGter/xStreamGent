@@ -126,6 +126,8 @@ from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗�
 from xsgent.agent.kernel import (
     BudgetController,
     ContextPipeline,
+    RoundSettlement,
+    RoundTransaction,
     SecurityGate,
     ToolResult,
     ToolRuntime,
@@ -1310,6 +1312,7 @@ class Agent:
         self._web_async: Any | None = None
         self._web_env_seq = 0
         self._active_request_id = ""
+        self._last_round_settlement: RoundSettlement | None = None
         self._on_envelope_injected = cb.on_envelope_injected
         self._on_step_action = cb.on_step_action
         self._checkpoints = options.checkpoints
@@ -4038,638 +4041,652 @@ class Agent:
         user_prompt: str | None = None,
     ) -> tuple[str, int]:
         """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
-        self._emit_status(StatusPhase.THINKING, "")
-        self._emit_activity(StatusActivity.THINKING, "")
-        (
-            system_prompt,
-            tools,
-            can_delegate,
-            expert_note,
-        ) = await self._prepare_round_prompt_and_tools(session)
-        notified_trim = False  # 上下文裁剪提示只打印一次
-        notified_vision_drop = False  # 不支持识图时的图片降级提示只打印一次
-        notified_usage_missing = False  # 用量缺失提示只打印一次
-        auto_compact_disabled = False  # 本回合自动压缩失败/无进展后不再重试
-        early_compact_failed = False  # 本回合提前压缩已失败，不再反复尝试
-        auto_compact_count = 0  # 本回合成功触发自动压缩的次数（用于子代理防空转检测）
-        did_write = False  # 本回合是否已成功写入/编辑过文件
-        can_write_files = (
-            self._registry.get("write_file") is not None
-            or self._registry.get("edit_file") is not None
-            or self._registry.get("multi_edit") is not None
-        )
-        last_prompt_tokens: int | None = None  # 上一轮服务端返回的真实输入 token 数
-        last_prompt_msg_count = 0  # 上一轮发送请求时 session.messages 的长度
-        self._context_pipeline.select_scope(
-            session.id,
-            str(getattr(self._llm, "model_name", "") or self._model or session.model or ""),
-            str(getattr(self._llm, "provider_id", "") or ""),
-            str(getattr(self._llm, "api_kind", "") or ""),
-        )
-        tool_call_count = 0  # 本轮实际处理过的工具调用数（无工具回合不自动续跑）
-        structured_attempts = 0  # 结构化输出已尝试次数（最终回答校验失败时重试）
-        truncation_retries = 0  # 连续因 finish_reason=length 截断后的恢复重试次数
-        max_truncation_retries = 2
-        repeats = RepeatGuard()  # 相同调用反复出现时提醒/止损
-        delegated_in_turn = False  # 本回合是否已派出子代理或切入蜂群
-        ssh_hosts_in_turn: set[str] = set()  # 本回合串行接触过的 SSH 目标
-        ssh_calls_in_turn = 0  # 本回合累计 ssh_exec 调用次数
-        parallel_nudge_sent = False  # 轻量并行提醒每回合最多提示一次
-        todo_only_nudge_sent = False  # 单独 todo_write 效率提醒每回合最多提示一次
-
-        self._approval.begin_turn()  # 本轮内才允许发起审批
-        self._asks_in_turn = 0  # 每回合重置提问次数上限
-        if self._ask is not None:
-            self._ask.begin_turn()
-        prev_round_request_id = self._active_request_id
-        effective_request_id = (
-            request_id
-            or prev_round_request_id
-            or f"turn-{id(session)}-{self._turn_seq}-{time.monotonic_ns()}"
-        )
-        self._active_request_id = effective_request_id
         from xsgent.agent.freeze import CURRENT_FREEZE_SESSION_ID
 
-        freeze_ctx_token = CURRENT_FREEZE_SESSION_ID.set(session.id)
+        rtx = RoundTransaction()
+        self._last_round_settlement = None
+        prev_round_request_id = self._active_request_id
+        freeze_ctx_token = None
+        approval_started = False
+        ask_started = False
         try:
-            # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）；有附件时按多模态结构保存
-            session.append_message(
-                cast(
-                    "ChatCompletionMessageParam",
-                    {"role": "user", "content": build_user_content(question, attachments)},
-                )
+            self._emit_status(StatusPhase.THINKING, "")
+            self._emit_activity(StatusActivity.THINKING, "")
+            system_prompt, tools, can_delegate, expert_note = (
+                await self._prepare_round_prompt_and_tools(session)
             )
-            # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
-            self._turns_used = 0
-            for _ in range(self._max_turns):
-                from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
-
-                freeze_ctl = DEFAULT_FREEZE_REGISTRY.get(session.id)
-                if freeze_ctl is not None and freeze_ctl.is_frozen:
-                    await freeze_ctl.wait_if_frozen()
-                self._inject_interjections(session)
-                if session.store is not None:
-                    # 长回合中途活跃文件过大时强制封存（尝试独占锁，忙则跳过）
+            rtx.can_write_files = (
+                self._registry.get("write_file") is not None
+                or self._registry.get("edit_file") is not None
+                or self._registry.get("multi_edit") is not None
+            )
+            self._context_pipeline.select_scope(
+                session.id,
+                str(getattr(self._llm, "model_name", "") or self._model or session.model or ""),
+                str(getattr(self._llm, "provider_id", "") or ""),
+                str(getattr(self._llm, "api_kind", "") or ""),
+            )
+            repeats = RepeatGuard()
+            self._approval.begin_turn()
+            approval_started = True
+            self._asks_in_turn = 0
+            if self._ask is not None:
+                self._ask.begin_turn()
+                ask_started = True
+            effective_request_id = (
+                request_id
+                or prev_round_request_id
+                or f"turn-{id(session)}-{self._turn_seq}-{time.monotonic_ns()}"
+            )
+            self._active_request_id = effective_request_id
+            freeze_ctx_token = CURRENT_FREEZE_SESSION_ID.set(session.id)
+            return await self._run_round_body(
+                session,
+                question,
+                attachments=attachments,
+                effective_request_id=effective_request_id,
+                is_user_turn=is_user_turn,
+                user_prompt=user_prompt,
+                system_prompt=system_prompt,
+                tools=tools,
+                can_delegate=can_delegate,
+                expert_note=expert_note,
+                rtx=rtx,
+                repeats=repeats,
+            )
+        except asyncio.CancelledError:
+            rtx.settle_cancelled("cancelled")
+            raise
+        except AgentError as exc:
+            rtx.settle_failed(error_code=exc.error_code, reason=str(exc))
+            raise
+        except BaseException as exc:
+            rtx.settle_failed(error_code=type(exc).__name__, reason=str(exc))
+            raise
+        finally:
+            self._last_round_settlement = rtx.settlement
+            # Cancellation during asynchronous cleanup must never leave the
+            # approval window or request/context identity open.
+            try:
+                if approval_started and self._web_async is not None:
                     with contextlib.suppress(Exception):
-                        await asyncio.to_thread(session.store.seal_if_massive, session.id)
-                # 历史接近预算时先把较早对话压成交接摘要（保留最近原文），
-                # 避免直接在请求里丢掉较早轮次；失败则退回下面的请求裁剪。
-                delta_tokens = (
-                    estimate_messages_tokens(session.messages[last_prompt_msg_count:])
-                    if last_prompt_tokens is not None
-                    else 0
+                        await self._web_async.aclose()
+            finally:
+                if freeze_ctx_token is not None:
+                    CURRENT_FREEZE_SESSION_ID.reset(freeze_ctx_token)
+                self._active_request_id = prev_round_request_id
+                try:
+                    if approval_started:
+                        self._approval.end_turn()
+                finally:
+                    if ask_started and self._ask is not None:
+                        self._ask.end_turn()
+
+    async def _run_round_body(
+        self,
+        session: Session,
+        question: str,
+        *,
+        attachments: Sequence[Attachment],
+        effective_request_id: str,
+        is_user_turn: bool,
+        user_prompt: str | None,
+        system_prompt: str,
+        tools: list[ChatCompletionToolParam],
+        can_delegate: bool,
+        expert_note: str | None,
+        rtx: RoundTransaction,
+        repeats: RepeatGuard,
+    ) -> tuple[str, int]:
+        """单回合核心循环体（由 ``_run_round`` 外层事务统一负责结算与清理）。"""
+        # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）；有附件时按多模态结构保存
+        session.append_message(
+            cast(
+                "ChatCompletionMessageParam",
+                {"role": "user", "content": build_user_content(question, attachments)},
+            )
+        )
+        # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
+        self._turns_used = 0
+        for _ in range(self._max_turns):
+            from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+
+            freeze_ctl = DEFAULT_FREEZE_REGISTRY.get(session.id)
+            if freeze_ctl is not None and freeze_ctl.is_frozen:
+                await freeze_ctl.wait_if_frozen()
+            self._inject_interjections(session)
+            if session.store is not None:
+                # 长回合中途活跃文件过大时强制封存（尝试独占锁，忙则跳过）
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(session.store.seal_if_massive, session.id)
+            # 历史接近预算时先把较早对话压成交接摘要（保留最近原文），
+            # 避免直接在请求里丢掉较早轮次；失败则退回下面的请求裁剪。
+            delta_tokens = (
+                estimate_messages_tokens(session.messages[rtx.last_prompt_msg_count :])
+                if rtx.last_prompt_tokens is not None
+                else 0
+            )
+            if (
+                self._auto_compact
+                and not rtx.auto_compact_disabled
+                and needs_auto_compaction(
+                    session,
+                    system_prompt,
+                    self._max_context_tokens,
+                    observed_prompt_tokens=rtx.last_prompt_tokens,
+                    delta_tokens=delta_tokens,
+                    soft_limit=self._context_soft_limit,
                 )
-                if (
-                    self._auto_compact
-                    and not auto_compact_disabled
-                    and needs_auto_compaction(
-                        session,
-                        system_prompt,
-                        self._max_context_tokens,
-                        observed_prompt_tokens=last_prompt_tokens,
-                        delta_tokens=delta_tokens,
-                        soft_limit=self._context_soft_limit,
+            ):
+                self._emit_status(StatusPhase.COMPACTING, "")
+                self._emit_activity(StatusActivity.COMPACTING, "")
+                compact_started = time.monotonic()
+                est_total = (
+                    rtx.last_prompt_tokens + max(0, delta_tokens)
+                    if rtx.last_prompt_tokens is not None and rtx.last_prompt_tokens > 0
+                    else estimate_messages_tokens(
+                        [
+                            cast(
+                                "ChatCompletionMessageParam",
+                                {"role": "system", "content": system_prompt},
+                            ),
+                            *session.messages,
+                        ]
                     )
-                ):
-                    self._emit_status(StatusPhase.COMPACTING, "")
-                    self._emit_activity(StatusActivity.COMPACTING, "")
-                    compact_started = time.monotonic()
-                    est_total = (
-                        last_prompt_tokens + max(0, delta_tokens)
-                        if last_prompt_tokens is not None and last_prompt_tokens > 0
-                        else estimate_messages_tokens(
-                            [
-                                cast(
-                                    "ChatCompletionMessageParam",
-                                    {"role": "system", "content": system_prompt},
-                                ),
-                                *session.messages,
-                            ]
+                )
+                early_compact = est_total < auto_compact_threshold(self._max_context_tokens)
+                if early_compact and rtx.early_compact_failed:
+                    session.record_telemetry(
+                        "compaction/decided",
+                        {
+                            "outcome": "skipped",
+                            "reason": "early_compact_previously_failed",
+                            "tokens_before": est_total,
+                            "tokens_after": None,
+                            "summary_chars": None,
+                        },
+                    )
+                else:
+                    try:
+                        compacted = await compact_session(
+                            self._compact_llm,
+                            session,
+                            max_context_tokens=self._max_context_tokens,
+                            keep_tokens=self._compact_keep_tokens,
+                            calibration_ratio=self._context_pipeline.calibration_ratio,
+                            trigger="auto",
+                            skip_low_yield=early_compact,
                         )
-                    )
-                    early_compact = est_total < auto_compact_threshold(self._max_context_tokens)
-                    if early_compact and early_compact_failed:
+                    except CompactionError as exc:
+                        if early_compact:
+                            rtx.early_compact_failed = True
+                        else:
+                            rtx.auto_compact_disabled = True
                         session.record_telemetry(
                             "compaction/decided",
                             {
-                                "outcome": "skipped",
-                                "reason": "early_compact_previously_failed",
+                                "outcome": "failed",
+                                "reason": str(exc)[:200],
                                 "tokens_before": est_total,
                                 "tokens_after": None,
                                 "summary_chars": None,
                             },
                         )
+                        self._on_notice(f"自动压缩上下文失败，继续使用请求裁剪：{exc}")
                     else:
-                        try:
-                            compacted = await compact_session(
-                                self._compact_llm,
-                                session,
-                                max_context_tokens=self._max_context_tokens,
-                                keep_tokens=self._compact_keep_tokens,
-                                calibration_ratio=self._context_pipeline.calibration_ratio,
-                                trigger="auto",
-                                skip_low_yield=early_compact,
-                            )
-                        except CompactionError as exc:
-                            if early_compact:
-                                early_compact_failed = True
-                            else:
-                                auto_compact_disabled = True
+                        if compacted is None:
+                            if not early_compact:
+                                rtx.auto_compact_disabled = True
                             session.record_telemetry(
                                 "compaction/decided",
                                 {
-                                    "outcome": "failed",
-                                    "reason": str(exc)[:200],
+                                    "outcome": "skipped",
+                                    "reason": "low_yield"
+                                    if early_compact
+                                    else "nothing_to_compact",
                                     "tokens_before": est_total,
                                     "tokens_after": None,
                                     "summary_chars": None,
                                 },
                             )
-                            self._on_notice(f"自动压缩上下文失败，继续使用请求裁剪：{exc}")
                         else:
-                            if compacted is None:
-                                if not early_compact:
-                                    auto_compact_disabled = True
-                                session.record_telemetry(
-                                    "compaction/decided",
-                                    {
-                                        "outcome": "skipped",
-                                        "reason": "low_yield"
-                                        if early_compact
-                                        else "nothing_to_compact",
-                                        "tokens_before": est_total,
-                                        "tokens_after": None,
-                                        "summary_chars": None,
-                                    },
-                                )
-                            else:
-                                if self._active_turn is not None:
-                                    self._active_turn.compactions += 1
-                                self._workspace.clear_read_cache()
-                                self._file_hints.reset()
-                                last_prompt_tokens = None
-                                last_prompt_msg_count = 0
-                                auto_compact_count += 1
-                                # 压缩已重置冻结快照：立即重新采集并重拼系统提示词，补发快照
-                                system_prompt = await self._build_round_system_prompt(
-                                    session,
-                                    can_delegate=can_delegate,
-                                    expert_note=expert_note,
-                                    include_tail=True,
-                                )
-                                tools = self._turn_tools(session)
-                                self._emit_context_snapshot(session, system_prompt, tools)
-                                tokens_after = estimate_messages_tokens(
-                                    [
-                                        cast(
-                                            "ChatCompletionMessageParam",
-                                            {"role": "system", "content": system_prompt},
-                                        ),
-                                        *session.messages,
-                                    ]
-                                )
-                                session.record_telemetry(
-                                    "compaction/decided",
-                                    {
-                                        "outcome": "done",
-                                        "reason": "early_boundary"
-                                        if early_compact
-                                        else "auto_threshold",
-                                        "tokens_before": est_total,
-                                        "tokens_after": tokens_after,
-                                        "summary_chars": compacted.summary_chars,
-                                    },
-                                )
-                                self._on_notice(
-                                    "上下文接近预算：已将较早的 "
-                                    f"{compacted.summarized_messages} 条消息压缩为交接摘要"
-                                    f"（{compacted.summary_chars} 字符），"
-                                    f"保留最近 {compacted.kept_messages} 条消息原文。"
-                                )
-                                if (
-                                    session.depth > 0
-                                    and can_write_files
-                                    and not did_write
-                                    and auto_compact_count >= MAX_SUBAGENT_STALL_COMPACTIONS
-                                ):
-                                    raise AgentError(
-                                        f"SUBAGENT_COMPACTION_STALL：子代理连续自动压缩 "
-                                        f"{auto_compact_count} 次仍未产生任何文件改动，"
-                                        "疑似任务范围过大或上下文不足，已提前停止；请把任务拆小后重试。",
-                                        status=TurnStatus.COMPACTION_STALL,
-                                        error_code="SUBAGENT_COMPACTION_STALL",
-                                    )
-                        finally:
                             if self._active_turn is not None:
-                                self._active_turn.add_harness(
-                                    "compaction", ms_since(compact_started)
+                                self._active_turn.compactions += 1
+                            self._workspace.clear_read_cache()
+                            self._file_hints.reset()
+                            rtx.record_compaction_success()
+                            # 压缩已重置冻结快照：立即重新采集并重拼系统提示词，补发快照
+                            system_prompt = await self._build_round_system_prompt(
+                                session,
+                                can_delegate=can_delegate,
+                                expert_note=expert_note,
+                                include_tail=True,
+                            )
+                            tools = self._turn_tools(session)
+                            self._emit_context_snapshot(session, system_prompt, tools)
+                            tokens_after = estimate_messages_tokens(
+                                [
+                                    cast(
+                                        "ChatCompletionMessageParam",
+                                        {"role": "system", "content": system_prompt},
+                                    ),
+                                    *session.messages,
+                                ]
+                            )
+                            session.record_telemetry(
+                                "compaction/decided",
+                                {
+                                    "outcome": "done",
+                                    "reason": "early_boundary"
+                                    if early_compact
+                                    else "auto_threshold",
+                                    "tokens_before": est_total,
+                                    "tokens_after": tokens_after,
+                                    "summary_chars": compacted.summary_chars,
+                                },
+                            )
+                            self._on_notice(
+                                "上下文接近预算：已将较早的 "
+                                f"{compacted.summarized_messages} 条消息压缩为交接摘要"
+                                f"（{compacted.summary_chars} 字符），"
+                                f"保留最近 {compacted.kept_messages} 条消息原文。"
+                            )
+                            if (
+                                session.depth > 0
+                                and rtx.can_write_files
+                                and not rtx.did_write
+                                and rtx.auto_compact_count >= MAX_SUBAGENT_STALL_COMPACTIONS
+                            ):
+                                raise AgentError(
+                                    f"SUBAGENT_COMPACTION_STALL：子代理连续自动压缩 "
+                                    f"{rtx.auto_compact_count} 次仍未产生任何文件改动，"
+                                    "疑似任务范围过大或上下文不足，已提前停止；请把任务拆小后重试。",
+                                    status=TurnStatus.COMPACTION_STALL,
+                                    error_code="SUBAGENT_COMPACTION_STALL",
                                 )
+                    finally:
+                        if self._active_turn is not None:
+                            self._active_turn.add_harness(
+                                "compaction", ms_since(compact_started)
+                            )
 
-                # 压缩结束或无需压缩：下一轮模型请求前回到“思考中”
+            # 压缩结束或无需压缩：下一轮模型请求前回到“思考中”
+            self._emit_status(StatusPhase.THINKING, "")
+            self._emit_activity(StatusActivity.THINKING, "")
+
+            # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
+            ctx_started = time.monotonic()
+            self._sync_file_state_hint(session)
+            # 配置是裁剪目标；仅对目录确认的真实窗口实施估算后的硬保护，避免
+            # 估算器偏差把未知窗口上的请求误拒绝。Schema 和输出额度也占窗口。
+            model_window = getattr(self._llm, "context_window", None)
+            known_window = (
+                model_window if isinstance(model_window, int) and model_window > 0 else None
+            )
+            reserve_tokens = (
+                int(getattr(self._llm, "output_token_reserve", 1024))
+                if known_window is not None
+                else 0
+            )
+            trimmed = self._context_pipeline.assemble(
+                system_prompt,
+                session.messages,
+                max_tokens=min(self._max_context_tokens, known_window)
+                if known_window is not None
+                else self._max_context_tokens,
+                reserve_tokens=reserve_tokens,
+                tool_schema_tokens=self._tools_meta(tools)[2],
+                supports_vision=self._supports_vision,
+                model_name=self._model or session.model or "",
+            )
+            request_messages = trimmed.messages
+            if trimmed.budget_exceeded:
+                if known_window is not None and trimmed.estimated_tokens > known_window:
+                    raise AgentError(
+                        f"上下文估算 {trimmed.estimated_tokens} Token（含工具及输出预留）"
+                        f"超过模型窗口 {known_window}；不可裁剪内容已保留，"
+                        "请缩小输入或更换模型。",
+                        error_code="CONTEXT_BUDGET_EXCEEDED",
+                    )
+                if not rtx.notified_trim:
+                    self._on_notice(
+                        "不可裁剪的上下文超过配置目标，保留原文；当前预算非硬窗口。"
+                    )
+            if trimmed.dropped_images and not rtx.notified_vision_drop:
+                target = self._model or session.model or "当前模型"
+                self._on_notice(
+                    f"模型 {target} 不支持识图，本次请求已将 {trimmed.dropped_images} 张图片"
+                    "降级为文字占位（可用 /model 切换到支持识图的模型）。"
+                )
+                rtx.notified_vision_drop = True
+            if self._active_turn is not None:
+                self._active_turn.add_harness("context_assembly", ms_since(ctx_started))
+            hard_trimmed = trimmed.hard_trimmed
+            was_trimmed = trimmed.was_trimmed
+            if hard_trimmed:
+                self._workspace.clear_read_cache()
+                if self._policy.mode("file_hint_mode") == "enforce":
+                    self._file_hints.retain_visible_hint(request_messages)
+            elif trimmed.compacted_tool_call_ids:
+                self._workspace.evict_call_ids(trimmed.compacted_tool_call_ids)
+            if hard_trimmed and not rtx.notified_trim:
+                self._on_notice(
+                    "上下文接近预算：省略了 "
+                    f"{trimmed.dropped_turns} 个较早轮次，缩短了 "
+                    f"{trimmed.shortened_tool_messages} 条工具输出，丢弃了 "
+                    f"{trimmed.dropped_messages} 条较早消息。"
+                )
+                rtx.notified_trim = True
+
+            # 请求模型并收齐这一轮结果（同时拿到这一轮的 Token 用量与耗时采样）
+            self._current_step += 1
+            prev_hashes = list(stats_for(session).prompt_hashes)
+            cache_note = stats_for(session).record_prompt(system_prompt, tools)
+            curr_hashes = list(stats_for(session).prompt_hashes)
+            changed_sections = (
+                [
+                    title
+                    for idx, (title, digest) in enumerate(curr_hashes)
+                    if idx >= len(prev_hashes) or prev_hashes[idx] != (title, digest)
+                ]
+                if prev_hashes
+                else []
+            )
+            if prev_hashes and len(prev_hashes) > len(curr_hashes):
+                changed_sections.append("（末尾段被移除）")
+            if cache_note is not None:
+                _log.info("前缀缓存变化 session=%s %s", session.id, cache_note)
+            sent_msg_count = len(session.messages)
+            trimmed_info = {
+                "dropped_turns": trimmed.dropped_turns,
+                "shortened_tools": trimmed.shortened_tool_messages,
+                "dropped_messages": trimmed.dropped_messages,
+            }
+            try:
+                turn, usage = await self._collect_turn(
+                    request_messages,
+                    tools,
+                    session_id=session.id,
+                    session=session,
+                    step=self._current_step,
+                    trimmed_info=trimmed_info,
+                    prefix_changed=bool(cache_note),
+                    prefix_changed_sections=changed_sections,
+                )
+            except _HardSteerInterrupt:
+                # 未落盘任何 assistant/tool 消息：协议完整无撕裂，立即回到顶部注入 hard 信封重算
+                self._on_notice("收到硬转向指令，已中止当前生成并在下一步重新推演。")
                 self._emit_status(StatusPhase.THINKING, "")
                 self._emit_activity(StatusActivity.THINKING, "")
+                continue
 
-                # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
-                ctx_started = time.monotonic()
-                self._sync_file_state_hint(session)
-                # 配置是裁剪目标；仅对目录确认的真实窗口实施估算后的硬保护，避免
-                # 估算器偏差把未知窗口上的请求误拒绝。Schema 和输出额度也占窗口。
-                model_window = getattr(self._llm, "context_window", None)
-                known_window = (
-                    model_window if isinstance(model_window, int) and model_window > 0 else None
+            if usage is not None:
+                call_timings = self._last_call_timings
+                session.record_usage(
+                    usage,
+                    duration_ms=call_timings.get("duration_ms"),
+                    ttft_ms=call_timings.get("ttft_ms"),
+                    generation_ms=call_timings.get("stream_gen_ms"),
+                    model=getattr(self._llm, "model_name", None)
+                    or self._model
+                    or session.model,
+                    purpose="subagent" if session.depth > 0 else "main",
+                )  # 累加到会话并写入带耗时/速率的 usage 事件
+                self._on_usage(usage, session.usage)  # 打印本轮/累计用量
+                # 裁剪后的消息也有准确的实际请求估算，可用于校准；
+                # 只是不能用裁剪后的用量推断未裁剪完整历史。
+                est_up = call_timings.get("estimated_prompt_tokens")
+                if est_up and est_up > 0 and usage.prompt_tokens > 0:
+                    self._context_pipeline.observe_usage(est_up, usage.prompt_tokens)
+                rtx.observe_prompt_usage(
+                    was_trimmed=was_trimmed,
+                    prompt_tokens=usage.prompt_tokens,
+                    sent_msg_count=sent_msg_count,
                 )
-                reserve_tokens = (
-                    int(getattr(self._llm, "output_token_reserve", 1024))
-                    if known_window is not None
-                    else 0
+            else:
+                rtx.clear_prompt_usage()
+                if not rtx.notified_usage_missing:
+                    self._on_notice("服务端没有返回 Token 用量。")
+                    rtx.notified_usage_missing = True
+
+            # 把模型回复记入会话历史（同时落盘）
+            session.append_message(assistant_message(turn))
+            budget = ACTIVE_SPEND_BUDGET.get()
+            if budget is not None and (
+                budget.unknown
+                or budget.spent > budget.limit
+                or (turn.tool_calls and budget.spent >= budget.limit)
+            ):
+                for call in turn.tool_calls:
+                    session.append_message(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "content": "未执行：本次运行费用预算已耗尽。",
+                        }
+                    )
+                raise AgentError(
+                    budget.message(), status=TurnStatus.MAX_TURNS, error_code="BUDGET_EXCEEDED"
                 )
-                trimmed = self._context_pipeline.assemble(
-                    system_prompt,
-                    session.messages,
-                    max_tokens=min(self._max_context_tokens, known_window)
-                    if known_window is not None
-                    else self._max_context_tokens,
-                    reserve_tokens=reserve_tokens,
-                    tool_schema_tokens=self._tools_meta(tools)[2],
-                    supports_vision=self._supports_vision,
-                    model_name=self._model or session.model or "",
-                )
-                request_messages = trimmed.messages
-                if trimmed.budget_exceeded:
-                    if known_window is not None and trimmed.estimated_tokens > known_window:
+
+            finish_reason = self._last_finish_reason
+            if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
+                if finish_reason == "length":
+                    kind = "structured" if self._output_schema is not None else "text"
+                    session.record_telemetry(
+                        "llm/truncation_detected",
+                        {
+                            "step": self._current_step,
+                            "kind": kind,
+                            "attempt": rtx.truncation_retries + 1,
+                        },
+                    )
+                    if self._output_schema is None:
+                        if rtx.record_truncation_retry():
+                            self._on_notice(
+                                f"模型输出因长度上限截断，正在尝试续写"
+                                f"（{rtx.truncation_retries}/{rtx.max_truncation_retries}）。"
+                            )
+                            session.append_message(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        "上一条回答因输出长度上限被截断。"
+                                        "请直接从中断处继续完成，不要重复已输出内容，"
+                                        "也不要重复执行已有副作用的操作。"
+                                    ),
+                                }
+                            )
+                            continue
                         raise AgentError(
-                            f"上下文估算 {trimmed.estimated_tokens} Token（含工具及输出预留）"
-                            f"超过模型窗口 {known_window}；不可裁剪内容已保留，"
-                            "请缩小输入或更换模型。",
-                            error_code="CONTEXT_BUDGET_EXCEEDED",
+                            f"模型输出在 {rtx.max_truncation_retries} 次续写后仍被长度上限"
+                            "截断，回答不完整。"
                         )
-                    if not notified_trim:
-                        self._on_notice(
-                            "不可裁剪的上下文超过配置目标，保留原文；当前预算非硬窗口。"
-                        )
-                if trimmed.dropped_images and not notified_vision_drop:
-                    target = self._model or session.model or "当前模型"
-                    self._on_notice(
-                        f"模型 {target} 不支持识图，本次请求已将 {trimmed.dropped_images} 张图片"
-                        "降级为文字占位（可用 /model 切换到支持识图的模型）。"
-                    )
-                    notified_vision_drop = True
-                if self._active_turn is not None:
-                    self._active_turn.add_harness("context_assembly", ms_since(ctx_started))
-                hard_trimmed = trimmed.hard_trimmed
-                was_trimmed = trimmed.was_trimmed
-                if hard_trimmed:
-                    self._workspace.clear_read_cache()
-                    if self._policy.mode("file_hint_mode") == "enforce":
-                        self._file_hints.retain_visible_hint(request_messages)
-                elif trimmed.compacted_tool_call_ids:
-                    self._workspace.evict_call_ids(trimmed.compacted_tool_call_ids)
-                if hard_trimmed and not notified_trim:
-                    self._on_notice(
-                        "上下文接近预算：省略了 "
-                        f"{trimmed.dropped_turns} 个较早轮次，缩短了 "
-                        f"{trimmed.shortened_tool_messages} 条工具输出，丢弃了 "
-                        f"{trimmed.dropped_messages} 条较早消息。"
-                    )
-                    notified_trim = True
-
-                # 请求模型并收齐这一轮结果（同时拿到这一轮的 Token 用量与耗时采样）
-                self._current_step += 1
-                prev_hashes = list(stats_for(session).prompt_hashes)
-                cache_note = stats_for(session).record_prompt(system_prompt, tools)
-                curr_hashes = list(stats_for(session).prompt_hashes)
-                changed_sections = (
-                    [
-                        title
-                        for idx, (title, digest) in enumerate(curr_hashes)
-                        if idx >= len(prev_hashes) or prev_hashes[idx] != (title, digest)
-                    ]
-                    if prev_hashes
-                    else []
-                )
-                if prev_hashes and len(prev_hashes) > len(curr_hashes):
-                    changed_sections.append("（末尾段被移除）")
-                if cache_note is not None:
-                    _log.info("前缀缓存变化 session=%s %s", session.id, cache_note)
-                sent_msg_count = len(session.messages)
-                trimmed_info = {
-                    "dropped_turns": trimmed.dropped_turns,
-                    "shortened_tools": trimmed.shortened_tool_messages,
-                    "dropped_messages": trimmed.dropped_messages,
-                }
-                try:
-                    turn, usage = await self._collect_turn(
-                        request_messages,
-                        tools,
-                        session_id=session.id,
-                        session=session,
-                        step=self._current_step,
-                        trimmed_info=trimmed_info,
-                        prefix_changed=bool(cache_note),
-                        prefix_changed_sections=changed_sections,
-                    )
-                except _HardSteerInterrupt:
-                    # 未落盘任何 assistant/tool 消息：协议完整无撕裂，立即回到顶部注入 hard 信封重算
-                    self._on_notice("收到硬转向指令，已中止当前生成并在下一步重新推演。")
-                    self._emit_status(StatusPhase.THINKING, "")
-                    self._emit_activity(StatusActivity.THINKING, "")
-                    continue
-
-                if usage is not None:
-                    call_timings = self._last_call_timings
-                    session.record_usage(
-                        usage,
-                        duration_ms=call_timings.get("duration_ms"),
-                        ttft_ms=call_timings.get("ttft_ms"),
-                        generation_ms=call_timings.get("stream_gen_ms"),
-                        model=getattr(self._llm, "model_name", None)
-                        or self._model
-                        or session.model,
-                        purpose="subagent" if session.depth > 0 else "main",
-                    )  # 累加到会话并写入带耗时/速率的 usage 事件
-                    self._on_usage(usage, session.usage)  # 打印本轮/累计用量
-                    # 裁剪后的消息也有准确的实际请求估算，可用于校准；
-                    # 只是不能用裁剪后的用量推断未裁剪完整历史。
-                    est_up = call_timings.get("estimated_prompt_tokens")
-                    if est_up and est_up > 0 and usage.prompt_tokens > 0:
-                        self._context_pipeline.observe_usage(est_up, usage.prompt_tokens)
-                    if not was_trimmed and usage.prompt_tokens > 0:
-                        last_prompt_tokens = usage.prompt_tokens
-                        last_prompt_msg_count = sent_msg_count
-                    else:
-                        last_prompt_tokens = None
-                        last_prompt_msg_count = 0
                 else:
-                    last_prompt_tokens = None
-                    last_prompt_msg_count = 0
-                    if not notified_usage_missing:
-                        self._on_notice("服务端没有返回 Token 用量。")
-                        notified_usage_missing = True
+                    rtx.reset_truncation_retries()
+                # 回合收尾守卫：若仍有在飞异步网页任务，等待其结算并继续下一拍注入结果
+                if self._web_async is not None and self._web_async.has_inflight():
+                    self._on_notice("尚有后台网页任务未完成，等待结果回注后继续收尾。")
+                    self._emit_status(StatusPhase.THINKING, "等待后台网页结果")
+                    await self._web_async.wait_all()
+                    continue
+                if self._output_schema is None:
+                    settled = rtx.settle_completed(turn.content)
+                    return settled.content, settled.tool_call_count
+                rtx.structured_attempts += 1
+                _, errors = parse_structured_text(turn.content, self._output_schema)
+                if not errors:
+                    settled = rtx.settle_completed(turn.content)
+                    return settled.content, settled.tool_call_count
+                if rtx.structured_attempts >= self._structured_max_attempts:
+                    raise AgentError(
+                        f"结构化输出在 {rtx.structured_attempts} 次尝试后仍不合法：{errors[0]}",
+                        status=TurnStatus.STRUCTURED_FAILED,
+                        error_code="STRUCTURED_FAILED",
+                    )
+                self._on_notice(
+                    f"结构化输出校验失败（第 {rtx.structured_attempts} 次）："
+                    f"{errors[0]}，让模型修正。"
+                )
+                session.append_message({"role": "user", "content": repair_message(errors)})
+                continue
 
-                # 把模型回复记入会话历史（同时落盘）
-                session.append_message(assistant_message(turn))
-                budget = ACTIVE_SPEND_BUDGET.get()
-                if budget is not None and (
-                    budget.unknown
-                    or budget.spent > budget.limit
-                    or (turn.tool_calls and budget.spent >= budget.limit)
-                ):
+            if finish_reason == "length":
+                within_retry = rtx.record_truncation_retry()
+                session.record_telemetry(
+                    "llm/truncation_detected",
+                    {
+                        "step": self._current_step,
+                        "kind": "tool_call",
+                        "attempt": rtx.truncation_retries,
+                        "tool_count": len(turn.tool_calls),
+                    },
+                )
+                if within_retry:
+                    self._on_notice(
+                        f"工具调用因输出长度上限被截断，已跳过执行并要求重新生成"
+                        f"（{rtx.truncation_retries}/{rtx.max_truncation_retries}）。"
+                    )
+                    # 为被截断的 tool_call 补齐合法 tool 消息，保持消息序列成对
                     for call in turn.tool_calls:
                         session.append_message(
                             {
                                 "role": "tool",
                                 "tool_call_id": call.id,
-                                "content": "未执行：本次运行费用预算已耗尽。",
+                                "content": (
+                                    "未执行：本轮模型输出因长度上限截断，"
+                                    "工具参数可能不完整。请精简回复后重新发起该调用。"
+                                ),
                             }
                         )
-                    raise AgentError(
-                        budget.message(), status=TurnStatus.MAX_TURNS, error_code="BUDGET_EXCEEDED"
-                    )
-
-                finish_reason = self._last_finish_reason
-                if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
-                    if finish_reason == "length":
-                        kind = "structured" if self._output_schema is not None else "text"
-                        session.record_telemetry(
-                            "llm/truncation_detected",
-                            {
-                                "step": self._current_step,
-                                "kind": kind,
-                                "attempt": truncation_retries + 1,
-                            },
-                        )
-                        if self._output_schema is None:
-                            truncation_retries += 1
-                            if truncation_retries <= max_truncation_retries:
-                                self._on_notice(
-                                    f"模型输出因长度上限截断，正在尝试续写"
-                                    f"（{truncation_retries}/{max_truncation_retries}）。"
-                                )
-                                session.append_message(
-                                    {
-                                        "role": "user",
-                                        "content": (
-                                            "上一条回答因输出长度上限被截断。"
-                                            "请直接从中断处继续完成，不要重复已输出内容，"
-                                            "也不要重复执行已有副作用的操作。"
-                                        ),
-                                    }
-                                )
-                                continue
-                            raise AgentError(
-                                f"模型输出在 {max_truncation_retries} 次续写后仍被长度上限截断，"
-                                "回答不完整。"
-                            )
-                    else:
-                        truncation_retries = 0
-                    # 回合收尾守卫：若仍有在飞异步网页任务，等待其结算并继续下一拍注入结果
-                    if self._web_async is not None and self._web_async.has_inflight():
-                        self._on_notice("尚有后台网页任务未完成，等待结果回注后继续收尾。")
-                        self._emit_status(StatusPhase.THINKING, "等待后台网页结果")
-                        await self._web_async.wait_all()
-                        continue
-                    if self._output_schema is None:
-                        return turn.content, tool_call_count  # 结束本轮，把最终文本交给调用方
-                    structured_attempts += 1
-                    _, errors = parse_structured_text(turn.content, self._output_schema)
-                    if not errors:
-                        return turn.content, tool_call_count
-                    if structured_attempts >= self._structured_max_attempts:
-                        raise AgentError(
-                            f"结构化输出在 {structured_attempts} 次尝试后仍不合法：{errors[0]}",
-                            status=TurnStatus.STRUCTURED_FAILED,
-                            error_code="STRUCTURED_FAILED",
-                        )
-                    self._on_notice(
-                        f"结构化输出校验失败（第 {structured_attempts} 次）："
-                        f"{errors[0]}，让模型修正。"
-                    )
-                    session.append_message({"role": "user", "content": repair_message(errors)})
                     continue
-
-                if finish_reason == "length":
-                    truncation_retries += 1
-                    session.record_telemetry(
-                        "llm/truncation_detected",
-                        {
-                            "step": self._current_step,
-                            "kind": "tool_call",
-                            "attempt": truncation_retries,
-                            "tool_count": len(turn.tool_calls),
-                        },
-                    )
-                    if truncation_retries <= max_truncation_retries:
-                        self._on_notice(
-                            f"工具调用因输出长度上限被截断，已跳过执行并要求重新生成"
-                            f"（{truncation_retries}/{max_truncation_retries}）。"
-                        )
-                        # 为被截断的 tool_call 补齐合法 tool 消息，保持消息序列成对
-                        for call in turn.tool_calls:
-                            session.append_message(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call.id,
-                                    "content": (
-                                        "未执行：本轮模型输出因长度上限截断，"
-                                        "工具参数可能不完整。请精简回复后重新发起该调用。"
-                                    ),
-                                }
-                            )
-                        continue
-                    raise AgentError(
-                        "工具调用因输出长度上限连续被截断，已中止以避免执行不完整调用。"
-                    )
-                truncation_retries = 0
-
-                calls = turn.tool_calls
-                if self._visible_registry is not self._registry:
-                    resolved_calls: list[ToolCall] = []
-                    for call in calls:
-                        resolved, disc = resolve_mcp_call_with_meta(self._registry, call)
-                        if disc is not None:
-                            self._pending_discovery[resolved.id] = disc
-                        resolved_calls.append(resolved)
-                    calls = resolved_calls
-                tool_call_count += len(calls)
-                from xsgent.agent.tools import bind_user_prompt, bind_web_async, bind_web_digest
-                from xsgent.agent.web_async import WebAsyncContext
-                from xsgent.agent.web_digest import WebDigestRuntime
-
-                bound_prompt = (
-                    (user_prompt if user_prompt is not None else question)
-                    if session.depth == 0 and is_user_turn
-                    else None
+                raise AgentError(
+                    "工具调用因输出长度上限连续被截断，已中止以避免执行不完整调用。"
                 )
+            rtx.reset_truncation_retries()
 
-                def _on_web_digest_usage(
-                    usage: TokenUsage, model_name: str | None, latency_ms: int
-                ) -> None:
-                    session.record_usage(
-                        usage,
-                        duration_ms=latency_ms,
-                        model=(
-                            model_name or self._web_digest_model or self._model or session.model
-                        ),
-                        purpose="web_digest",
-                    )
-                    self._on_usage(usage, session.usage)
+            calls = turn.tool_calls
+            if self._visible_registry is not self._registry:
+                resolved_calls: list[ToolCall] = []
+                for call in calls:
+                    resolved, disc = resolve_mcp_call_with_meta(self._registry, call)
+                    if disc is not None:
+                        self._pending_discovery[resolved.id] = disc
+                    resolved_calls.append(resolved)
+                calls = resolved_calls
+            rtx.record_tool_calls(len(calls))
+            from xsgent.agent.tools import bind_user_prompt, bind_web_async, bind_web_digest
+            from xsgent.agent.web_async import WebAsyncContext
+            from xsgent.agent.web_digest import WebDigestRuntime
 
-                digest_runtime = WebDigestRuntime(
-                    llm=self._web_digest_llm,
-                    model=self._web_digest_model or self._model or session.model,
-                    on_usage=_on_web_digest_usage,
-                )
-                async_ctx = WebAsyncContext(
-                    manager=self._get_web_async(),
-                    request_id=effective_request_id,
-                    owner_branch_id=self._branch_id,
-                )
-                with (
-                    bind_user_prompt(bound_prompt),
-                    bind_web_digest(digest_runtime),
-                    bind_web_async(async_ctx),
-                ):
-                    results = await self._run_tool_batch(calls, session, repeats)
-                if any(call.name == BRANCH_SPAWN_TOOL for call in calls):
-                    delegated_in_turn = True
-                nudge = ""
-                if can_delegate and not delegated_in_turn and not parallel_nudge_sent:
-                    for call, result in zip(calls, results, strict=True):
-                        if call.name == "ssh_exec" and result.ok:
-                            ssh_calls_in_turn += 1
-                            try:
-                                parsed_args = json.loads(call.arguments or "{}")
-                                host = str(parsed_args.get("host") or "").strip()
-                            except ValueError:
-                                host = ""
-                            if host:
-                                ssh_hosts_in_turn.add(host)
-                    pending_todos = sum(1 for item in session.todos if item.status == "pending")
-                    if any(call.name == "todo_write" for call in calls) and pending_todos >= 3:
-                        nudge = (
-                            f"\n\n[并行提示] 清单当前有 {pending_todos} 项待办：独立只读取证或"
-                            "互不重叠的修改可同轮并发调用 `branch_spawn(wait=false, ...)`"
-                            "（选对应 `role`）；依赖项传 `depends_on`，关键线索用 `signal_emit`。"
-                        )
-                        if len(calls) == 1:
-                            nudge += "（请把 `todo_write` 与实际工具调用同批发出，勿单独占一轮。）"
-                            todo_only_nudge_sent = True
-                    elif len(ssh_hosts_in_turn) >= 2 or ssh_calls_in_turn >= 3:
-                        nudge = (
-                            "\n\n[并行提示] 本回合已多次执行远端 `ssh_exec`：若涉及多台主机或"
-                            '多条独立排查假设，请同轮并发派发 `branch_spawn(role="sys-triage", '
-                            "wait=false)` 隔离采样并通过 `signal_emit` 同步关键证据。"
-                        )
-                todo_only_nudge = ""
-                if (
-                    not nudge
-                    and not todo_only_nudge_sent
-                    and len(calls) == 1
-                    and calls[0].name == "todo_write"
-                    and results[0].ok
-                ):
-                    todo_only_nudge = (
-                        "\n\n[效率提示] 下次创建或更新 `todo_write` 时，请与首批/下一步实际"
-                        "读取、搜索、编辑或验证工具同批发出，避免单独占一轮往返。"
-                    )
-                    todo_only_nudge_sent = True
-                for idx, (call, result) in enumerate(zip(calls, results, strict=True)):
-                    if (
-                        call.name
-                        in (
-                            "write_file",
-                            "edit_file",
-                            "multi_edit",
-                        )
-                        and result.ok
-                    ):
-                        did_write = True
-                    content = result.output
-                    if nudge and idx == len(results) - 1:
-                        content += nudge
-                        parallel_nudge_sent = True
-                    elif todo_only_nudge and idx == len(results) - 1:
-                        content += todo_only_nudge
-                    # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
-                    session.append_message(
-                        {"role": "tool", "tool_call_id": call.id, "content": content}
-                    )
-                    self._record_branch_receipt(call, content)
-                stuck = next(
-                    (
-                        call
-                        for call, result in zip(calls, results, strict=True)
-                        if result.reason_code is ReasonCode.REPEAT_STOP
-                    ),
-                    None,
-                )
-                if stuck is not None:
-                    raise AgentError(
-                        f"模型用相同参数连续 {REPEAT_STOP_AT} 次调用 {stuck.name}，"
-                        "疑似卡在循环里，已停止本回合。可以补充信息后继续。",
-                        status=TurnStatus.REPEAT_STOP,
-                        error_code="REPEAT_STOP",
-                    )
-                # 工具批次结束，下一轮模型请求前回到“思考中”
-                self._emit_status(StatusPhase.THINKING, "")
-                self._emit_activity(StatusActivity.THINKING, "")
-
-            # 循环跑满 max_turns 仍未得到最终回答：停下来并明确报错
-            raise AgentError(
-                f"已达到单回合最大模型请求次数 {self._max_turns}，停止执行；"
-                "发一条消息（例如“继续”）即可接着做，或在配置里调大 max_turns。",
-                status=TurnStatus.MAX_TURNS,
-                error_code="MAX_TURNS",
+            bound_prompt = (
+                (user_prompt if user_prompt is not None else question)
+                if session.depth == 0 and is_user_turn
+                else None
             )
-        finally:
-            if self._web_async is not None:
-                with contextlib.suppress(Exception):
-                    await self._web_async.aclose()
-            CURRENT_FREEZE_SESSION_ID.reset(freeze_ctx_token)
-            self._active_request_id = prev_round_request_id
-            self._approval.end_turn()  # 本轮结束，关闭审批窗口
-            if self._ask is not None:
-                self._ask.end_turn()
+
+            def _on_web_digest_usage(
+                usage: TokenUsage, model_name: str | None, latency_ms: int
+            ) -> None:
+                session.record_usage(
+                    usage,
+                    duration_ms=latency_ms,
+                    model=(
+                        model_name or self._web_digest_model or self._model or session.model
+                    ),
+                    purpose="web_digest",
+                )
+                self._on_usage(usage, session.usage)
+
+            digest_runtime = WebDigestRuntime(
+                llm=self._web_digest_llm,
+                model=self._web_digest_model or self._model or session.model,
+                on_usage=_on_web_digest_usage,
+            )
+            async_ctx = WebAsyncContext(
+                manager=self._get_web_async(),
+                request_id=effective_request_id,
+                owner_branch_id=self._branch_id,
+            )
+            with (
+                bind_user_prompt(bound_prompt),
+                bind_web_digest(digest_runtime),
+                bind_web_async(async_ctx),
+            ):
+                results = await self._run_tool_batch(calls, session, repeats)
+            if any(call.name == BRANCH_SPAWN_TOOL for call in calls):
+                rtx.delegated_in_turn = True
+            if can_delegate and not rtx.delegated_in_turn and not rtx.parallel_nudge_sent:
+                for call, result in zip(calls, results, strict=True):
+                    if call.name == "ssh_exec" and result.ok:
+                        try:
+                            parsed_args = json.loads(call.arguments or "{}")
+                            host = str(parsed_args.get("host") or "")
+                        except ValueError:
+                            host = ""
+                        rtx.record_ssh_call(host)
+            pending_todos = sum(1 for item in session.todos if item.status == "pending")
+            nudge = rtx.compute_parallel_nudge(
+                can_delegate=can_delegate,
+                has_todo_write=any(call.name == "todo_write" for call in calls),
+                pending_todos=pending_todos,
+                call_count=len(calls),
+            )
+            todo_only_nudge = rtx.compute_todo_only_nudge(
+                has_parallel_nudge=bool(nudge),
+                call_count=len(calls),
+                first_tool_name=calls[0].name if calls else "",
+                first_tool_ok=bool(results and results[0].ok),
+            )
+            for idx, (call, result) in enumerate(zip(calls, results, strict=True)):
+                if (
+                    call.name
+                    in (
+                        "write_file",
+                        "edit_file",
+                        "multi_edit",
+                    )
+                    and result.ok
+                ):
+                    rtx.mark_write_succeeded()
+                content = result.output
+                if nudge and idx == len(results) - 1:
+                    content += nudge
+                    rtx.parallel_nudge_sent = True
+                elif todo_only_nudge and idx == len(results) - 1:
+                    content += todo_only_nudge
+                # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
+                session.append_message(
+                    {"role": "tool", "tool_call_id": call.id, "content": content}
+                )
+                self._record_branch_receipt(call, content)
+            stuck = next(
+                (
+                    call
+                    for call, result in zip(calls, results, strict=True)
+                    if result.reason_code is ReasonCode.REPEAT_STOP
+                ),
+                None,
+            )
+            if stuck is not None:
+                raise AgentError(
+                    f"模型用相同参数连续 {REPEAT_STOP_AT} 次调用 {stuck.name}，"
+                    "疑似卡在循环里，已停止本回合。可以补充信息后继续。",
+                    status=TurnStatus.REPEAT_STOP,
+                    error_code="REPEAT_STOP",
+                )
+            # 工具批次结束，下一轮模型请求前回到“思考中”
+            self._emit_status(StatusPhase.THINKING, "")
+            self._emit_activity(StatusActivity.THINKING, "")
+
+        # 循环跑满 max_turns 仍未得到最终回答：停下来并明确报错
+        raise AgentError(
+            f"已达到单回合最大模型请求次数 {self._max_turns}，停止执行；"
+            "发一条消息（例如“继续”）即可接着做，或在配置里调大 max_turns。",
+            status=TurnStatus.MAX_TURNS,
+            error_code="MAX_TURNS",
+        )
+
 
     @staticmethod
     def _goal_round_fingerprint(round_messages: Sequence[Any]) -> str:

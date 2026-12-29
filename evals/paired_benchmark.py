@@ -24,6 +24,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import functools
 import hashlib
 import importlib.util
 import json
@@ -35,11 +37,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard, cast
 
 EVALS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVALS_DIR.parent
@@ -126,6 +128,7 @@ STRICT_COMPARABILITY_FIELDS: tuple[str, ...] = (
     "model",
     "reasoning_effort",
     "harness_dirty",
+    "benchmark_mode",
 )
 SECONDARY_COMPARABILITY_FIELDS: tuple[str, ...] = (
     "harness_git_sha",
@@ -162,19 +165,17 @@ def _sha256_json(data: Any, length: int = 16) -> str:
 
 
 def compute_task_set_hash(tasks: Sequence[Any]) -> str:
-    """对任务集合（ID、task.toml 原文与 files/ 文件内容哈希）计算稳定指纹。"""
+    """Hash inputs and hidden checker/solution files, excluding generated Python caches."""
     h = hashlib.sha256()
     for task in sorted(tasks, key=lambda t: t.id):
         h.update(f"TASK:{task.id}\n".encode())
-        toml_path = Path(task.dir) / "task.toml"
-        if toml_path.is_file():
-            h.update(toml_path.read_bytes())
-        files_dir = Path(task.files_dir)
-        if files_dir.is_dir():
-            for fp in sorted(p for p in files_dir.rglob("*") if p.is_file()):
-                rel = fp.relative_to(files_dir).as_posix()
-                h.update(f"FILE:{rel}\n".encode())
-                h.update(fp.read_bytes())
+        task_dir = Path(task.dir)
+        for fp in sorted(p for p in task_dir.rglob("*") if p.is_file()):
+            rel = fp.relative_to(task_dir)
+            if "__pycache__" in rel.parts or ".git" in rel.parts or fp.suffix == ".pyc":
+                continue
+            h.update(f"FILE:{rel.as_posix()}\n".encode())
+            h.update(fp.read_bytes())
     return h.hexdigest()[:16]
 
 
@@ -215,6 +216,101 @@ def _read_harness_git_info() -> dict[str, Any]:
         }
 
 
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    """原子写入 JSON 检查点，避免中途中断损坏已完成样本。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _probe_live_harness(command: Sequence[str]) -> dict[str, Any]:
+    """Verify the actual interpreter's editable checkout without a model call.
+
+    Arbitrary wrapper commands cannot reliably identify the code they execute.
+    Require a Python executable with the exact -m xsgent entry point.
+    """
+    if len(command) != 3 or list(command[1:]) != ["-m", "xsgent"]:
+        raise ValueError("真实评测需要可验证的 Python 路径 + -m xsgent；不支持不透明包装命令")
+    executable = Path(command[0])
+    if not executable.is_absolute() or not executable.is_file():
+        raise ValueError("真实评测需要绝对解释器路径")
+    probe = """
+import hashlib, json, tempfile
+from pathlib import Path
+from xsgent.agent import telemetry
+from xsgent.agent.git_state import run_internal_git
+root = Path(telemetry.__file__).resolve().parents[3]
+sha = run_internal_git(root, "rev-parse", "HEAD", timeout=5)
+status = run_internal_git(
+    root, "status", "--porcelain", "--untracked-files=all", "--", "src/",
+    timeout=5, disable_filters=True,
+)
+if sha.returncode != 0 or status.returncode != 0:
+    raise RuntimeError("unverified checkout")
+fp = telemetry.harness_fingerprint()
+fp["harness_git_sha"] = sha.stdout.strip()
+fp["harness_dirty"] = bool(status.stdout.strip())
+from xsgent.agent.tools import build_default_registry
+with tempfile.TemporaryDirectory(prefix="xsgent-eval-tools-") as tmp:
+    schemas = build_default_registry(Path(tmp)).schemas()
+fp["tools_hash"] = hashlib.sha256(json.dumps(
+    schemas, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+).encode("utf-8")).hexdigest()[:16]
+print(json.dumps(fp))
+"""
+    try:
+        with tempfile.TemporaryDirectory(prefix="xsgent-eval-probe-") as tmp:
+            result = subprocess.run(
+                [str(executable), "-c", probe],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=True,
+                stdin=subprocess.DEVNULL,
+            )
+        info = json.loads(result.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+        raise ValueError("真实评测无法验证被测 Harness 源码版本") from exc
+    if (
+        not isinstance(info, dict)
+        or not isinstance(info.get("harness_git_sha"), str)
+        or len(info["harness_git_sha"]) not in (40, 64)
+        or info.get("harness_dirty") is not False
+    ):
+        raise ValueError("真实评测被测 Harness 必须是可验证的干净 Git 签出")
+    return info
+
+
+def _finite_nonnegative(value: Any) -> TypeGuard[int | float]:
+    return (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
+def _read_evaluator_sha() -> str | None:
+    try:
+        from xsgent.agent.git_state import run_internal_git
+
+        result = run_internal_git(REPO_ROOT, "rev-parse", "HEAD", timeout=5)
+        return result.stdout.strip() if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def build_experiment_fingerprint(
     tasks: Sequence[Any],
     *,
@@ -226,10 +322,28 @@ def build_experiment_fingerprint(
     prompt_hash: str | None = None,
     task_set_hash: str | None = None,
     harness_info: dict[str, Any] | None = None,
+    evaluator_git_sha: str | None = None,
+    harness_command: str | None = None,
 ) -> dict[str, Any]:
     """生成完整实验指纹，用于严格控制实验变量与可比性校验。"""
-    hinfo = dict(harness_info) if harness_info is not None else _read_harness_git_info()
+    local_info = _read_harness_git_info()
+    hinfo = dict(harness_info) if harness_info is not None else local_info
+    eval_cmd = harness_command if harness_command is not None else os.environ.get("XSGENT_EVAL_CMD")
     return {
+        "evaluator_git_sha": (
+            evaluator_git_sha if evaluator_git_sha is not None else _read_evaluator_sha()
+        ),
+        "harness_command": eval_cmd or None,
+        "evaluator_source_hash": _sha256_json(
+            {
+                p.name: _sha256_text(p.read_text(encoding="utf-8"))
+                for p in (
+                    EVALS_DIR / "paired_benchmark.py",
+                    EVALS_DIR / "run.py",
+                    EVALS_DIR / "checklib.py",
+                )
+            }
+        ),
         "harness_git_sha": hinfo.get("harness_git_sha"),
         "harness_dirty": bool(hinfo.get("harness_dirty", False)),
         "harness_source_hash": hinfo.get("harness_source_hash"),
@@ -261,6 +375,8 @@ def _split_comparability(
         vb = fp_b.get(key)
         if va != vb:
             reasons.append(f"{key} 不一致：{va!r} vs {vb!r}")
+    if fp_a.get("evaluator_source_hash") != fp_b.get("evaluator_source_hash"):
+        reasons.append("evaluator_source_hash 不一致")
     either_dirty = bool(fp_a.get("harness_dirty") or fp_b.get("harness_dirty"))
     if fp_a.get("harness_source_hash") != fp_b.get("harness_source_hash"):
         if either_dirty:
@@ -586,13 +702,17 @@ def compare_reports(
         raise ValueError(f"报告 A 中不存在策略 {strategy_a!r}")
     if strategy_b not in results_b:
         raise ValueError(f"报告 B 中不存在策略 {strategy_b!r}")
+    fp_a = dict(report_a.get("fingerprint") or {})
+    fp_b = dict(report_b.get("fingerprint") or {})
+    fp_a["benchmark_mode"] = report_a.get("mode") or fp_a.get("benchmark_mode")
+    fp_b["benchmark_mode"] = report_b.get("mode") or fp_b.get("benchmark_mode")
     return compare_paired(
         f"A:{strategy_a}",
         results_a[strategy_a],
         f"B:{strategy_b}",
         results_b[strategy_b],
-        fingerprint_a=report_a.get("fingerprint"),
-        fingerprint_b=report_b.get("fingerprint"),
+        fingerprint_a=fp_a,
+        fingerprint_b=fp_b,
         allow_commit_diff=allow_commit_diff,
         seed=seed,
     )
@@ -883,6 +1003,8 @@ def _real_run_task(
     model: str | None,
     reasoning_effort: str | None,
     permission: str,
+    per_attempt_budget_usd: float | None = None,
+    command_prefix: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """真实执行一次 xsgent run，复用 evals/run.py 的工作区准备、检查与会话统计。"""
     tmp = Path(tempfile.mkdtemp(prefix=f"xsgent-paired-{strategy.name}-{task.id}-"))
@@ -892,7 +1014,7 @@ def _real_run_task(
     runner.prepare_workspace(task, workspace)
     prompt = f"{strategy.instruction}\n\n{task.prompt}"
     command = [
-        *runner.xsgent_command(),
+        *(command_prefix if command_prefix is not None else runner.xsgent_command()),
         "run",
         "--output-format",
         "json",
@@ -900,8 +1022,10 @@ def _real_run_task(
         permission,
         "--cwd",
         str(workspace),
-        prompt,
     ]
+    if per_attempt_budget_usd is not None:
+        command.extend(["--max-budget-usd", str(per_attempt_budget_usd)])
+    command.append(prompt)
     env = dict(os.environ)
     env["XSGENT_HOME"] = str(home)
     if model:
@@ -958,6 +1082,24 @@ def _real_run_task(
 
     session_id = payload.get("session_id")
     sessions_dir = home / "sessions"
+    record["observed_harness_sha"] = None
+    record["observed_main_models"] = []
+    if isinstance(session_id, str) and session_id:
+        from xsgent.agent.session import SessionStore
+
+        try:
+            store = SessionStore(sessions_dir)
+            models: set[str] = set()
+            for event in store.read_events(session_id):
+                if event.get("type") == "meta":
+                    record["observed_harness_sha"] = event.get("harness_git_sha")
+                if event.get("type") == "llm/call" and event.get("purpose") == "main":
+                    observed_model = event.get("model")
+                    if isinstance(observed_model, str) and observed_model:
+                        models.add(observed_model)
+            record["observed_main_models"] = sorted(models)
+        except (OSError, ValueError):
+            pass
     s_stats = dict(runner.session_stats(session_id, sessions_dir=sessions_dir))
     combined_tokens = s_stats.pop("combined_tokens", None)
     main_tokens = s_stats.pop("main_tokens", None)
@@ -966,6 +1108,9 @@ def _real_run_task(
         record["tokens"] = combined_tokens
     record["main_tokens"] = main_tokens
     record["subagent_tokens"] = subagent_tokens
+    record["usage_verified"] = isinstance(combined_tokens, dict) and _finite_nonnegative(
+        combined_tokens.get("total_tokens")
+    )
     record.update(s_stats)
     asked, denied = _approval_counts_from_session(session_id, sessions_dir=sessions_dir)
     record["approvals_asked"] = asked
@@ -988,80 +1133,58 @@ def _real_run_task(
 # ---------------- 报告生成与渲染 ----------------
 
 
-def run_benchmark(
-    tasks: Sequence[Any],
+def _observed_matches(expected: Any, observed: Any) -> bool:
+    return (
+        isinstance(expected, str)
+        and isinstance(observed, str)
+        and len(observed) in (7, 40, 64)
+        and all(ch in "0123456789abcdefABCDEF" for ch in observed)
+        and expected.casefold().startswith(observed.casefold())
+    )
+
+
+def _record_total_tokens(rec: dict[str, Any]) -> int | None:
+    toks = rec.get("tokens")
+    if isinstance(toks, dict) and _finite_nonnegative(toks.get("total_tokens")):
+        return int(toks["total_tokens"])
+    return None
+
+
+def _validate_resume_checkpoint(
+    prev: dict[str, Any],
     *,
-    strategies: Sequence[str] = DEFAULT_STRATEGIES,
-    repeat: int = 1,
-    model: str | None = None,
-    reasoning_effort: str | None = None,
-    permission: str = "workspace-write",
-    baseline: str | None = None,
-    fake: bool = False,
-    seed: int = 42,
+    fingerprint: dict[str, Any],
+    strategies: Sequence[str],
+) -> None:
+    """校验断点续跑文件的实验指纹与策略集合一致，防止混入不兼容样本。"""
+    prev_fp = prev.get("fingerprint")
+    if not isinstance(prev_fp, dict):
+        raise ValueError("断点续跑文件缺少有效 fingerprint")
+    for key in sorted(set(prev_fp) | set(fingerprint)):
+        if prev_fp.get(key) != fingerprint.get(key):
+            raise ValueError(
+                f"断点续跑指纹不一致（{key}）：{prev_fp.get(key)!r} != {fingerprint.get(key)!r}"
+            )
+    prev_strats = list((prev.get("results_by_strategy") or {}).keys())
+    if prev_strats != list(strategies):
+        raise ValueError(f"断点续跑策略集合不一致：{prev_strats!r} != {list(strategies)!r}")
+
+
+def _assemble_report(
+    *,
+    started_at: str,
+    fake: bool,
+    base: str,
+    seed: int,
+    fingerprint: dict[str, Any],
+    strategy_configs: dict[str, dict[str, Any]],
+    results_by_strategy: dict[str, list[dict[str, Any]]],
+    strategies: Sequence[str],
+    budget_guard: dict[str, Any],
 ) -> dict[str, Any]:
-    """执行配对对照评测并返回完整报告字典。"""
-    if repeat <= 0:
-        raise ValueError("repeat 必须为正整数")
-    unknown = [s for s in strategies if s not in STRATEGIES]
-    if unknown:
-        raise ValueError(f"未知策略：{unknown}；可选：{list(STRATEGIES)}")
-    if not strategies:
-        raise ValueError("至少需要指定一个策略")
-    runner = _load_eval_runner()
-
-    effective_model = model or os.environ.get("XSGENT_MODEL") or ("fake-model" if fake else None)
-    fingerprint = build_experiment_fingerprint(
-        tasks,
-        model=effective_model,
-        reasoning_effort=reasoning_effort,
-        permission_mode=permission,
-        repeat=repeat,
-    )
-
-    results_by_strategy: dict[str, list[dict[str, Any]]] = {name: [] for name in strategies}
-    summary_by_strategy: dict[str, dict[str, Any]] = {}
-    strategy_configs: dict[str, dict[str, Any]] = {}
-    for name in strategies:
-        spec = STRATEGIES[name]
-        strategy_configs[name] = {
-            "title": spec.title,
-            "description": spec.description,
-            "strategy_prompt_hash": _sha256_text(spec.instruction),
-            "uses_subagent": spec.uses_subagent,
-            "uses_worktree": spec.uses_worktree,
-            "uses_swarm": spec.uses_swarm,
-            "uses_verifier": spec.uses_verifier,
-        }
-
-    # 按 (attempt, task, strategy) 交错执行各策略，降低时间漂移偏差
-    active_tasks = [t for t in tasks if fake or not t.missing_requirements()]
-    for attempt in range(1, repeat + 1):
-        for task in active_tasks:
-            for name in strategies:
-                spec = STRATEGIES[name]
-                if fake:
-                    rec = _fake_run_task(task, spec, attempt=attempt, seed=seed)
-                else:
-                    rec = _real_run_task(
-                        runner,
-                        task,
-                        spec,
-                        attempt=attempt,
-                        model=effective_model,
-                        reasoning_effort=reasoning_effort,
-                        permission=permission,
-                    )
-                results_by_strategy[name].append(rec)
-
-    for name in strategies:
-        summary_by_strategy[name] = summarize_strategy(results_by_strategy[name])
-
-    base = (
-        baseline
-        if baseline in results_by_strategy
-        else ("single" if "single" in results_by_strategy else strategies[0])
-    )
+    summary_by_strategy = {
+        name: summarize_strategy(results_by_strategy[name]) for name in strategies
+    }
     comparisons: list[dict[str, Any]] = []
     for name in strategies:
         if name == base:
@@ -1077,19 +1200,363 @@ def run_benchmark(
                 seed=seed,
             )
         )
-
     return {
         "schema_version": 1,
-        "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "started_at": started_at,
         "mode": "fake" if fake else "live",
         "baseline": base,
         "seed": seed,
         "fingerprint": fingerprint,
+        "budget_guard": budget_guard,
         "strategy_configs": strategy_configs,
         "results_by_strategy": results_by_strategy,
         "summary_by_strategy": summary_by_strategy,
         "comparisons": comparisons,
     }
+
+
+def _lock_checkpoint[**P](
+    fn: Callable[P, dict[str, Any]],
+) -> Callable[P, dict[str, Any]]:
+    """Prevent concurrent runs from admitting attempts against the same budget ledger."""
+
+    @functools.wraps(fn)
+    def locked(*args: P.args, **kwargs: P.kwargs) -> dict[str, Any]:
+        options = cast(dict[str, Any], kwargs)
+        path = options.get("checkpoint_path") or options.get("resume_path")
+        if path is None:
+            return fn(*args, **kwargs)
+        checkpoint = Path(path).resolve()
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = checkpoint.with_name(checkpoint.name + ".lock")
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as exc:
+            raise ValueError("评测检查点正在使用或存在未核对锁；禁止并发运行") from exc
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+            return fn(*args, **kwargs)
+        finally:
+            lock_path.unlink(missing_ok=True)
+
+    return locked
+
+
+@_lock_checkpoint
+def run_benchmark(
+    tasks: Sequence[Any],
+    *,
+    strategies: Sequence[str] = DEFAULT_STRATEGIES,
+    repeat: int = 1,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    permission: str = "workspace-write",
+    baseline: str | None = None,
+    fake: bool = False,
+    seed: int = 42,
+    max_cost_usd: float | None = None,
+    max_tokens: int | None = None,
+    per_attempt_budget_usd: float | None = None,
+    checkpoint_path: Path | None = None,
+    resume_path: Path | None = None,
+    task_runner: Callable[[Any, StrategySpec, int], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """执行配对对照评测并返回完整报告字典（支持累计预算熔断与逐次原子检查点）。"""
+    if repeat <= 0:
+        raise ValueError("repeat 必须为正整数")
+    if max_cost_usd is not None and (not _finite_nonnegative(max_cost_usd) or max_cost_usd <= 0):
+        raise ValueError("max_cost_usd 必须大于 0")
+    if max_tokens is not None and (not _finite_nonnegative(max_tokens) or max_tokens <= 0):
+        raise ValueError("max_tokens 必须大于 0")
+    if per_attempt_budget_usd is not None and (
+        not _finite_nonnegative(per_attempt_budget_usd) or per_attempt_budget_usd <= 0
+    ):
+        raise ValueError("per_attempt_budget_usd 必须为有限正数")
+    if len(set(strategies)) != len(strategies):
+        raise ValueError("策略不得重复")
+    unknown = [s for s in strategies if s not in STRATEGIES]
+    if unknown:
+        raise ValueError(f"未知策略：{unknown}；可选：{list(STRATEGIES)}")
+    if not strategies:
+        raise ValueError("至少需要指定一个策略")
+    runner = _load_eval_runner()
+
+    effective_model = model or os.environ.get("XSGENT_MODEL") or ("fake-model" if fake else None)
+    if resume_path is not None and not resume_path.is_file():
+        raise ValueError("断点续跑文件不存在")
+    if not fake:
+        if task_runner is not None:
+            raise ValueError("注入测试 runner 只允许 fake 模式")
+        if not effective_model or max_cost_usd is None or max_tokens is None:
+            raise ValueError("真实评测必须明确模型、累计费用与 token 上限")
+        if checkpoint_path is None:
+            raise ValueError("真实评测必须提供逐次检查点路径")
+        if resume_path is not None and resume_path.resolve() != checkpoint_path.resolve():
+            raise ValueError("真实续跑必须使用同一份检查点")
+        if resume_path is None and checkpoint_path.exists():
+            raise ValueError("检查点已存在；请显式续跑或使用新路径")
+    command = runner.xsgent_command() if not fake else None
+    target_info = _probe_live_harness(command) if command is not None else None
+    fingerprint = build_experiment_fingerprint(
+        tasks,
+        model=effective_model,
+        reasoning_effort=reasoning_effort,
+        permission_mode=permission,
+        repeat=repeat,
+        harness_info=target_info,
+        tools_hash=target_info.get("tools_hash") if target_info is not None else None,
+        harness_command=" ".join(command) if command is not None else None,
+    )
+
+    fingerprint["benchmark_mode"] = "fake" if fake else "live"
+
+    results_by_strategy: dict[str, list[dict[str, Any]]] = {name: [] for name in strategies}
+    strategy_configs: dict[str, dict[str, Any]] = {}
+    for name in strategies:
+        spec = STRATEGIES[name]
+        strategy_configs[name] = {
+            "title": spec.title,
+            "description": spec.description,
+            "strategy_prompt_hash": _sha256_text(spec.instruction),
+            "uses_subagent": spec.uses_subagent,
+            "uses_worktree": spec.uses_worktree,
+            "uses_swarm": spec.uses_swarm,
+            "uses_verifier": spec.uses_verifier,
+        }
+
+    base = (
+        baseline
+        if baseline in results_by_strategy
+        else ("single" if "single" in results_by_strategy else strategies[0])
+    )
+    started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    settled_keys: set[tuple[int, str, str]] = set()
+    spent_cost_usd = 0.0
+    spent_tokens = 0
+    if resume_path is not None and resume_path.is_file():
+        prev = json.loads(resume_path.read_text(encoding="utf-8"))
+        _validate_resume_checkpoint(prev, fingerprint=fingerprint, strategies=strategies)
+        if (
+            prev.get("mode") != ("fake" if fake else "live")
+            or prev.get("seed") != seed
+            or prev.get("baseline") != base
+        ):
+            raise ValueError("断点续跑模式、seed 或基线不一致")
+        if prev.get("strategy_configs") != strategy_configs:
+            raise ValueError("断点续跑策略配置不一致")
+        prior_guard = prev.get("budget_guard") or {}
+        if prior_guard.get("in_flight") is not None:
+            raise ValueError("存在未结算尝试，需人工核对用量和检查点后才能继续")
+        if isinstance(prev.get("started_at"), str):
+            started_at = prev["started_at"]
+        prev_results = prev.get("results_by_strategy") or {}
+        for name in strategies:
+            for rec in prev_results.get(name) or []:
+                if not isinstance(rec, dict):
+                    raise ValueError("断点续跑包含非法记录")
+                attempt_no = rec.get("attempt")
+                task_id = rec.get("task")
+                if (
+                    type(attempt_no) is not int
+                    or not 1 <= attempt_no <= repeat
+                    or task_id not in {str(t.id) for t in tasks}
+                    or rec.get("strategy") != name
+                ):
+                    raise ValueError("断点续跑包含越界或不一致样本")
+                key = (attempt_no, str(task_id), name)
+                if key in settled_keys:
+                    raise ValueError("断点续跑包含重复样本")
+                if max_cost_usd is not None and (
+                    not _finite_nonnegative(rec.get("cost_usd"))
+                    or (not fake and rec.get("cost_complete") is not True)
+                ):
+                    raise ValueError("断点续跑存在未核实费用，不允许继续")
+                if max_tokens is not None and (
+                    _record_total_tokens(rec) is None
+                    or (not fake and rec.get("usage_verified") is not True)
+                ):
+                    raise ValueError("断点续跑存在未核实用量，不允许继续")
+                if not fake and not _observed_matches(
+                    fingerprint["harness_git_sha"], rec.get("observed_harness_sha")
+                ):
+                    raise ValueError("断点续跑样本的实际 Harness 版本无法验证")
+                if not fake and rec.get("observed_main_models") != [effective_model]:
+                    raise ValueError("断点续跑模型观测不一致或缺失")
+                settled_keys.add(key)
+                results_by_strategy[name].append(rec)
+                if _finite_nonnegative(rec.get("cost_usd")):
+                    spent_cost_usd += float(rec["cost_usd"])
+                tok = _record_total_tokens(rec)
+                if tok is not None:
+                    spent_tokens += tok
+
+    # 按 (attempt, task, strategy) 交错执行各策略，降低时间漂移偏差
+    active_tasks = [t for t in tasks if fake or not t.missing_requirements()]
+    planned_attempts = repeat * len(active_tasks) * len(strategies)
+    stopped_early = False
+    stop_reason: str | None = None
+    in_flight: dict[str, Any] | None = None
+
+    def _current_guard() -> dict[str, Any]:
+        return {
+            "max_cost_usd": max_cost_usd,
+            "max_tokens": max_tokens,
+            "per_attempt_budget_usd": per_attempt_budget_usd,
+            "spent_cost_usd": round(spent_cost_usd, 6),
+            "spent_tokens": spent_tokens,
+            "stopped_early": stopped_early,
+            "stop_reason": stop_reason,
+            "completed_attempts": len(settled_keys),
+            "in_flight": in_flight,
+            "planned_attempts": planned_attempts,
+            "cost_samples_known": sum(
+                _finite_nonnegative(r.get("cost_usd")) and (fake or r.get("cost_complete") is True)
+                for rows in results_by_strategy.values()
+                for r in rows
+            ),
+            "token_samples_known": sum(
+                _record_total_tokens(r) is not None and (fake or r.get("usage_verified") is True)
+                for rows in results_by_strategy.values()
+                for r in rows
+            ),
+        }
+
+    def _save_checkpoint() -> None:
+        if checkpoint_path is not None:
+            _atomic_write_json(
+                checkpoint_path,
+                _assemble_report(
+                    started_at=started_at,
+                    fake=fake,
+                    base=base,
+                    seed=seed,
+                    fingerprint=fingerprint,
+                    strategy_configs=strategy_configs,
+                    results_by_strategy=results_by_strategy,
+                    strategies=strategies,
+                    budget_guard=_current_guard(),
+                ),
+            )
+
+    for attempt in range(1, repeat + 1):
+        if stopped_early:
+            break
+        for task in active_tasks:
+            if stopped_early:
+                break
+            for name in strategies:
+                key = (attempt, str(task.id), name)
+                if key in settled_keys:
+                    continue
+                if max_cost_usd is not None and spent_cost_usd >= max_cost_usd:
+                    stopped_early = True
+                    stop_reason = "max_cost_usd_reached"
+                    break
+                if max_tokens is not None and spent_tokens >= max_tokens:
+                    stopped_early = True
+                    stop_reason = "max_tokens_reached"
+                    break
+
+                if command is not None:
+                    try:
+                        unchanged_harness = _probe_live_harness(command) == target_info
+                    except ValueError:
+                        unchanged_harness = False
+                    if not unchanged_harness:
+                        stopped_early = True
+                        stop_reason = "harness_changed"
+                        _save_checkpoint()
+                        break
+                spec = STRATEGIES[name]
+                # Persist the pending attempt before any potentially billable call.
+                in_flight = {"attempt": attempt, "task": str(task.id), "strategy": name}
+                _save_checkpoint()
+                if task_runner is not None:
+                    rec = task_runner(task, spec, attempt)
+                elif fake:
+                    rec = _fake_run_task(task, spec, attempt=attempt, seed=seed)
+                else:
+                    rec = _real_run_task(
+                        runner,
+                        task,
+                        spec,
+                        attempt=attempt,
+                        model=effective_model,
+                        reasoning_effort=reasoning_effort,
+                        permission=permission,
+                        command_prefix=command,
+                        per_attempt_budget_usd=min(
+                            per_attempt_budget_usd
+                            if per_attempt_budget_usd is not None
+                            else max_cost_usd,
+                            max_cost_usd - spent_cost_usd,
+                        )
+                        if max_cost_usd is not None
+                        else per_attempt_budget_usd,
+                    )
+
+                if (rec.get("attempt"), str(rec.get("task")), rec.get("strategy")) != key:
+                    raise ValueError("返回样本身份不匹配，保留待核对检查点")
+                if not _finite_nonnegative(rec.get("cost_usd")):
+                    rec["cost_usd"] = None
+                if _record_total_tokens(rec) is None:
+                    rec["tokens"] = None
+                results_by_strategy[name].append(rec)
+                settled_keys.add(key)
+                in_flight = None
+
+                cost_val = rec.get("cost_usd")
+                if _finite_nonnegative(cost_val):
+                    spent_cost_usd += float(cost_val)
+                tok_val = _record_total_tokens(rec)
+                if tok_val is not None:
+                    spent_tokens += tok_val
+
+                # 价格/用量缺失时不按 0 继续，直接熔断暂停并保留已完成样本
+                if not fake and not _observed_matches(
+                    fingerprint["harness_git_sha"], rec.get("observed_harness_sha")
+                ):
+                    stopped_early = True
+                    stop_reason = "unverified_observed_harness"
+                elif not fake and rec.get("observed_main_models") != [effective_model]:
+                    stopped_early = True
+                    stop_reason = "unverified_observed_model"
+                elif max_cost_usd is not None and (
+                    not _finite_nonnegative(cost_val)
+                    or (not fake and rec.get("cost_complete") is not True)
+                ):
+                    stopped_early = True
+                    stop_reason = "unknown_cost_under_budget_limit"
+                elif max_tokens is not None and (
+                    tok_val is None or (not fake and rec.get("usage_verified") is not True)
+                ):
+                    stopped_early = True
+                    stop_reason = "unknown_usage_under_token_limit"
+                elif max_cost_usd is not None and spent_cost_usd >= max_cost_usd:
+                    stopped_early = True
+                    stop_reason = "max_cost_usd_reached"
+                elif max_tokens is not None and spent_tokens >= max_tokens:
+                    stopped_early = True
+                    stop_reason = "max_tokens_reached"
+
+                _save_checkpoint()
+                if stopped_early:
+                    break
+
+    _save_checkpoint()
+    return _assemble_report(
+        started_at=started_at,
+        fake=fake,
+        base=base,
+        seed=seed,
+        fingerprint=fingerprint,
+        strategy_configs=strategy_configs,
+        results_by_strategy=results_by_strategy,
+        strategies=strategies,
+        budget_guard=_current_guard(),
+    )
 
 
 def _fmt_pct(val: float | None) -> str:
@@ -1123,6 +1590,8 @@ def format_report_markdown(report: dict[str, Any]) -> str:
         "| --- | --- |",
     ]
     for key in (
+        "evaluator_git_sha",
+        "evaluator_source_hash",
         "harness_git_sha",
         "harness_dirty",
         "harness_source_hash",
@@ -1136,6 +1605,21 @@ def format_report_markdown(report: dict[str, Any]) -> str:
     ):
         lines.append(f"| `{key}` | `{fp.get(key)}` |")
 
+    guard = report.get("budget_guard") or {}
+    if guard:
+        lines.extend(
+            [
+                "",
+                "## 预算与进度",
+                "",
+                f"- 已结算 {guard.get('completed_attempts')} / {guard.get('planned_attempts')}；"
+                f"停止原因：{guard.get('stop_reason') or '无'}。",
+                f"- 已知费用 USD {guard.get('spent_cost_usd')}；"
+                f"已知 token {guard.get('spent_tokens')}；"
+                f"完整费用/用量样本 {guard.get('cost_samples_known')} / "
+                f"{guard.get('token_samples_known')}。",
+            ]
+        )
     lines.extend(
         [
             "",
@@ -1240,6 +1724,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline", help="配对比较的基线策略（默认 single）")
     parser.add_argument("--seed", type=int, default=42, help="Bootstrap 与离线自检随机种子")
     parser.add_argument("--fake", action="store_true", help="离线自检模式，不调用真实模型")
+    parser.add_argument(
+        "--max-cost-usd",
+        type=float,
+        help="累计费用上限（USD），超限或未知费用时安全暂停",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        help="累计 token 上限，超限或未知用量时安全暂停",
+    )
+    parser.add_argument(
+        "--per-attempt-budget-usd",
+        type=float,
+        help="单次尝试传给 CLI 的 --max-budget-usd 上限",
+    )
+    parser.add_argument("--resume", type=Path, help="从已有配对报告检查点断点续跑")
     parser.add_argument("--output", type=Path, help="JSON 报告输出路径")
     parser.add_argument("--markdown-output", type=Path, help="可选 Markdown 报告输出路径")
     parser.add_argument(
@@ -1296,6 +1796,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     strategies = [s.strip() for s in args.strategies.split(",") if s.strip()]
+    target_output = args.output or args.resume
     report = run_benchmark(
         tasks,
         strategies=strategies,
@@ -1306,10 +1807,12 @@ def main(argv: list[str] | None = None) -> int:
         baseline=args.baseline,
         fake=args.fake,
         seed=args.seed,
+        max_cost_usd=args.max_cost_usd,
+        max_tokens=args.max_tokens,
+        per_attempt_budget_usd=args.per_attempt_budget_usd,
+        checkpoint_path=target_output,
+        resume_path=args.resume,
     )
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     md = format_report_markdown(report)
     if args.markdown_output:
         args.markdown_output.parent.mkdir(parents=True, exist_ok=True)

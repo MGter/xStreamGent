@@ -1,24 +1,25 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-29（UTC+8）。代码基准：[edcd9db](https://github.com/MGter/xStreamGent/commit/edcd9db5605ae29eb546a7802d45638c7d6779a7)（v0.23.1）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0038](designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)。
+> 复核日期：2026-12-29（UTC+8）。代码基准：[03c4a79](https://github.com/MGter/xStreamGent/commit/03c4a79546c34c3d85fe820bbdd9e3446d6352ba)（v0.23.1）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0038](designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)。
 
 ## 验证基准
 
-[GitHub Actions 52442532899](https://github.com/MGter/xStreamGent/actions/runs/52442532899) 四项通过：
+[GitHub Actions 52449201846](https://github.com/MGter/xStreamGent/actions/runs/52442532899) 五项通过：
 
 | 检查 | 结果 |
 |---|---|
-| Linux 全量 | 2751 passed / 25 skipped（4 collection warnings） |
-| Linux 原生严格 bwrap 独立验收 | **1 passed**（1.73s，非 skip） |
-| Windows 原生定向 | 268 passed / 16 skipped |
+| Linux 全量 | 2767 passed / 25 skipped（4 collection warnings） |
+| Linux 原生严格 bwrap 独立验收 | **1 passed**（1.74s，非 skip） |
+| Windows 原生定向 | 281 passed / 16 skipped |
 | 静态检查 | Ruff、Pyright（0 errors）、Web protocol 声明、JS syntax、JS 单测通过 |
+| Web 浏览器 E2E | **1 passed**（4.71s，真实 Chromium，非 skip） |
 | 评测 | eval dry-run、paired benchmark fake smoke 通过（非真实模型能力评测） |
 
 上述结果对应代码基准，不表示所有 Linux 发行版、Windows 文件系统、macOS、真实 SSH 组合及冻结发行包均已验收。原生 strict 验收覆盖合成工作区/外部文件、只读拒绝、环境金丝雀、宿主本地监听隔离、namespace 与后台子进程结算检查。skip 不是验证成功。
 
 ## 0037 PR0B / PR1G 已实施
 
-上述稳定基准已补齐 requested_network / effective_network 展示（命令、系统提示词、Web meta/徽标），并将 Git 内部查询与变更的主要路径收口到净化环境及安全配置构造；签名、异步 diff、文件预览、远端辅助命令的 filter 防护和配置查询失败拒绝有合成回归。详见 [0037 实施补记](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md#实施补记2026-12-29pr0b--pr1g-首批)。本页表格中的 CI 数值对应 edcd9db，包含后续 PR2 / PR3 首批重构。
+上述稳定基准已补齐 requested_network / effective_network 展示（命令、系统提示词、Web meta/徽标），并将 Git 内部查询与变更的主要路径收口到净化环境及安全配置构造；签名、异步 diff、文件预览、远端辅助命令的 filter 防护和配置查询失败拒绝有合成回归。详见 [0037 实施补记](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md#实施补记2026-12-29pr0b--pr1g-首批)。本页表格中的 CI 数值对应 03c4a79，包含后续 PR2 / PR3 和 0038 首批重构。
 
 ## 0037 PR2 / PR3 已实施首批
 
@@ -30,7 +31,11 @@
 
 ## 0038 首批实施增量
 
-已接入 38-0、A1、W1、X1：核心生产工厂直接走 typed 私有初始化，旧签名是单向兼容适配；ChatPane 接入纯状态 reducer，IPC 最小诊断与结构化响应回退，新增强制浏览器 CI job 和 Windows IPC 定向门禁。首批不是 A2/A3 状态事务迁移，也不是 W2 全交互覆盖；真实模型基线仍未执行。见 0038 文末实施记录。前述 CI 数值只对应 edcd9db，首批代码须用自身提交的 CI 验证。
+已接入 38-0、A1、W1、X1：核心生产工厂直接走 typed 私有初始化，旧签名是单向兼容适配；ChatPane 接入纯状态 reducer，IPC 最小诊断与结构化响应回退，新增强制浏览器 CI job 和 Windows IPC 定向门禁。首批不是 A2/A3 状态事务迁移，也不是 W2 全交互覆盖；真实模型基线仍未执行。见 0038 文末实施记录。上述 CI 03c4a79 已通过，包含稳定 runner 上真实 Chromium E2E。
+
+## 0038 第二批实施增量
+
+A2 提取 RoundTransaction 单次结算及回合内计数，外层在准备、执行和取消时统一记录并关闭审批/请求上下文；A3 的 BranchEngine 工厂直达 typed 初始化，旧构造器仍单向兼容；E1-preflight 增加真实运行预算前置检查、实际被测干净 Git 指纹探测、尝试前/后原子检查点、同账本互斥及断点续跑校验。真实模型尚未执行，付费预算待作者批准。A2 完整状态所有权迁移、A3 生命周期/路由/评审、旧签名删除与 W2 仍待实施。官方 CI 表只对应 03c4a79，不冒充本批新增变更的验收。
 
 ## 当前能力与边界
 

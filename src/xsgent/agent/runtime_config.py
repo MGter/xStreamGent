@@ -48,8 +48,6 @@ from xsgent.config import (
 )
 
 if TYPE_CHECKING:
-    from openai.types.chat import ChatCompletionMessageParam
-
     from xsgent.agent.approval import ApprovalService
     from xsgent.agent.ask import AskService
     from xsgent.agent.auto_review import AutoReviewRuntime
@@ -242,7 +240,7 @@ class BranchRuntimeBindings:
 
     parent_session_id: str = "trunk"
     trunk_goal: str = ""
-    trunk_messages_provider: Callable[[], Sequence[ChatCompletionMessageParam]] | None = None
+    trunk_messages_provider: Callable[[], Sequence[dict[str, Any] | Any]] | None = None
     snapshot_dir: Path | None = None
     graph_path: Path | None = None
     root: Path | None = None

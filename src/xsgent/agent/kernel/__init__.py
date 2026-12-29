@@ -17,6 +17,11 @@ from xsgent.agent.kernel.contracts import (
     StepSignals,
     ToolResult,
 )
+from xsgent.agent.kernel.round_state import (
+    RoundOutcomeKind,
+    RoundSettlement,
+    RoundTransaction,
+)
 from xsgent.agent.kernel.security import RuleEvaluation, SecurityGate
 from xsgent.agent.kernel.tool_runtime import ToolRuntime
 from xsgent.agent.kernel.workspace_state import WorkspaceState
@@ -29,6 +34,9 @@ __all__ = [
     "FileStamp",
     "ReadRequest",
     "ReadVisibility",
+    "RoundOutcomeKind",
+    "RoundSettlement",
+    "RoundTransaction",
     "RuleEvaluation",
     "SecurityGate",
     "StepSignals",

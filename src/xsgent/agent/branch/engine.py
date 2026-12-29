@@ -548,6 +548,83 @@ class BranchHandle:
 class BranchEngine:
     """统一分支协作引擎：承载一次性委派、长线分支、DAG 依赖、验收闭环与信箱热注入。"""
 
+    def _init_from_runtime(
+        self,
+        *,
+        limits: BranchEngineLimits,
+        review_policy: BranchReviewPolicy,
+        bindings: BranchRuntimeBindings,
+    ) -> None:
+        """0038 38-A3 单一权威初始化体：直接消费强类型值对象，不再经 23 参数旧构造器展开。"""
+        if limits.max_active_branches < 1:
+            raise ValueError("max_active_branches 必须是正整数")
+        if limits.max_branch_depth < 0:
+            raise ValueError("max_branch_depth 必须是非负整数")
+        if limits.max_idle_branches < 1:
+            raise ValueError("max_idle_branches 必须是正整数")
+        if limits.max_review_rounds < 1:
+            raise ValueError("max_review_rounds 必须是正整数")
+
+        self.parent_session_id = bindings.parent_session_id
+        self.trunk_goal = bindings.trunk_goal
+        self._trunk_messages_provider = bindings.trunk_messages_provider
+        self.snapshot_dir = bindings.snapshot_dir
+        effective_graph = bindings.graph_path or (
+            bindings.snapshot_dir / "graph.jsonl"
+            if bindings.snapshot_dir is not None
+            else None
+        )
+        self.graph = EventGraph(effective_graph)
+        self.ledger = FactLedger()
+        self.evidence = EvidenceLedger()
+
+        self.max_active_branches = limits.max_active_branches
+        self.max_branch_depth = limits.max_branch_depth
+        self.max_idle_branches = limits.max_idle_branches
+        self.max_review_rounds = limits.max_review_rounds
+        self.branch_default_context: ContextMode = review_policy.branch_default_context
+        self.mode_default_context: ContextMode | None = review_policy.mode_default_context
+        self.max_context_tokens = limits.max_context_tokens
+        self.token_budget = (
+            limits.token_budget
+            if (limits.token_budget is None or limits.token_budget > 0)
+            else None
+        )
+        self.prune_policy: PrunePolicy = review_policy.prune_policy
+        self.require_review_items = review_policy.require_review_items
+        self._root = bindings.root
+        self.budget_exceeded = False
+        self._external_tokens = 0
+        self._closing = False
+        self._closed = False
+
+        self._worktree_store = bindings.worktree_store
+        self._runner = bindings.runner
+        self._router_hook = bindings.router_hook
+        self._router: Any = None
+        self._on_event = bindings.on_event
+        self._on_notice = bindings.on_notice or (lambda _msg: None)
+        self._parent_turn_provider = bindings.parent_turn_provider
+        self._budget_resolver = bindings.budget_resolver
+        self._runs: dict[str, RunTrace] = {}
+        self._base_commit_cache: str | None = None
+        self._base_commit_resolved = False
+
+        self.trace = BranchTrace(self.emit_event)
+        self._handles: dict[str, BranchHandle] = {}  # key = child_id
+        self._by_branch_id: dict[str, BranchHandle] = {}  # key = branch_id
+        self._order: list[str] = []  # 创建 FIFO 顺序（branch_id）
+        self._auto_seq = 0
+        self._env_seq = 0
+        self._review_seq = 0
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._changed = asyncio.Condition()
+
+        # Trunk 步间热注入信箱与硬转向事件
+        self.trunk_inbox: deque[InboxEnvelope] = deque()
+        self._user_input_pending = False
+        self.trunk_hard_steer_event: asyncio.Event = asyncio.Event()
+
     def __init__(
         self,
         *,
@@ -575,68 +652,44 @@ class BranchEngine:
         parent_turn_provider: Callable[[], str | None] | None = None,
         budget_resolver: Callable[[BranchHandle], tuple[int | None, int | None]] | None = None,
     ) -> None:
-        if max_active_branches < 1:
-            raise ValueError("max_active_branches 必须是正整数")
-        if max_branch_depth < 0:
-            raise ValueError("max_branch_depth 必须是非负整数")
-        if max_idle_branches < 1:
-            raise ValueError("max_idle_branches 必须是正整数")
-        if max_review_rounds < 1:
-            raise ValueError("max_review_rounds 必须是正整数")
-
-        self.parent_session_id = parent_session_id
-        self.trunk_goal = trunk_goal
-        self._trunk_messages_provider = trunk_messages_provider
-        self.snapshot_dir = snapshot_dir
-        effective_graph = graph_path or (
-            snapshot_dir / "graph.jsonl" if snapshot_dir is not None else None
+        """向后兼容旧构造适配层：仅规整参数为强类型值对象并单向委托给 ``_init_from_runtime``。"""
+        from xsgent.agent.runtime_config import (
+            BranchEngineLimits,
+            BranchReviewPolicy,
+            BranchRuntimeBindings,
         )
-        self.graph = EventGraph(effective_graph)
-        self.ledger = FactLedger()
-        self.evidence = EvidenceLedger()
 
-        self.max_active_branches = max_active_branches
-        self.max_branch_depth = max_branch_depth
-        self.max_idle_branches = max_idle_branches
-        self.max_review_rounds = max_review_rounds
-        self.branch_default_context: ContextMode = branch_default_context
-        self.mode_default_context: ContextMode | None = mode_default_context
-        self.max_context_tokens = max_context_tokens
-        self.token_budget = token_budget if (token_budget is None or token_budget > 0) else None
-        self.prune_policy: PrunePolicy = prune_policy
-        self.require_review_items = require_review_items
-        self._root = root
-        self.budget_exceeded = False
-        self._external_tokens = 0
-        self._closing = False
-        self._closed = False
-
-        self._worktree_store = worktree_store
-        self._runner = runner
-        self._router_hook = router_hook
-        self._router: Any = None
-        self._on_event = on_event
-        self._on_notice = on_notice or (lambda _msg: None)
-        self._parent_turn_provider = parent_turn_provider
-        self._budget_resolver = budget_resolver
-        self._runs: dict[str, RunTrace] = {}
-        self._base_commit_cache: str | None = None
-        self._base_commit_resolved = False
-
-        self.trace = BranchTrace(self.emit_event)
-        self._handles: dict[str, BranchHandle] = {}  # key = child_id
-        self._by_branch_id: dict[str, BranchHandle] = {}  # key = branch_id
-        self._order: list[str] = []  # 创建 FIFO 顺序（branch_id）
-        self._auto_seq = 0
-        self._env_seq = 0
-        self._review_seq = 0
-        self._bg_tasks: set[asyncio.Task[Any]] = set()
-        self._changed = asyncio.Condition()
-
-        # Trunk 步间热注入信箱与硬转向事件
-        self.trunk_inbox: deque[InboxEnvelope] = deque()
-        self._user_input_pending = False
-        self.trunk_hard_steer_event: asyncio.Event = asyncio.Event()
+        self._init_from_runtime(
+            limits=BranchEngineLimits(
+                max_active_branches=max_active_branches,
+                max_branch_depth=max_branch_depth,
+                max_idle_branches=max_idle_branches,
+                max_review_rounds=max_review_rounds,
+                max_context_tokens=max_context_tokens,
+                token_budget=token_budget,
+            ),
+            review_policy=BranchReviewPolicy(
+                branch_default_context=branch_default_context,
+                mode_default_context=mode_default_context,
+                prune_policy=prune_policy,
+                require_review_items=require_review_items,
+            ),
+            bindings=BranchRuntimeBindings(
+                parent_session_id=parent_session_id,
+                trunk_goal=trunk_goal,
+                trunk_messages_provider=trunk_messages_provider,
+                snapshot_dir=snapshot_dir,
+                graph_path=graph_path,
+                root=root,
+                worktree_store=worktree_store,
+                runner=runner,
+                router_hook=router_hook,
+                on_event=on_event,
+                on_notice=on_notice,
+                parent_turn_provider=parent_turn_provider,
+                budget_resolver=budget_resolver,
+            ),
+        )
 
     @classmethod
     def from_runtime(
@@ -646,7 +699,7 @@ class BranchEngine:
         review_policy: BranchReviewPolicy | None = None,
         bindings: BranchRuntimeBindings | None = None,
     ) -> BranchEngine:
-        """0035 PR1 canonical 工厂：用强类型限额、评审策略与运行时绑定构造 BranchEngine。"""
+        """0038 38-A3 canonical 工厂：直接调用 ``_init_from_runtime``，绕过旧构造器。"""
         from xsgent.agent.runtime_config import (
             BranchEngineLimits,
             BranchReviewPolicy,
@@ -656,31 +709,9 @@ class BranchEngine:
         lim = limits if limits is not None else BranchEngineLimits()
         pol = review_policy if review_policy is not None else BranchReviewPolicy()
         bnd = bindings if bindings is not None else BranchRuntimeBindings()
-        return cls(
-            parent_session_id=bnd.parent_session_id,
-            trunk_goal=bnd.trunk_goal,
-            trunk_messages_provider=bnd.trunk_messages_provider,
-            snapshot_dir=bnd.snapshot_dir,
-            graph_path=bnd.graph_path,
-            max_active_branches=lim.max_active_branches,
-            max_branch_depth=lim.max_branch_depth,
-            max_idle_branches=lim.max_idle_branches,
-            max_review_rounds=lim.max_review_rounds,
-            branch_default_context=pol.branch_default_context,
-            mode_default_context=pol.mode_default_context,
-            max_context_tokens=lim.max_context_tokens,
-            token_budget=lim.token_budget,
-            prune_policy=pol.prune_policy,
-            require_review_items=pol.require_review_items,
-            root=bnd.root,
-            worktree_store=bnd.worktree_store,
-            runner=bnd.runner,
-            router_hook=bnd.router_hook,
-            on_event=bnd.on_event,
-            on_notice=bnd.on_notice,
-            parent_turn_provider=bnd.parent_turn_provider,
-            budget_resolver=bnd.budget_resolver,
-        )
+        engine = cls.__new__(cls)
+        engine._init_from_runtime(limits=lim, review_policy=pol, bindings=bnd)
+        return engine
 
     # ---- 只读属性与公共辅助 -------------------------------------------------------
 

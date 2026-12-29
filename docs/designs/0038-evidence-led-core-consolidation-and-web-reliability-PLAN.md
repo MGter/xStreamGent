@@ -228,3 +228,18 @@ E2E 原有测试错误访问 GET /login（实际只有 POST），且定位不存
 下一步优先进入 A2 回合事务和 A3 分支生命周期，在 W1 基础补 W2；E1-preflight（累计预算/原子 checkpoint/实际被测 SHA）可以独立实现，获得费用授权后再跑真实配对。保留现有安全门禁和原始基线，不以 A1 工厂接线或 W1 单测数宣称核心/前端完整治理结束。
 
 CI 首次复验发现 ubuntu-latest 已变为 26.04，Playwright 1.52.0 不支持其系统依赖安装；将独立 web-e2e runner 固定为 ubuntu-24.04（与固定浏览器版本匹配），不降级测试、不放宽安全门禁。
+
+
+## 12. 第二批实施记录（A2 / A3 / E1-preflight）
+
+稳定基准 [03c4a79](https://github.com/MGter/xStreamGent/commit/03c4a79546c34c3d85fe820bbdd9e3446d6352ba)，[CI 52449201846](https://github.com/MGter/xStreamGent/actions/runs/52449201846) 五项通过（Linux 2767 passed / 25 skipped；Windows 281 passed / 16 skipped；native bwrap 1 passed；真实 Chromium 1 passed；lint/type/eval smoke 通过）。
+
+- A2：RoundTransaction 持有回合内提示、压缩和重试计数、有效工具调用与并行提示；_run_round 外层统一事务、_run_round_body 继续唯一执行循环。补齐准备阶段取消不保留前一回合终态，异步关闭取消仍复位 freeze context、request_id 和审批窗口。已完成的回合结果不被迟到取消覆盖。内存 settlement 不是持久化交付/Session 结算承诺，后续仍需分离请求、工具、实际持久化边界与状态所有权。
+- A3：BranchEngine.from_runtime → _init_from_runtime（limits/review_policy/bindings），旧 24 参数签名单向适配；与 A1 一致。仍保留兼容入口，不宣称已经迁移分支生命周期、信箱和评审状态机，继续按 A3 原计划。
+- E1-preflight：真实模式要求明确模型、累计费用与 token 限制、检查点路径。单次美元预算取配置上限与剩余累计预算较小值；累计值仅已知支出，不是账单硬上限。预算/用量覆盖不完整、观测 Harness 或主模型不匹配暂停；每次模型请求前先持久化未结算尝试，结束后原子结算（fsync 文件 + replace），同检查点独占锁。恢复核对完整指纹（包含 hidden checker/参考解哈希）、策略顺序及配置、模式、seed、baseline、记录身份/无重复，未知费用或未结算尝试不自动重试。
+- 被测版本预检使用绝对 Python 解释器 + -m xsgent，直接验证该解释器导入的实际干净源码 Git full SHA 和工具 schema hash，分别记录评测器 SHA/源码哈希与被测 Harness SHA，每次出发前复核；尝试后利用实际会话 meta SHA 和主请求 model 遥测再核对（不等于 provider 响应版本已完全证明）。不透明 wrapper 在真实模式拒绝；用户可用 XSGENT_EVAL_CMD 指向冻结 checkout 的解释器入口。已做无模型调用的独立干净 worktree 探测，确认被测全 SHA 为 03c4a79。实际费用、网关/模型配置和真实调用需作者授权，未执行真实付费模型。
+- 首次全量本地回归：2783 passed / 16 skipped / 9 failed；9 处均为已知 IPC socket 与测试环境 Git 祖先限制。新增的取消、预算、续跑及指纹测试定向验证 62 passed；追加 hidden checker、fake/live 比较和类型收口验证，不将首次全量结果标为最终候选官方 CI。
+
+_run_round 从 643 行拆为外层 91 行与循环体 564 行，不等于总复杂度降低；继续按实际状态与事务边界收敛。
+
+下一步补 A2/A3 剩余事务状态所有权、迁移测试与旧参数退场，W2 继续；E1 真正跑分前先明确模型、权限、提供方价格和总预算，不借此新增产品能力。

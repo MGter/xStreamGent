@@ -70,6 +70,13 @@ uv run python evals/paired_benchmark.py --compare old_paired.json new_paired.jso
 - 从会话审计自动观测 `strategy_observed`（`subagents_spawned`、`worktree_used`、`swarm_used`、`verifier_used`）与 `strategy_adhered`，在汇总表中报告 `strategy_adherence_rate`。
 - 跨提交对比时可传入 `--allow-commit-diff`：将 `harness_git_sha`（及干净工作区的 `harness_source_hash`）标记为实验自变量，仅对 `task_set_hash` / `repeat` / `model` / `reasoning_effort` / `harness_dirty` 等混杂因素判不可比。
 
+### 真实配对评测的预算与恢复（0038 E1-preflight）
+
+- 真实模式须显式明确模型（或 XSGENT_MODEL）、--max-cost-usd、--max-tokens 和 --output 检查点；可用 --per-attempt-budget-usd 进一步收紧单次限额。累计支出为已知费用，不承诺账单硬上限；未知费用覆盖、未知用量或模型/版本不一致即停止。
+- 每次尝试派发前记录 in_flight，完成后原子写回；同检查点禁止并发，--resume 必须对应同一文件和完整实验指纹、策略/seed/模式。未结算尝试或不完整计量必须人工核对，不自动重跑。
+- 如需测试旧 Harness，XSGENT_EVAL_CMD 使用实际冻结 checkout 的绝对 Python 解释器路径加 -m xsgent；真实模式拒绝不透明包装命令或脏源码。评测器与被测 Harness 指纹分别记录，且核对实际会话中记录的 Harness SHA 和主请求模型。此检查不代表 provider 响应版本与价格完全可知。
+- 真实跑分需要使用者先确认模型配置和费用预算，现有 --fake 与 dry-run 可离线检验控制流，不代表模型能力证据。对外分享报告要移除绝对路径、凭据和私密输出。
+
 ## 任务格式
 
 ```
