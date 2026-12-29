@@ -205,6 +205,7 @@ xsgent web --no-open --host 127.0.0.1 --host 192.168.1.10   # 同时监听本机
 手机宽度下一次显示一个面板。网页还可以直接编辑、上传、下载文件（远程编辑/上传/下载能力取决于当前远端适配和界面，按实际提示使用）。
 
 - **外观预设**：顶栏主题菜单 →「管理外观预设…」，或「设置头像与角色身份…」→「管理预设…」。导入皮肤 JSON / 预设 ZIP 后手动应用；从图片创建头像组时可多选图片，自动居中裁剪为不超过 256×256 的静态图片。每组最多 128 图，ZIP 最多 16 MiB。用户包可导出、删除，内置包只能导出；内置包导出后请改为新的合法 ID 再导入。同 ID 不自动覆盖。删除当前皮肤回退同明暗模式默认值，已选用户/助手头像独立保存，不随预设包删除。也可直接维护 `XSGENT_HOME/presets/skins/<id>/manifest.json` 或 `XSGENT_HOME/presets/avatars/<id>/`（manifest 和静态 PNG/JPEG/WebP），点「刷新」重新扫描。写入结果未知时先核对目录，不重复提交。格式、安全限制详见 [0041 手册](designs/0041-web-appearance-preset-packs-implementation-PLAN.md)。
+- **多客户端设置**：设置读取和保存携带不透明 revision 与 operationId，跨窗口旧版本保存会显式冲突；独立的非敏感标量改动可以重新核对，重叠字段与密钥修改保留草稿供用户处理，不盲目覆盖。RPC 直接调用 `settings.save` 必须携带读取到的 revision。若返回 `SETTINGS_RECOVERY_REQUIRED`，先停止各客户端写入并核对本机设置，不能删除事务状态文件绕过恢复。可用 `python -c "from xsgent.app.settings_cas import settings_recovery_status; print(settings_recovery_status())"` 本地查看待恢复状态与变更文件名；私有备份可能包含原有密钥，禁止分享。只有完整恢复到原始版本才能安全解除未结算状态；不自动覆盖未知的外部改动。
 - **下载**：目录面板每一行悬停出现下载按钮（目录打成 zip，不含 `.git` 与软链接，上限 20 000 个文件 / 2 GiB）；
   对话里提到的工作区文件（行内代码、相对链接）和读写文件的工具行后面也有；代码块可以存成文件，
   整条回答可以存成 Markdown。`/download [序号|路径]` 三端通用：网页走浏览器，TUI 与行模式走 ZMODEM 的
