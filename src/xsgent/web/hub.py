@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import time
@@ -254,17 +255,23 @@ class Hub:
 
     def _snapshot_settings_sig(self) -> str:
         """影响快照展示结果的全局设置签名（切换默认模型/思考档位/定价/下一问建议后自动失效旧缓存）。"""
-        s = self.settings
-        return (
-            f"{s.model}|{s.reasoning_effort or ''}|{s.max_context_tokens}"
-            f"|{len(s.pricing)}|{int(s.suggest_next)}"
+        # Hash only the non-secret settings consumed by snapshots. A profile
+        # edit or a price change with the same number of rows is a new revision.
+        projection = self.settings.model_dump(
+            mode="json",
+            include={
+                "model", "reasoning_effort", "max_context_tokens",
+                "max_context_tokens_explicit", "context_ratio_profile",
+                "model_context_profiles", "pricing", "suggest_next",
+            },
         )
+        return hashlib.sha256(
+            json.dumps(projection, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
 
     def _suggest_enabled(self, view: View) -> bool:
         """本会话实际生效的下一问建议开关（优先会话覆盖，否则跟随全局设置）。"""
-        if view.session.suggest_next is not None:
-            return view.session.suggest_next
-        return self.settings.suggest_next
+        return suggest.suggestions_enabled(self.settings, view.session)
 
     def _cache_view_snapshot(self, view: View) -> None:
         """把非空本机空闲会话的快照异步写入 SQLite，供下次冷重启秒开。"""
@@ -737,6 +744,7 @@ class Hub:
                 session.subagent_usage,
                 model_name,
                 budget,
+                self._snapshot_settings_sig(),
                 getattr(stats, "requests", 0) if stats is not None else 0,
                 len(getattr(stats, "tools", ())) if stats is not None else 0,
                 len(getattr(stats, "cache_breaks", ())) if stats is not None else 0,
@@ -1054,8 +1062,18 @@ class Hub:
         client.sessions.discard(session_id)
         previous = self.views.get(session_id)
         if previous is not None:
+            if not self._viewed(previous):
+                self._cancel_suggestions(previous)
             return self._discard_if_blank(previous)
         return False
+
+    def disconnect_client(self, client: Client) -> None:
+        """Drop only suggestions for sessions without any remaining client."""
+        self.clients.discard(client)
+        for session_id in client.sessions:
+            previous = self.views.get(session_id)
+            if previous is not None and not self._viewed(previous):
+                self._cancel_suggestions(previous)
 
     def _synced(self, session: Session) -> None:
         view = self.views.get(session.id)
@@ -1444,8 +1462,8 @@ class Hub:
                 request_id=nxt_staged.request_id,
                 inbox_item_id=nxt_staged.id,
             )
-        elif view.asked and view.state == "done" and self._suggest_enabled(view):
-            view.suggest_task = self._spawn(self._suggest(view), f"suggest-{view.session.id}")
+        elif view.asked and view.state == "done":
+            self._start_suggestions(view)
         self._changed(view)
 
     def _record_suggestion_choice(
@@ -1538,7 +1556,19 @@ class Hub:
             },
         )
 
-    async def _suggest(self, view: View) -> None:
+    def _start_suggestions(self, view: View) -> None:
+        self._cancel_suggestions(view)
+        if view.running or not self._suggest_enabled(view) or not self._viewed(view):
+            return
+        gen = view.suggest_gen
+        view.suggest_task = self._spawn(self._suggest(view, gen), f"suggest-{view.session.id}")
+
+    async def _suggest(self, view: View, gen: int | None = None) -> None:
+        if gen is None:
+            view.suggest_gen += 1
+            gen = view.suggest_gen
+        if view.suggest_gen != gen or view.running or not self._suggest_enabled(view):
+            return
         structured: list[dict[str, Any]] = []
         try:
             if suggest.suggest_followups is not suggest._DEFAULT_SUGGEST_FOLLOWUPS:
@@ -1557,6 +1587,10 @@ class Hub:
                 structured = [item.to_dict() for item in items]
         except Exception:  # 建议只是锦上添花
             _log.exception("生成下一问建议失败 session=%s", view.session.id)
+        if view.suggest_gen != gen or view.running or not self._suggest_enabled(view):
+            if view.suggest_gen == gen:
+                view.suggest_task = None
+            return
         view.suggest_task = None
         view.suggestion_items = structured
         view.suggestions = [str(item["text"]) for item in structured]
@@ -1566,6 +1600,7 @@ class Hub:
 
     @staticmethod
     def _cancel_suggestions(view: View, *, reason: str = "dismissed") -> None:
+        view.suggest_gen += 1
         if view.suggest_task is not None:
             view.suggest_task.cancel()
             view.suggest_task = None
@@ -2238,6 +2273,7 @@ class Hub:
     def _apply_external(self, view: View, change: ExternalChange) -> None:
         """会话已按磁盘内容原地更新：重建对话条目，推给正在看的浏览器，并说明是谁改的。"""
         _log.info("会话 %s 在别处有更新：%s", view.session.id, change.describe())
+        self._cancel_suggestions(view)
         view.renderer.replay(view.session)
         view.renderer.info(f"⚠ 此会话在别处有更新，已同步：{change.describe()}")
         view.synced_size = view.file_size()

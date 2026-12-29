@@ -1922,3 +1922,61 @@ async def test_speech_ws_real_route_auth_setup_close_and_disconnect(
         assert json.loads(await asyncio.wait_for(sock.recv(), 1))["reason"] == "cancelled"
     assert len(upstream_calls) == 3
     assert sum(row["type"] == "input_audio_buffer.append" for row in send_audio) == 1
+
+async def test_suggestions_discard_late_responses_after_toggle_switch_and_input(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real WebSocket turn and toggle paths, with fake provider ignoring cancellation."""
+    import xsgent.agent.suggest as suggest_module
+
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn())
+    started: asyncio.Queue[tuple[asyncio.Event, asyncio.Event]] = asyncio.Queue()
+
+    async def delayed(_settings: Settings, _session: Session) -> list[str]:
+        release, finished = asyncio.Event(), asyncio.Event()
+        await started.put((release, finished))
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        finally:
+            finished.set()
+        return ["old response"]
+
+    monkeypatch.setattr(suggest_module, "suggest_followups", delayed)
+
+    async def release_and_check(
+        browser: Any, session: str, release: asyncio.Event, finished: asyncio.Event
+    ) -> None:
+        release.set()
+        await asyncio.wait_for(finished.wait(), 3)
+        snapshot = await browser.call("session.open", session=session)
+        assert snapshot["meta"]["suggestions"] == []
+
+    async with site.browser() as browser:
+        session = (await browser.call("session.new"))["meta"]["id"]
+        await browser.call("session.suggest", session=session, enabled=True)
+        await browser.call("input", session=session, text="first")
+        release, finished = await asyncio.wait_for(started.get(), 3)
+        await browser.call("session.suggest", session=session, enabled=False)
+        await release_and_check(browser, session, release, finished)
+        await browser.call("input", session=session, text="disabled")
+        await browser.finished()
+        assert started.empty()
+
+        await browser.call("session.suggest", session=session, enabled=True)
+        await browser.call("input", session=session, text="switch")
+        release, finished = await asyncio.wait_for(started.get(), 3)
+        await browser.call("session.new", leave=session)
+        await release_and_check(browser, session, release, finished)
+
+        await browser.call("input", session=session, text="before replacement")
+        release, finished = await asyncio.wait_for(started.get(), 3)
+        await browser.call("input", session=session, text="replacement")
+        newest_release, newest_finished = await asyncio.wait_for(started.get(), 3)
+        await release_and_check(browser, session, release, finished)
+        assert site.hub.views[session].suggest_task is not None
+        newest_release.set()
+        await asyncio.wait_for(newest_finished.wait(), 3)
+        snapshot = await browser.call("session.open", session=session)
+        assert snapshot["meta"]["suggestions"] == ["old response"]

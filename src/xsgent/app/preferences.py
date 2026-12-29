@@ -26,6 +26,8 @@ from xsgent.config import (
     normalize_model_name,
     normalize_reasoning_effort,
     normalize_suggest_count,
+    parse_model_context_profiles,
+    parse_orchestration,
     xsgent_home,
 )
 from xsgent.remote.active import origin_for
@@ -477,6 +479,13 @@ def save_settings(base: Settings, settings: Settings) -> None:
         changes["aux_models"] = settings.aux_models.model_dump()
     if settings.additional_dirs != base.additional_dirs:
         changes["additional_dirs"] = [str(p) for p in settings.additional_dirs]
+    if settings.model_context_profiles != base.model_context_profiles:
+        changes["model_context_profiles"] = {
+            name: prof.model_dump(mode="json")
+            for name, prof in settings.model_context_profiles.items()
+        }
+    if settings.orchestration != base.orchestration:
+        changes["orchestration"] = settings.orchestration.model_dump(mode="json", exclude_none=True)
     _write(xsgent_home() / "tui-settings.json", changes)
 
 
@@ -505,6 +514,8 @@ def load_tui_settings(base: Settings) -> Settings:
             return _with_saved_providers(base)
         aux_raw = data.pop("aux_models", None)
         dirs_raw = data.pop("additional_dirs", None)
+        profiles_raw = data.pop("model_context_profiles", None)
+        orchestration_raw = data.pop("orchestration", None)
         flags = {k: data.pop(k) for k in _BOOL_FIELDS if k in data}
         choices = {k: data.pop(k) for k in _CHOICE_FIELDS if k in data}
         ints = {k: data.pop(k) for k in _INT_FIELDS if k in data}
@@ -622,6 +633,13 @@ def load_tui_settings(base: Settings) -> Settings:
             raw_off = data.pop("reasoning_off_value")
             if raw_off is None or isinstance(raw_off, str):
                 flags["reasoning_off_value"] = raw_off.strip() if isinstance(raw_off, str) else None
+        if isinstance(profiles_raw, dict):
+            # The saved map is a complete override, not a per-key overlay.
+            # In particular {} explicitly removes TOML profiles; omitting the
+            # field (or null) restores the TOML base.
+            flags["model_context_profiles"] = parse_model_context_profiles(profiles_raw)
+        if orchestration_raw is not None:
+            flags["orchestration"] = parse_orchestration(orchestration_raw)
         if any(not isinstance(flags[k], bool) for k in _BOOL_FIELDS if k in flags) or any(
             v is not None and not isinstance(v, str) for v in data.values()
         ):

@@ -370,6 +370,8 @@ class SettingsSaveRequest(OpRequest):
     web_search: Any = Field(default=None, alias="webSearch")
     speech_sources: Any = Field(default=None, alias="speechSources")
     search_sources: Any = Field(default=None, alias="searchSources")
+    model_context_profiles: Any = Field(default=None, alias="modelContextProfiles")
+    orchestration_preset: Any = Field(default=None, alias="orchestrationPreset")
     web_network: Any = Field(default=None, alias="webNetwork")
     expected_revision: str | None = Field(default=None, alias="expectedRevision")
     settings_revision: str | None = Field(default=None, alias="settingsRevision")

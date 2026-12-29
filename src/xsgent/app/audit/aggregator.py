@@ -39,6 +39,7 @@ from xsgent.app.audit.context_roi import (
 )
 from xsgent.app.audit.economics import (
     aggregate_tokens_and_cost,
+    effective_model_prices,
     empty_usage,
     usage_add,
 )
@@ -494,8 +495,10 @@ def build_session_audit(
     window: tuple[float, float] | None = None,
     include_children: bool = True,
     source_events: list[dict[str, Any]] | None = None,
+    include_sidecars: bool | None = None,
 ) -> dict[str, Any]:
-    """构建单会话完整审计文档（v1.2 + 增量 ``tasks`` / ``waste_leaderboard``）。"""
+    """构建单会话审计；限定事件快照默认不读独立 review/swarm sidecar。"""
+    read_sidecars = source_events is None if include_sidecars is None else include_sidecars
     path = store.path_for(session_id)
     if not store.exists(session_id):
         raise SessionError(f"会话不存在：{session_id}")
@@ -673,7 +676,7 @@ def build_session_audit(
     timeline = _build_timeline(llm_events, tool_events, dt_start)
 
     board_stats, board_tasks = (
-        load_swarm_board_data(store, session_id) if source_events is None else ({}, [])
+        load_swarm_board_data(store, session_id) if read_sidecars else ({}, [])
     )
     swarm_info = (
         {k: v for k, v in swarm_events[-1].items() if k not in ("type", "schema_v", "by", "w")}
@@ -806,7 +809,7 @@ def build_session_audit(
             "rewinds": rewinds,
         },
         "review": load_review(store, session_id)
-        if source_events is None
+        if read_sidecars
         else {"status": "unknown"},
         "harness_metrics": aggregate_harness_metrics(events),
         "timeline": timeline,
@@ -869,6 +872,7 @@ def build_multi_session_audit(
     correlate_runtime_log: bool = False,
     include_benign_cmds: bool = False,
     archetype: str | None = None,
+    prices: Mapping[str, ModelPrice] | None = None,
 ) -> dict[str, Any]:
     """跨会话聚合统计（包含 overall、切片、趋势、RSI、``task_metrics`` 与损耗排行榜）。"""
     end = datetime.now().timestamp()
@@ -877,6 +881,10 @@ def build_multi_session_audit(
     )
     cwd_key = str(cwd.resolve()) if cwd is not None else None
 
+    from xsgent.app.audit.root_cause import extract_logical_requests
+
+    prices = effective_model_prices() if prices is None else dict(prices)
+    logical_requests: list[dict[str, Any]] = []
     audits: list[dict[str, Any]] = []
     for summary in store.list_sessions(include_archived=True, include_temp=True):
         if (
@@ -886,14 +894,24 @@ def build_multi_session_audit(
         ):
             continue
         try:
+            source_events = store.read_events(summary.id)
             doc = build_session_audit(
-                store, summary.id, correlate_runtime_log=correlate_runtime_log, window=window
+                store,
+                summary.id,
+                source_events=source_events,
+                include_sidecars=True,
+                correlate_runtime_log=correlate_runtime_log,
+                window=window,
+                prices=prices,
             )
         except (SessionError, OSError):
             continue
         if archetype and archetype != "all" and doc["session"].get("task_archetype") != archetype:
             continue
         audits.append(doc)
+        logical_requests.extend(
+            extract_logical_requests(summary.id, window_events(source_events, window))
+        )
 
     return aggregate_multi_audits(
         audits,
@@ -901,4 +919,6 @@ def build_multi_session_audit(
         cwd_key=cwd_key,
         include_benign_cmds=include_benign_cmds,
         archetype=archetype,
+        prices=prices,
+        logical_requests=logical_requests,
     )

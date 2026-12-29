@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,6 +20,7 @@ from xsgent.app.audit.outcome import (
 )
 from xsgent.app.audit.rsi import compute_rsi_from_audits
 from xsgent.app.audit.sensors import skill_window_progress
+from xsgent.config import ModelPrice
 
 
 def summarize_protocol_buckets(proto_multi: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -126,6 +128,8 @@ def aggregate_multi_audits(
     cwd_key: str | None = None,
     include_benign_cmds: bool = False,
     archetype: str | None = None,
+    prices: Mapping[str, ModelPrice] | None = None,
+    logical_requests: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """从已加载的单会话 ``audit`` 列表聚合跨会话报告（含 task_metrics 与 waste_leaderboard）。"""
     dims = DimensionBreakdownAccumulator()
@@ -154,6 +158,8 @@ def aggregate_multi_audits(
         since_days=since_days,
         cwd=cwd_key,
         include_benign_cmds=include_benign_cmds,
+        prices=prices,
+        logical_requests=logical_requests,
     )
 
     return {

@@ -66,6 +66,9 @@ def _isolated_xsgent_home(
     """
     home = tmp_path_factory.mktemp("xsgent-home")
     monkeypatch.setenv("XSGENT_HOME", str(home))
+    from xsgent.app.audit import temp_lease
+
+    monkeypatch.setattr(temp_lease, "audit_temp_root", lambda: home / "audit-export-leases-v1")
     monkeypatch.delenv("XSGENT_LOG_LEVEL", raising=False)
     # 隔离宿主机代理环境变量，避免本机 Clash/系统代理污染 trust_env 或本地回环测试
     for proxy_var in (

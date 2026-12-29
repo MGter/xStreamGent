@@ -2,14 +2,40 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from typing import Any
 
+from xsgent.agent import magpie_prices as magpie_price_store
 from xsgent.agent.cost import calculate_cost, cost_to_dict
-from xsgent.agent.magpie_prices import magpie_prices
 from xsgent.app.audit.metrics import metric_envelope
-from xsgent.config import ModelPrice
+from xsgent.config import ModelPrice, Settings, load_model_price_overrides
 from xsgent.llm import TokenUsage
+
+
+def magpie_prices() -> dict[str, ModelPrice]:
+    """Stable local price lookup seam; resolve the current store snapshot."""
+    return magpie_price_store.magpie_prices()
+
+
+def effective_model_prices(
+    settings: Settings | None = None,
+    *,
+    base_prices: Mapping[str, ModelPrice] | None = None,
+) -> dict[str, ModelPrice]:
+    """合并本机 Magpie 价格快照与用户显式 [pricing] 配置（用户配置优先，绝不臆造未定价模型）。"""
+    merged = dict(magpie_prices() if base_prices is None else base_prices)
+    overrides = settings.pricing if settings is not None else load_model_price_overrides()
+    for item in overrides:
+        merged[item.model] = item
+    return merged
+
+
+def price_snapshot_revision(prices: Mapping[str, ModelPrice]) -> str:
+    """Internal cache key; not exported because private routes/prices are sensitive."""
+    payload = {name: p.model_dump(mode="json") for name, p in prices.items()}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def empty_usage() -> dict[str, int]:
@@ -104,7 +130,7 @@ def aggregate_tokens_and_cost(
             else:
                 usage_add(aux_usage, ev)
 
-    rates = dict(magpie_prices() if prices is None else prices)
+    rates = dict(effective_model_prices() if prices is None else prices)
     if price is not None:
         rates[price.model] = price
 

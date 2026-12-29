@@ -28,6 +28,11 @@ _SOURCE_CHARS = 1500  # 每条消息最多取多少字符作为输入
 _SOURCE_MESSAGES = 6  # 最多取最近几条用户/助手消息
 
 
+def suggestions_enabled(settings: Settings, session: Session) -> bool:
+    """Shared Web/TUI policy: session override takes precedence over global."""
+    return settings.suggest_next if session.suggest_next is None else session.suggest_next
+
+
 def _system_prompt(count: int) -> str:
     noun = "message" if count == 1 else "messages"
     perspectives = ", ".join(
@@ -87,9 +92,7 @@ def _excerpt(session: Session) -> str:
     return "\n\n".join(reversed(picked))
 
 
-def parse_structured_suggestions(
-    raw: str, limit: int = MAX_SUGGESTIONS
-) -> list[SuggestionItem]:
+def parse_structured_suggestions(raw: str, limit: int = MAX_SUGGESTIONS) -> list[SuggestionItem]:
     """把模型输出拆成带正交视角标签的建议列表：去编号/引号、去重，确保视角互不重复。"""
     limit = max(1, min(limit, MAX_SUGGESTIONS))
     result: list[SuggestionItem] = []
@@ -209,9 +212,7 @@ async def generate_structured_suggestions(
         session.record_usage(
             usage, model=model, purpose="suggest"
         )  # 建议调用也是真实模型调用，计入会话累计用量
-    return parse_structured_suggestions(
-        final_content if final_content else "".join(deltas), limit
-    )
+    return parse_structured_suggestions(final_content if final_content else "".join(deltas), limit)
 
 
 async def generate_suggestions(
@@ -246,5 +247,6 @@ async def suggest_followups(settings: Settings, session: Session) -> list[str]:
     """用辅助模型（或会话当前生效的模型）生成下一问建议（TUI/Web 回合结束后调用；测试可替换）。"""
     items = await suggest_followup_items(settings, session)
     return [item.text for item in items]
+
 
 _DEFAULT_SUGGEST_FOLLOWUPS = suggest_followups

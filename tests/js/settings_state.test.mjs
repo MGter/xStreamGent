@@ -362,3 +362,80 @@ test("source CAS compound edits cannot be blindly reapplied and explicit fallbac
   assert.equal(disabled.payload.searchSources._explicitSave, undefined);
   assert.ok(planSettingsReapply(old.comparable, disabled.comparable, old.comparable).blocked.includes("searchSources"));
 });
+
+test("context profile submission tracks compound dirty state, omission, reset and disabled thresholds", async () => {
+  const { canonicalStringify, validateModelContextProfiles } = await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
+  const data = makeSampleDraft();
+  data.modelContextProfilesVersion = 1;
+  data.modelContextProfiles = {
+    "default/demo": { window_tokens: 200000, ratios: { warning_pct: 30, auto_compact_pct: 40,
+      keep_recent_pct: 12.5, max_keep_recent_pct: 25, phase_early_pct: null, ordinary_early_pct: null } },
+  };
+  data.orchestrationPreset = "direct";
+  const opts = { contextProfilesInitialSerialized: canonicalStringify(data.modelContextProfiles) };
+  const old = buildSettingsSubmission(data, opts);
+  assert.equal(old.payload.modelContextProfiles, undefined);
+  assert.equal(old.payload.orchestrationPreset, "direct");
+  assert.equal(validateModelContextProfiles(data.modelContextProfiles), null);
+  data.modelContextProfiles["default/demo"].window_tokens = 240000;
+  const changed = buildSettingsSubmission(data, opts);
+  assert.equal(isSettingsDirty(old.comparable, changed.comparable), true);
+  assert.equal(changed.payload.modelContextProfiles["default/demo"].ratios.phase_early_pct, null);
+  assert.equal(changed.payload.modelContextProfiles["default/demo"].ratios.ordinary_early_pct, null);
+  data.orchestrationPreset = "planner_executor";
+  assert.equal(buildSettingsSubmission(data, opts).payload.orchestrationPreset, "planner_executor");
+  data.modelContextProfiles = null;
+  assert.equal(buildSettingsSubmission(data, opts).payload.modelContextProfiles, null);
+  data.modelContextProfiles = {};
+  assert.deepEqual(buildSettingsSubmission(data, opts).payload.modelContextProfiles, {});
+  data.modelContextProfilesVersion = 7;
+  assert.equal(buildSettingsSubmission(data, opts).payload.modelContextProfiles, undefined);
+});
+
+test("context route edit follows canonical provider ID and preserves other route drafts", async () => {
+  const { resolveContextProfileRoute, effectiveContextProfile, editContextProfile, restoreBaseContextProfile } =
+    await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
+  const providers = [{ id: "acct-a", name: "Friendly A" }, { id: "acct-b", name: "Friendly B" }];
+  const a = resolveContextProfileRoute("Friendly A/model/x", providers);
+  assert.equal(a.key, "acct-a/model/x");
+  assert.equal(resolveContextProfileRoute("acct-a/model/x", providers).key, a.key);
+  assert.equal(resolveContextProfileRoute("friendly a/model/x", providers).key, a.key);
+  const b = resolveContextProfileRoute("Friendly B/model/x", providers);
+  assert.equal(b.key, "acct-b/model/x");
+  assert.equal(resolveContextProfileRoute("unknown/model", providers).key, "default/unknown/model");
+  const base = {
+    "Friendly A/model/x": { window_tokens: 100000, ratios: null },
+    "acct-b/model/x": { window_tokens: 110000, ratios: null },
+  };
+  assert.equal(effectiveContextProfile(base, a).window_tokens, 100000);
+  const newMap = editContextProfile(base, a, { window_tokens: 200000, ratios: null }, providers);
+  assert.equal(newMap["Friendly A/model/x"], undefined);
+  assert.equal(newMap["acct-a/model/x"].window_tokens, 200000);
+  assert.equal(effectiveContextProfile(newMap, b).window_tokens, 110000);
+  const renamed = [{ id: "acct-a", name: "Renamed" }, providers[1]];
+  assert.equal(effectiveContextProfile(newMap, resolveContextProfileRoute("Renamed/model/x", renamed)).window_tokens, 200000);
+  const removed = editContextProfile(newMap, a, null, providers);
+  assert.equal(effectiveContextProfile(removed, a), null);
+  assert.deepEqual(restoreBaseContextProfile(removed, base, a, providers), base);
+  assert.equal(base["Friendly A/model/x"].window_tokens, 100000);
+});
+
+test("profile edits preserve invalid drafts and deterministically derive legal low compaction thresholds", async () => {
+  const { DEFAULT_CONTEXT_RATIOS, editContextRatio, validateModelContextProfiles, parseProfileWindow, parseProfilePercentage } =
+    await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
+  const ratios = editContextRatio({ ...DEFAULT_CONTEXT_RATIOS, phase_early_pct: null }, "auto_compact_pct", 40);
+  assert.equal(ratios.warning_pct, 40);
+  assert.equal(ratios.ordinary_early_pct, 40);
+  assert.equal(ratios.phase_early_pct, null);
+  const valid = { "default/demo": { window_tokens: 200000, ratios } };
+  assert.equal(validateModelContextProfiles(valid), null);
+  for (const input of ["4096.5", "4096abc", "1e6", "Infinity", "NaN", "-2", "9007199254740992"]) {
+    assert.equal(validateModelContextProfiles({ "default/m": { window_tokens: parseProfileWindow(input), ratios } }) !== null, true);
+  }
+  assert.equal(parseProfileWindow(""), null);
+  assert.equal(parseProfilePercentage("12.5"), 12.5);
+  assert.equal(validateModelContextProfiles({ "default/m": { ratios: { ...ratios, auto_compact_pct: "" } } }) !== null, true);
+  assert.equal(validateModelContextProfiles({ "default/m": { ratios: { ...ratios, warning_pct: 70 } } }) !== null, true);
+  assert.equal(validateModelContextProfiles({ "default/m": { ratios: { ...ratios, phase_early_pct: 39, ordinary_early_pct: 30 } } }) !== null, true);
+  assert.equal(validateModelContextProfiles({ "default/m": { ratios: { ...ratios, ordinary_early_pct: null } } }), null);
+});

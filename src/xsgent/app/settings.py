@@ -73,6 +73,7 @@ from xsgent.config import (
     WEB_SEARCH_TIMEOUT_ENV,
     AuxModelsConfig,
     ConfigError,
+    OrchestrationConfig,
     ProviderConfig,
     Settings,
     WebSearchConfig,
@@ -89,6 +90,8 @@ from xsgent.config import (
     normalize_model_name,
     normalize_reasoning_effort,
     normalize_web_search_base,
+    parse_model_context_profiles,
+    parse_orchestration,
     project_web_search_sources_store,
     read_web_search_toml,
     resolve_web_search_config,
@@ -183,6 +186,8 @@ class SettingsSaveRequest:
     search_sources: Any = _SENTINEL
     worktree_post_apply_cmd: Any = _SENTINEL
     policy_modes: Mapping[str, Any] | None = None
+    model_context_profiles: Any = _SENTINEL
+    orchestration_preset: Any = _SENTINEL
     env: Mapping[str, str] | None = None
     config_file_path: Path | None = None
     expected_revision: str | None = None
@@ -997,6 +1002,55 @@ def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], Setting
         choices["worktree_post_apply_cmd"] = (
             raw_post.strip() if isinstance(raw_post, str) and raw_post.strip() else None
         )
+
+    if request.model_context_profiles is not _SENTINEL:
+        if request.model_context_profiles is None:
+            # Explicit null resets the UI override to the current TOML base.
+            # {} is a distinct explicit empty complete map.
+            choices["model_context_profiles"] = dict(base.model_context_profiles)
+        elif isinstance(request.model_context_profiles, Mapping):
+            cleaned_profiles: dict[str, Any] = {}
+            for raw_model, raw_prof in request.model_context_profiles.items():
+                if not isinstance(raw_model, str):
+                    raise ValueError("模型上下文画像的模型名非法")
+                name = normalize_model_name(raw_model, "模型上下文画像路由")
+                if name in cleaned_profiles:
+                    raise ValueError("模型上下文画像路由重复")
+                if not isinstance(raw_prof, Mapping):
+                    raise ValueError(f"模型 {name} 的上下文画像必须为对象")
+                entry = dict(raw_prof)
+                # Retain old Web camel-case compatibility without accepting
+                # conflicting aliases or dropping unknown/invalid fields.
+                if "windowTokens" in entry:
+                    if "window_tokens" in entry and entry["window_tokens"] != entry["windowTokens"]:
+                        raise ValueError(f"模型 {name} 的窗口额度字段冲突")
+                    entry["window_tokens"] = entry.pop("windowTokens")
+                cleaned_profiles[name] = entry
+            try:
+                choices["model_context_profiles"] = parse_model_context_profiles(cleaned_profiles)
+            except ConfigError as exc:
+                raise ValueError(str(exc)) from exc
+        else:
+            raise ValueError("model_context_profiles 必须为对象或 null")
+
+    if request.orchestration_preset is not _SENTINEL:
+        raw_orch = request.orchestration_preset
+        if isinstance(raw_orch, str):
+            base_orch = current.orchestration
+            try:
+                parsed_mode = parse_orchestration(raw_orch).mode
+            except ConfigError as exc:
+                raise ValueError(str(exc)) from exc
+            choices["orchestration"] = base_orch.model_copy(update={"mode": parsed_mode})
+        elif isinstance(raw_orch, Mapping):
+            try:
+                choices["orchestration"] = parse_orchestration(raw_orch)
+            except ConfigError as exc:
+                raise ValueError(str(exc)) from exc
+        elif isinstance(raw_orch, OrchestrationConfig):
+            choices["orchestration"] = raw_orch
+        else:
+            raise ValueError("orchestration_preset 配置非法")
 
     if isinstance(request.policy_modes, Mapping):
         valid_policy_keys = (

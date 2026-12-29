@@ -41,6 +41,20 @@
 | AC-013 P2 曝光与会话边角 | 动态技能使用不一定出现在固定曝光中；零回合 fork 不应与完整旧会话混算 | **待补证**：现有 `test_audit_repairs.py::test_08_domain_skills_filtered_by_workspace` 仅覆盖部分技能；需补动态曝光和空 fork 聚合负例 | 先确认口径及影响面，不把覆盖缺失写成已修复 |
 | AC-014 P0 样本发布隐私 | 原始导出可能包含路径、附件内容、模型线路、凭据与任务对象 | **回归**：`test_audit_export_scope.py::test_stats_export_never_serializes_auxiliary_text_or_provider_labels`、`test_selected_text_does_not_include_other_sessions_or_raw_event_fields`；本库只写合成测试 | 发布前人工检查完整 staged diff，禁止原始日志、归档、可反推的组合标识或价格，不将掩码视为匿名保证 |
 
+
+### 第二批：0043/0044 补丁审查实锤
+
+这批是代码入口复现，不来自新增付费模型会话；仍只保存合成负例，历史候选审查与修复见 [收尾审查](../0043-0044-closure-review.md)。
+
+| ID | 观察形态 | 确定性回归 / 边界 |
+| --- | --- | --- |
+| AC-015 P0 临时目录归属 | 自动清理凭目录前缀和年龄删除无归属文件；取消时工作线程可能未结算 | `test_0044_orphan_temp_cleanup.py`、`test_audit_export_snapshot.py`：专用私有根/锁/同 namespace 证据、未知保留，真实 HTTP 取消保持租约和 busy；Windows/macOS 不自动回收 |
+| AC-016 P0 设置入口一致性 | 控件改变不进入实际保存和 dirty 检测；切换路由错写、禁用比率被默认值洗掉 | `test_0043_context_profile_cas.py`、`tests/js/settings_state.test.mjs`、`test_web_e2e_playwright.py::test_web_e2e_model_context_profiles_real_cas_and_fake_turn`、`test_session_perf.py::test_changed_context_and_price_invalidate_web_snapshot_and_metrics`；CAS 冲突、低比率、显式清空、恢复默认、实际窗口裁剪 |
+| AC-017 P0 候选编排授权 | 纯 resolver 并未执行隔离、旧确认未绑定目标/角色完整参数 | `test_orchestration_preset.py`：非 direct 配置仍执行单线、不可冒充已接线；候选授权字段和预算/确认/重规划负例。真实多角色未实现 |
+| AC-018 P1 定价消费与缺失字段 | 用户定价合并 helper 未被实际入口消费；同数量价格变更命中旧缓存；仅总 token 或未观测缓存不能定准确折扣费 | `test_audit_pricing_entrypoints.py`、现有 AC-003 与 Web metrics 测试：单/多会话、RSI、CLI/Web ZIP 同一冻结表；已知/未定价、默认脱敏、价格变化与不完整用量负例 |
+| AC-019 P1 档位与建议竞态 | fake 支持属性不能证明生产协议；取消/关闭后旧辅助请求可回写新视图 | `test_c07_c08_runtime.py`、`test_tui_sessions.py::test_suggest_late_tui_result_cannot_replace_new_worker`、`test_web.py::test_suggestions_discard_late_responses_after_toggle_switch_and_input`；实际请求覆盖不等于供应商支持或收益，真实 ROI 待评测 |
+| AC-020 P0 本地审计与作用域快照边界 | 优化重复读取时普通审计误用作用域快照默认，遗漏本地 review/Swarm sidecar | `test_audit.py::test_rsi_noise_reduction_dynamic_summary_and_review_links`、`test_audit_modular_and_task.py::test_swarm_board_tasks_and_multi_session_aggregation` / `test_rsi_regression_verification_lifecycle`、`test_audit_export_scope.py`：本地入口明确读取授权侧车；作用域导出仍不默认读取侧车，防止数据扩围。|
+
 ## 3. 每次遇到新案例如何沉淀
 
 1. **收件**：用户可提供审计包、异常日志、短截图或自然语言。先核对实际版本、事件覆盖、时间窗和行为，不要求用户先分类；原始资料只留在授权的私有环境。

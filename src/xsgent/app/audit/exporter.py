@@ -11,6 +11,7 @@ import re
 import tarfile
 import tempfile
 import zipfile
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -87,6 +88,7 @@ def prepare_export_audit(
     *,
     profile: RedactProfile = "standard",
     price: ModelPrice | None = None,
+    prices: Mapping[str, ModelPrice] | None = None,
     include_messages: bool = False,
     correlate_runtime_log: bool = False,
     allow_unredacted: bool = False,
@@ -98,6 +100,7 @@ def prepare_export_audit(
         store,
         session_id,
         price=price,
+        prices=prices,
         include_messages=(include_messages and not stats_only),
         correlate_runtime_log=correlate_runtime_log,
     )

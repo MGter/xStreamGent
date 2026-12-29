@@ -1,12 +1,14 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-29（UTC+8）。最新已验证远端代码基准：[9e495fd](https://github.com/MGter/xStreamGent/commit/9e495fd1cf81efe200bd67aa95b9cba50a59b55e)（v0.23.1）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
+> 复核日期：2026-12-29（UTC+8）。最近一轮已验证远端基准：[bcbccb9](https://github.com/MGter/xStreamGent/commit/bcbccb92e081250db66d84584c323198f7556462)（v0.23.1）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
 
 ## 最新验证基准
 
 [9e495fd / GitHub Actions 52541278236](https://github.com/MGter/xStreamGent/actions/runs/52541278236) 五项全绿：Linux 3000 passed / 25 skipped（4 collection warnings），Windows 440 passed / 17 skipped，Linux 原生严格 bwrap 1 passed，真实 Chromium 18 passed；Ruff、Pyright（0 errors）、JS 单测、局部 checkJs、协议生成及 eval fake/dry-run 均通过。实际 wheel 安装态验证见 41-E/F 记录。**不代表真实模型评测或 Windows Desktop 实机安装已完成。**
 
 当前增量以 [0042–0044 集成审查](research/0042-0044-integration-review.md) 为入口。已接入跨客户端设置 CAS、分支写者租约/交付版本校验及可证明的启动前恢复、256K 用户窗口上限与可配比例、工具递延与阶段进度、统计白名单和 Web 作用域导出预审下载。仅在证明启动前本地写者已不存在且快照一致时允许恢复；未知/运行中的写者继续阻断交付。设置多文件发生部分写入时保留私有备份并拒绝覆盖，不承诺自动回滚。审计全文不是绝对匿名化；0044 补充已接入 RSI、选择、运行轨迹专用白名单与显式费用估算开关，未归属、缺失或分页边界明确标记。
+
+0043–0044 后续收尾见 [补丁集成审查与修复记录](research/0043-0044-closure-review.md)：Web 上下文画像经 CAS 实际保存，同一路由独立配置；建议过期结果失效，自动 effort 仅在已验证 Chat wire 和明确能力下生效；定价快照贯通审计/RSI/导出；私有下载租约只在 Linux 可证明死亡时回收，未知/其他平台残留保留。编排配置仅为候选，实际始终 direct，未连接第二套状态机。真实模型评测仍待授权。
 
 0045 增量：[语音与搜索多来源设计](designs/0045-speech-and-search-sources-PLAN.md) 与 [集成审查](research/0045-integration-review.md)。Web 来源管理和设置 CAS、显式草稿连接测试、搜索真实协议构造/解析复用、固定官方 WSS/拒绝重定向、实时听写草稿保护及资源门禁已接线。本地使用模拟厂商和 Chromium 合成音频验证；识别档位已按官方 delay 字段接线，自动标点未接线；实体设备、真实厂商及真实平台兼容性仍未验收。
 

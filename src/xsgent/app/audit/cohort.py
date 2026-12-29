@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from xsgent.agent.session import SessionError, SessionStore
 from xsgent.app.audit.aggregator import build_session_audit
+from xsgent.app.audit.economics import effective_model_prices
+from xsgent.config import ModelPrice
 
 _LOW_SAMPLE_THRESHOLD = 3
 
@@ -281,6 +284,7 @@ def build_cohort_comparison(
     cwd: Path | None = None,
     model: str | None = None,
     archetype: str | None = None,
+    prices: Mapping[str, ModelPrice] | None = None,
 ) -> dict[str, Any]:
     """从 SessionStore 筛选并切分前后两个 Cohort，输出对比报告。"""
     if not any([split_date, from_commit, to_commit, from_version, to_version]):
@@ -295,6 +299,7 @@ def build_cohort_comparison(
     )
     cwd_key = str(cwd.resolve()) if cwd is not None else None
 
+    prices = effective_model_prices() if prices is None else dict(prices)
     audits: list[dict[str, Any]] = []
     for summary in store.list_sessions(
         include_archived=True, since_mtime=cutoff, include_temp=True
@@ -306,7 +311,7 @@ def build_cohort_comparison(
         ):
             continue
         try:
-            doc = build_session_audit(store, summary.id)
+            doc = build_session_audit(store, summary.id, prices=prices)
         except (SessionError, OSError):
             continue
         if archetype and archetype != "all" and doc["session"].get("task_archetype") != archetype:

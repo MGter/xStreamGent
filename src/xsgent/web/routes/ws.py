@@ -102,7 +102,7 @@ def make_ws_routes(bindings: WebSocketRouteBindings) -> list[WebSocketRoute]:
         except (WebSocketDisconnect, RuntimeError, ValueError):
             pass
         finally:
-            hub.clients.discard(client)
+            hub.disconnect_client(client)
             for task in (sender, *running):
                 task.cancel()
 

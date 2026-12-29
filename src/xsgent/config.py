@@ -458,6 +458,66 @@ class ProviderConfig(BaseModel):
         )
 
 
+
+ORCHESTRATION_MODES: tuple[str, ...] = (
+    "direct",
+    "planner_executor",
+    "parallel_investigation",
+    "rigorous_review",
+)
+
+
+class RoleBinding(BaseModel):
+    """角色编排中的单角色模型与推理强度绑定。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_ref: str = Field(min_length=1)
+    effort: str | None = None
+
+
+class OrchestrationConfig(BaseModel):
+    """0043 §9.3/9.4 可选角色编排预设（默认 direct，绝不隐式切换付费模型）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    mode: Literal["direct", "planner_executor", "parallel_investigation", "rigorous_review"] = (
+        "direct"
+    )
+    planner: RoleBinding | None = None
+    executor: RoleBinding | None = None
+    reviewer: RoleBinding | None = None
+    plan_confirmation: Literal["explicit"] = "explicit"
+    replan_limit: int = Field(default=1, ge=0, le=5, strict=True)
+
+
+def parse_orchestration(raw: object) -> OrchestrationConfig:
+    if raw is None:
+        return OrchestrationConfig()
+    if isinstance(raw, str):
+        mode = raw.strip().lower()
+        if mode not in ORCHESTRATION_MODES:
+            raise ConfigError(f"orchestration.mode 不合法：{raw!r}")
+        return OrchestrationConfig(mode=mode)  # type: ignore[arg-type]
+    if not isinstance(raw, Mapping):
+        raise ConfigError("orchestration 必须为 TOML table 或预设名")
+    payload = dict(raw)
+    if "mode" in payload and isinstance(payload["mode"], str):
+        payload["mode"] = payload["mode"].strip().lower()
+    for role in ("planner", "executor", "reviewer"):
+        val = payload.get(role)
+        if val is None or val == "":
+            payload[role] = None
+        elif isinstance(val, Mapping):
+            role_d = dict(val)
+            if "effort" in role_d and isinstance(role_d["effort"], str):
+                eff = role_d["effort"].strip().lower()
+                role_d["effort"] = normalize_reasoning_effort(eff) if eff else None
+            payload[role] = role_d
+    try:
+        return OrchestrationConfig.model_validate(payload)
+    except ValueError as exc:
+        raise ConfigError(f"orchestration 配置非法：{exc}") from exc
+
+
 class ModelContextProfile(BaseModel):
     """每个模型路由的显式上下文额度及比例覆盖。"""
 
@@ -483,7 +543,7 @@ def _parse_ratio_profile(raw: object) -> ContextRatioProfile | None:
     return profile
 
 
-def _parse_model_context_profiles(raw: object) -> dict[str, ModelContextProfile]:
+def parse_model_context_profiles(raw: object) -> dict[str, ModelContextProfile]:
     if raw is None:
         return {}
     if not isinstance(raw, Mapping):
@@ -519,6 +579,7 @@ class Settings(BaseModel):
     max_context_tokens_explicit: bool = False  # True 表示用户显式指定，不跟随模型目录窗口覆盖
     context_ratio_profile: ContextRatioProfile | None = None  # None 保持旧提前压缩规则
     model_context_profiles: dict[str, ModelContextProfile] = Field(default_factory=dict)
+    orchestration: OrchestrationConfig = Field(default_factory=OrchestrationConfig)
     compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS  # 压缩保留原文量（显式配置时使用）
     compact_keep_tokens_explicit: bool = False  # True 表示用户显式指定，否则按模型上下文比例计算
     goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS  # 单个目标最多自动推进轮数
@@ -3072,6 +3133,11 @@ def _parse_branch_settings(
     )
 
 
+def load_model_price_overrides(path: Path | None = None) -> tuple[ModelPrice, ...]:
+    """Read only the normal TOML pricing table, without model credentials or networking."""
+    return _parse_pricing(_load_config_file(config_path() if path is None else path))
+
+
 def load_settings(
     *,
     env: Mapping[str, str] | None = None,  # 开头的 * 让这些参数只能按名字传入
@@ -3117,7 +3183,8 @@ def load_settings(
         env, MAX_CONTEXT_TOKENS_ENV, file_cfg, "max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS
     )
     context_ratio_profile = _parse_ratio_profile(file_cfg.get("context_ratio_profile"))
-    model_context_profiles = _parse_model_context_profiles(file_cfg.get("model_context_profiles"))
+    model_context_profiles = parse_model_context_profiles(file_cfg.get("model_context_profiles"))
+    orchestration = parse_orchestration(file_cfg.get("orchestration"))
     compact_keep_tokens_explicit = (
         any(env.get(name, "").strip() for name in COMPACT_KEEP_TOKENS_ENV)
         or "compact_keep_tokens" in file_cfg
@@ -3404,6 +3471,7 @@ def load_settings(
         max_context_tokens_explicit=max_context_tokens_explicit,
         context_ratio_profile=context_ratio_profile,
         model_context_profiles=model_context_profiles,
+        orchestration=orchestration,
         compact_keep_tokens=compact_keep_tokens,
         compact_keep_tokens_explicit=compact_keep_tokens_explicit,
         goal_max_rounds=goal_max_rounds,

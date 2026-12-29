@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal
 
+from xsgent.agent.cost import calculate_cost
 from xsgent.agent.toolchain.replay import FailureSignature, build_signature
 from xsgent.app.audit.events import EDIT_TOOLS
+from xsgent.config import ModelPrice
+from xsgent.llm import TokenUsage
 
 DEFINITION_VERSION = "rsi-root-cause-v1"
 TREND_BREAK_POLICY = "break_on_definition_version_change"
@@ -481,6 +485,7 @@ def extract_logical_requests(
                 "task_id": str(ev.get("task_id") or turn_id or "unknown"),
                 "turn_id": turn_id,
                 "usage": usage,
+                "model": ev.get("model"),
                 "duration_ms": ev.get("duration_ms", 0),
                 "evidence_refs": [f"llm/call:{turn_id or ''}:{step if step is not None else ''}"],
                 "primary_cause": ev.get("primary_cause") or "unattributed",
@@ -492,6 +497,8 @@ def extract_logical_requests(
 
 def _int_value(value: Any) -> int:
     if isinstance(value, bool):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
         return 0
     if isinstance(value, int | float):
         return max(0, int(value))
@@ -551,6 +558,37 @@ def _request_tokens(request: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _priceable_usage(request: Mapping[str, Any], rate: ModelPrice) -> TokenUsage | None:
+    """A measured total alone is insufficient for split input/output tariffs."""
+    raw = request.get("usage")
+    source = raw if isinstance(raw, Mapping) and raw else request
+    prompt = source.get("prompt_tokens", source.get("input_tokens"))
+    output = source.get("completion_tokens", source.get("output_tokens"))
+    if type(prompt) is not int or type(output) is not int or prompt < 0 or output < 0:
+        return None
+    cached = source.get("cached_tokens", source.get("cache_read_input_tokens"))
+    coverage = source.get("cache_observed_prompt_tokens")
+    # Missing cache accounting makes a discounted rate ambiguous, not free
+    # and not a proven zero hit. A single undifferentiated input tariff does
+    # not need the cache split.
+    discounted = (
+        rate.cached_input_per_million is not None
+        and rate.cached_input_per_million != rate.input_per_million
+    )
+    if cached is None:
+        if discounted and prompt:
+            return None
+        cached = 0
+    if type(cached) is not int or not 0 <= cached <= prompt:
+        return None
+    if discounted and prompt and (
+        source.get("cache_reported") is False
+        or (coverage is not None and (type(coverage) is not int or coverage != prompt))
+    ):
+        return None
+    return TokenUsage(prompt_tokens=prompt, completion_tokens=output, cached_tokens=cached)
+
+
 def _resolve_root_task(task_id: str, parent_by_task: Mapping[str, str]) -> str:
     seen: set[str] = set()
     current = task_id
@@ -591,6 +629,7 @@ def build_cost_leaderboard(
     page: int = 1,
     page_size: int = 10,
     view: CostView = "with_subtree",
+    prices: Mapping[str, ModelPrice] | None = None,
 ) -> dict[str, Any]:
     """构建分页成本榜：按逻辑请求 ID 去重，主因/次因分列，字符估算不入账。"""
     if view not in ("with_subtree", "child_details", "root_only"):
@@ -668,6 +707,7 @@ def build_cost_leaderboard(
                 "task_ids": set(),
                 "secondary": Counter(),
                 "measured_requests": 0,
+                "usd_costs": [],
                 "evidence_refs": set(),
             },
         )
@@ -683,6 +723,13 @@ def build_cost_leaderboard(
         all_tasks.add(scope_task)
         if token_info["measured"]:
             bucket["measured_requests"] += 1
+            rate = prices.get(str(req.get("model") or "")) if prices is not None else None
+            if rate is not None and rate.currency.upper() == "USD":
+                usage = _priceable_usage(req, rate)
+                if usage is not None:
+                    cost = calculate_cost(usage, rate).total_cost
+                    if math.isfinite(cost) and cost >= 0:
+                        bucket["usd_costs"].append(cost)
         else:
             totals["unmeasured_requests"] += 1
         if token_info["estimate_only"]:
@@ -746,6 +793,17 @@ def build_cost_leaderboard(
                 "reusable": reuse_status == "reusable",
                 "reuse_status": reuse_status,
                 "character_estimate_excluded": True,
+                **(
+                    {
+                        "known_cost_usd": round(math.fsum(bucket["usd_costs"]), 8)
+                        if bucket["usd_costs"]
+                        else None,
+                        "priced_requests": len(bucket["usd_costs"]),
+                        "unpriced_requests": total_count - len(bucket["usd_costs"]),
+                    }
+                    if prices is not None
+                    else {}
+                ),
             }
         )
     rows.sort(

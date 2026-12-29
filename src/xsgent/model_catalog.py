@@ -243,9 +243,11 @@ def model_context_profile(
     target = model or settings.model
     route = resolve_model(settings, target)
     return (
-        settings.model_context_profiles.get(target)
+        # Stable provider-id/model key wins even if a legacy alias also
+        # exists. Provider display-name edits no longer retarget a GUI profile.
+        settings.model_context_profiles.get(f"{route.provider.id}/{route.model}")
+        or settings.model_context_profiles.get(target)
         or settings.model_context_profiles.get(route.name)
-        or settings.model_context_profiles.get(f"{route.provider.id}/{route.model}")
     )
 
 

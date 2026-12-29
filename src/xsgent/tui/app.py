@@ -311,6 +311,7 @@ class SessionView:
     last_active: float = field(default_factory=time.monotonic)
     asked: bool = False  # 本次任务是提问（而非斜杠命令）：结束后才生成下一问建议
     suggestions: list[str] = field(default_factory=list)  # 下一问建议
+    suggest_gen: int = 0
     suggest_worker: Worker[None] | None = None  # 正在生成建议的后台任务
 
     @property
@@ -1443,6 +1444,7 @@ class XsgentApp(App[None]):
             bar.set_suggestions(view.suggestions, active=active)
 
     def _clear_suggestions(self, view: SessionView) -> None:
+        view.suggest_gen += 1
         if view.suggest_worker is not None:
             view.suggest_worker.cancel()
             view.suggest_worker = None
@@ -1454,17 +1456,34 @@ class XsgentApp(App[None]):
         """回答结束后在后台再请求一次模型，生成 3-5 条下一问建议。"""
         self._clear_suggestions(view)
         settings = self._settings
+        if (
+            view is not self._view
+            or view.running
+            or not suggest.suggestions_enabled(settings, view.session)
+        ):
+            return
+        gen = view.suggest_gen
 
         async def run() -> None:
             items: list[str] = []
             try:
+                if view.suggest_gen != gen or not suggest.suggestions_enabled(
+                    self._settings, view.session
+                ):
+                    return
                 items = await suggest.suggest_followups(settings, view.session)
             except Exception:  # 建议只是锦上添花：失败不打扰用户
                 _log.exception("生成下一问建议失败 session=%s", view.session.id)
             finally:
-                view.suggest_worker = None
-            if view.running:
-                return  # 生成期间又开始了新回合：建议已过时
+                if view.suggest_gen == gen:
+                    view.suggest_worker = None
+            if (
+                view.suggest_gen != gen
+                or view.running
+                or view is not self._view
+                or not suggest.suggestions_enabled(self._settings, view.session)
+            ):
+                return  # 生成期间取消或切换：建议已过时
             view.suggestions = items
             _log.info("下一问建议 session=%s %d 条", view.session.id, len(items))
             if view is self._view:
@@ -1720,8 +1739,8 @@ class XsgentApp(App[None]):
                 session = self._session
                 session.set_names(user_name=names[0], agent_name=names[1])
                 self._view.renderer.set_names(user_name=names[0], agent_name=names[1])
-            if not settings.suggest_next:
-                for view in self._views.values():
+            for view in self._views.values():
+                if not suggest.suggestions_enabled(settings, view.session):
                     self._clear_suggestions(view)
             self._settings = settings
             self._refresh_extensions()
@@ -2500,8 +2519,10 @@ class XsgentApp(App[None]):
             await self.query_one("#transcript").mount(scroll)
             view.renderer.start()
         previous = self._view
-        if previous.scroll is not None and previous is not view:
-            previous.scroll.display = False
+        if previous is not view:
+            self._clear_suggestions(previous)
+            if previous.scroll is not None:
+                previous.scroll.display = False
         assert view.scroll is not None
         view.scroll.display = True
         previous.last_active = time.monotonic()
@@ -2746,6 +2767,7 @@ class XsgentApp(App[None]):
 
     async def _apply_external(self, view: SessionView, change: ExternalChange) -> None:
         """会话已按磁盘内容原地更新：重画对话区，并说明是谁、改了什么。"""
+        self._clear_suggestions(view)
         text = f"⚠ 此会话在别处有更新，已同步：{change.describe()}"
         _log.info("会话 %s 在别处有更新：%s", view.session.id, change.describe())
         if view is self._view:
@@ -3011,7 +3033,7 @@ class XsgentApp(App[None]):
                 request_id=nxt_staged.request_id,
                 inbox_item_id=nxt_staged.id,
             )
-        elif view.asked and view.state == "done" and self._settings.suggest_next:
+        elif view.asked and view.state == "done":
             self._start_suggestions(view)
         if not background:
             self._exit_armed_at = None

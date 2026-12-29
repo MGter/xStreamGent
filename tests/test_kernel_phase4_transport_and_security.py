@@ -33,6 +33,7 @@ class _StatelessEffortLLM:
     """不实现 set_reasoning_effort，仅通过 stream_turn 无状态入参接收思考强度。"""
 
     model_name = "test-stateless-model"
+    supported_reasoning_efforts = ("medium", "high", "xhigh")
 
     def __init__(self, turns: list[AssistantTurn]) -> None:
         self._turns = list(turns)

@@ -81,7 +81,17 @@ def choose_adaptive_effort(
     del last_tool_names, prompt_chars
     base = (base_effort or "").strip().lower() or "medium"
     ladder = EFFORT_LADDER
-    index = ladder.index(base) if base in ladder else ladder.index("medium")
+    # Auto and vendor-specific levels have no verified relative ordering. In
+    # particular, treating max/ultra/persistent as medium can downgrade verify.
+    if base_effort is None or base not in ladder:
+        return {
+            "chosen_effort": base_effort,
+            "base_effort": base_effort,
+            "direction": "hold",
+            "reason": "baseline_not_in_ladder",
+            "trigger": None,
+        }
+    index = ladder.index(base)
     delta = 0
     reason = "hold"
     trigger: str | None = None

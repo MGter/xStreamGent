@@ -113,6 +113,12 @@ jobs:
             tests/test_core_crash_and_cross_process_recovery.py `
             tests/test_0043_runtime_economics_and_audit.py `
             tests/test_0043_runtime_production.py `
+            tests/test_0043_closure_settings_and_policies.py `
+            tests/test_0043_context_profile_cas.py `
+            tests/test_c07_c08_runtime.py `
+            tests/test_orchestration_preset.py `
+            tests/test_0044_orphan_temp_cleanup.py `
+            tests/test_audit_pricing_entrypoints.py `
             tests/test_0045_speech_and_search_sources.py `
             tests/test_0045_source_probe_rpc.py `
             tests/test_0045_search_security.py `

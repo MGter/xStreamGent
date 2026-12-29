@@ -22,7 +22,7 @@ def hold_io_lock(path: Path, *, exclusive: bool, blocking: bool) -> Iterator[boo
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     locked = False
     try:
-        locked = _acquire(fd, exclusive=exclusive, blocking=blocking)
+        locked = acquire_io_lock(fd, exclusive=exclusive, blocking=blocking)
         try:
             yield locked
         finally:
@@ -33,7 +33,8 @@ def hold_io_lock(path: Path, *, exclusive: bool, blocking: bool) -> Iterator[boo
         os.close(fd)
 
 
-def _acquire(fd: int, *, exclusive: bool, blocking: bool) -> bool:
+def acquire_io_lock(fd: int, *, exclusive: bool, blocking: bool) -> bool:
+    """Acquire an already securely opened descriptor; caller owns its lifetime."""
     try:
         if sys.platform == "win32":
             return win_lock_file(fd, exclusive=exclusive, blocking=blocking)

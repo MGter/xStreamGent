@@ -22,6 +22,10 @@ def test_http_export_plan_is_bound_and_single_use(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "home"))
+    from xsgent.app.audit import temp_lease
+
+    root = tmp_path / "private-leases"
+    monkeypatch.setattr(temp_lease, "audit_temp_root", lambda: root)
     store = SessionStore(tmp_path / "sessions")
     sess = store.create(tmp_path)
     at = datetime.now(UTC).isoformat()
@@ -68,6 +72,7 @@ def test_http_export_plan_is_bound_and_single_use(
         dry = post("dry-run", scope)
         assert dry.status_code == 200, dry.text
         handle = dry.json()["planId"]
+        assert len(list(root.iterdir())) == 1
         # After preflight, the immutable generated artifact is the approved
         # snapshot; append does not silently regenerate additional content.
         store.append_event(
@@ -84,6 +89,7 @@ def test_http_export_plan_is_bound_and_single_use(
             manifest = json.loads(zip_file.read("manifest.json"))
             assert manifest["analysis_only"] is True
         assert post("bundle", {"planId": handle}).status_code == 409
+        assert not list(root.iterdir())
 
         # Full-text only on explicit selected scope, confirmation and matching rules.
         preview = post("preview", {}).json()
@@ -110,3 +116,67 @@ def test_http_export_plan_is_bound_and_single_use(
         )
         assert response.status_code == 200, response.text
         assert post("bundle", {"planId": handle, "confirmText": True}).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_cancelled_http_dry_run_keeps_lease_until_worker_stops(tmp_path, monkeypatch) -> None:
+    import asyncio
+    import threading
+
+    import httpx2 as httpx
+
+    from xsgent.app.audit import scoped_export, temp_lease
+
+    root = tmp_path / "private"
+    monkeypatch.setattr(temp_lease, "audit_temp_root", lambda: root)
+    store = SessionStore(tmp_path / "sessions")
+    sess = store.create(tmp_path)
+    at = datetime.now(UTC).isoformat()
+    store.append_event(
+        sess.id,
+        {
+            "type": "llm/call",
+            "at": at,
+            "model": "fake",
+            "status": "ok",
+            "usage": {"prompt_tokens": 5},
+        },
+    )
+    entered, release = threading.Event(), threading.Event()
+    real_build = scoped_export.build_scoped_export_bundle
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError("test worker not released")
+        assert kwargs["out_path"].parent.is_dir()
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(scoped_export, "build_scoped_export_bundle", blocked)
+    hub = Hub(
+        settings=Settings(api_key=SecretStr("fake"), model="fake"), root=tmp_path, store=store
+    )
+    app = create_app(hub, "token")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+        follow_redirects=True,
+        headers={"Origin": "http://testserver"},
+    ) as client:
+        assert (await client.get(f"/?ticket={create_pairing_ticket('token')}")).status_code == 200
+        preview = (await client.post("/api/audit/export/preview", json={})).json()
+        payload = {"previewId": preview["previewId"], "session_ids": [sess.id]}
+        task = asyncio.create_task(client.post("/api/audit/export/dry-run", json=payload))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert len(list(root.iterdir())) == 1
+            busy = await client.post("/api/audit/export/dry-run", json=payload)
+            assert busy.status_code == 429
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not list(root.iterdir())

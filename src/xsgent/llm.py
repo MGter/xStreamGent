@@ -889,6 +889,7 @@ class LLM:
         self._chat_reasoning_rejected = False
         # 部分 OpenAI 兼容网关不认识 parallel_tool_calls：首次 400 后本客户端不再发送
         self._parallel_tool_calls_rejected = False
+        self._rejected_reasoning_efforts: set[str] = set()
         self._rejected_stream_options: set[tuple[str, str, str]] = set()
         # 自己创建的客户端要由自己关闭；测试注入的假客户端不归我们管
         self._owns_client = client is None
@@ -927,6 +928,31 @@ class LLM:
         from xsgent.model_catalog import model_context_window
 
         return model_context_window(self._settings, self.model_name)
+
+    def reasoning_effort_support(self, effort: str | None) -> bool | None:
+        """True/False from catalog or explicit rejection; missing metadata is unknown."""
+        from xsgent.model_catalog import has_model_reasoning_efforts, model_reasoning_efforts
+
+        if effort is None:
+            return True
+        if effort in self._rejected_reasoning_efforts:
+            return False
+        if not has_model_reasoning_efforts(self._settings, self.model_name):
+            return None
+        if effort not in model_reasoning_efforts(self._settings, self.model_name):
+            return False
+        # Anthropic/Gemini adapters may collapse nominal levels or omit thinking
+        # fields for a tool continuation. Until their distinct wire levels are
+        # validated, automatic effort tuning is not safe there.
+        if self.api_kind != "openai-chat":
+            return None
+        if effort == "off":
+            override = self._route.provider.reasoning_off_value
+            if override is None:
+                override = self._settings.reasoning_off_value
+            if override is not None and override.strip().lower() in ("", "omit"):
+                return None
+        return True
 
     @property
     def output_token_reserve(self) -> int:
@@ -1682,6 +1708,21 @@ class LLM:
                 break
             except APIStatusError as exc:
                 err_text = f"{exc.message} {exc.body}".lower()
+                if (
+                    exc.status_code == 400
+                    and effort is not None
+                    and "reasoning_effort" in create_kwargs
+                    and "reasoning_effort" in err_text
+                ):
+                    # Do not drop an explicit reasoning parameter silently. Future adaptive
+                    # steps may avoid this rejected level; explicit baseline still errors.
+                    self._rejected_reasoning_efforts.add(effort)
+                    raise LLMError(
+                        _format_error(exc),
+                        status_code=400,
+                        retryable=False,
+                        kind="bad_request",
+                    ) from exc
                 if (
                     exc.status_code == 400
                     and sent_stream_options

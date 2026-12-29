@@ -1140,6 +1140,9 @@ async def _handle_audit(ctx: CommandContext, argument: str) -> CommandResult:
         parse_since_days,
         redact_audit_payload,
     )
+    from xsgent.app.audit.economics import effective_model_prices
+
+    prices = effective_model_prices(ctx.settings)
 
     try:
         tokens = shlex.split(argument.strip()) if argument.strip() else []
@@ -1157,7 +1160,7 @@ async def _handle_audit(ctx: CommandContext, argument: str) -> CommandResult:
         return rest[idx + 1], idx + 2
 
     if sub == "rsi":
-        raw = build_rsi_report(ctx.store, since_days=14.0, cwd=ctx.root)
+        raw = build_rsi_report(ctx.store, since_days=14.0, cwd=ctx.root, prices=prices)
         report, _ = redact_audit_payload(raw, profile="standard", workspace=str(ctx.root))
         ctx.renderer.info(format_rsi_markdown(report))
         return CommandResult(ctx.session)
@@ -1222,6 +1225,7 @@ async def _handle_audit(ctx: CommandContext, argument: str) -> CommandResult:
             since_days=since_days,
             cwd=ctx.root,
             archetype=archetype,
+            prices=prices,
         )
         ctx.renderer.info(format_multi_text(multi_doc, model=model_filter, by_model=by_model))
         return CommandResult(ctx.session)
@@ -1307,6 +1311,7 @@ async def _handle_audit(ctx: CommandContext, argument: str) -> CommandResult:
                 cwd=ctx.root,
                 model=model_filter,
                 archetype=archetype,
+                prices=prices,
             )
         except ValueError as exc:
             ctx.renderer.error(f"Cohort 对比失败：{exc}")
@@ -1452,7 +1457,7 @@ async def _handle_audit(ctx: CommandContext, argument: str) -> CommandResult:
         return CommandResult(ctx.session)
 
     try:
-        doc = build_session_audit(ctx.store, ctx.session.id)
+        doc = build_session_audit(ctx.store, ctx.session.id, prices=prices)
     except SessionError as exc:
         ctx.renderer.error(f"读取会话审计失败：{exc}")
         return CommandResult(ctx.session)

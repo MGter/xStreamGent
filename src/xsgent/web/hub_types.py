@@ -171,6 +171,7 @@ class View:
     suggestion_items: list[dict[str, Any]] = field(default_factory=list)
     suggestions_shown_at: float | None = None
     suggest_task: asyncio.Task[None] | None = None
+    suggest_gen: int = 0
     subagents: list[dict[str, Any]] = field(default_factory=list)
     session_tree: SessionTree = field(default_factory=SessionTree)
     subagent_cache: dict[

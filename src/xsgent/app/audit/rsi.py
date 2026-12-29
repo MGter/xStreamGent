@@ -14,6 +14,8 @@ from xsgent.agent.session import SessionError, SessionStore
 from xsgent.agent.telemetry import BENIGN_NONZERO_PREFIXES, normalize_command_prefix
 from xsgent.agent.toolchain.replay import build_signature
 from xsgent.app.audit.cancellations import attribute_cancellations, summarize_cancellations
+from xsgent.app.audit.economics import effective_model_prices
+from xsgent.app.audit.events import window_events
 from xsgent.app.audit.metrics import metric_envelope
 from xsgent.app.audit.root_cause import (
     DEFINITION_VERSION,
@@ -24,6 +26,7 @@ from xsgent.app.audit.root_cause import (
     extract_logical_requests,
 )
 from xsgent.app.audit.sensors import skill_window_progress
+from xsgent.config import ModelPrice
 
 _SEV_WEIGHT = {"high": 3.0, "medium": 2.0, "low": 1.0}
 _EDIT_REASON_CODES = (
@@ -402,6 +405,7 @@ def compute_rsi_from_audits(
     eval_results: dict[str, Any] | list[dict[str, Any]] | None = None,
     require_eval_for_resolved: bool = False,
     logical_requests: Sequence[Mapping[str, Any]] | None = None,
+    prices: Mapping[str, ModelPrice] | None = None,
 ) -> dict[str, Any]:
     """从已归约的单会话 ``audit`` 列表构建 Failure Registry（纯函数，不重复读盘）。"""
     registry: dict[str, dict[str, Any]] = {}
@@ -712,6 +716,7 @@ def compute_rsi_from_audits(
     cost_leaderboard = build_cost_leaderboard(
         audits,
         logical_requests=logical_requests,
+        prices=prices,
         page=1,
         page_size=10,
     )
@@ -761,6 +766,7 @@ def build_rsi_report(
     status_filter: str | None = None,
     eval_results: dict[str, Any] | list[dict[str, Any]] | None = None,
     require_eval_for_resolved: bool = False,
+    prices: Mapping[str, ModelPrice] | None = None,
 ) -> dict[str, Any]:
     """跨会话聚合失败登记表（Failure Registry），按降噪后 ROI 优先级排序。"""
     from xsgent.app.audit.aggregator import build_session_audit
@@ -773,12 +779,17 @@ def build_rsi_report(
     )
     window = (start, end) if since_days is not None or until is not None else None
     cwd_key = str(cwd.resolve()) if cwd is not None else None
+    prices = effective_model_prices() if prices is None else dict(prices)
     audits: list[dict[str, Any]] = []
     logical_requests: list[dict[str, Any]] = []
     # UI 会话列表隐藏子代理，RSI 按原始会话 ID 独立审计，父端仅用于关联。
     for sid in store.list_ids():
         try:
-            doc = build_session_audit(store, sid, window=window)
+            source_events = store.read_events(sid)
+            doc = build_session_audit(
+                store, sid, window=window, prices=prices, source_events=source_events,
+                include_sidecars=True,
+            )
             session = doc["session"]
             if (
                 cwd_key is not None
@@ -789,7 +800,7 @@ def build_rsi_report(
             audits.append(doc)
             with contextlib.suppress(SessionError, OSError):
                 logical_requests.extend(
-                    extract_logical_requests(sid, store.read_events(sid))
+                    extract_logical_requests(sid, window_events(source_events, window))
                 )
         except (SessionError, OSError):
             continue
@@ -802,6 +813,7 @@ def build_rsi_report(
         eval_results=eval_results,
         require_eval_for_resolved=require_eval_for_resolved,
         logical_requests=logical_requests,
+        prices=prices,
     )
     if window is not None:
         report["window"] = {

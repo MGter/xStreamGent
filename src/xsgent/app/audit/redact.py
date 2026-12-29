@@ -1541,7 +1541,9 @@ def project_cost_stats_only(audit_doc: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def project_rsi_stats_only(rsi_doc: Mapping[str, Any]) -> dict[str, Any]:
+def project_rsi_stats_only(
+    rsi_doc: Mapping[str, Any], *, include_cost: bool = False
+) -> dict[str, Any]:
     """RSI 失败登记表专用白名单投影：仅保留规则编号、严重度、计数与优先级数值。"""
     comp = _as_mapping(rsi_doc.get("completeness"))
     cancels = _as_mapping(rsi_doc.get("cancellations"))
@@ -1611,6 +1613,15 @@ def project_rsi_stats_only(rsi_doc: Mapping[str, Any]) -> dict[str, Any]:
                 "output_tokens": _safe_nonneg_int(row.get("output_tokens")),
                 "duration_ms": _safe_nonneg_int(row.get("duration_ms_total")),
                 "requests": _safe_nonneg_int(row.get("requests")),
+                **(
+                    {
+                        "known_cost_usd": _safe_nonneg_num(row.get("known_cost_usd")),
+                        "priced_requests": _safe_nonneg_int(row.get("priced_requests")),
+                        "unpriced_requests": _safe_nonneg_int(row.get("unpriced_requests")),
+                    }
+                    if include_cost
+                    else {}
+                ),
             }
         )
 

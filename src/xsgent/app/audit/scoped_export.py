@@ -20,7 +20,7 @@ import stat
 import tempfile
 import time
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from xsgent.agent.session import SessionError, SessionStore
 from xsgent.app.audit.aggregator import build_session_audit
+from xsgent.app.audit.economics import effective_model_prices
 from xsgent.app.audit.redact import (
     KeywordRule,
     RedactConfigError,
@@ -43,6 +44,8 @@ from xsgent.app.audit.redact import (
     project_traces_stats_only,
     redact_text,
 )
+from xsgent.app.audit.temp_lease import cleanup_orphan_audit_temp_dirs
+from xsgent.config import ModelPrice
 
 ContentMode = Literal["stats_only", "full_text"]
 
@@ -539,6 +542,7 @@ def preview_export_selection(
                 store,
                 sid,
                 include_children=False,
+                prices={},
                 source_events=selected,
             )
             archetype = str(classification["session"]["task_archetype"])
@@ -768,6 +772,7 @@ def build_scoped_artifacts(
     *,
     rules_config: RedactRulesConfig | None = None,
     expected_sources: dict[str, str] | None = None,
+    prices: Mapping[str, ModelPrice] | None = None,
 ) -> tuple[
     ExportPreviewResult,
     dict[str, bytes],
@@ -848,10 +853,13 @@ def build_scoped_artifacts(
     selected_audits: list[dict[str, Any]] = []
     all_selected_events: list[dict[str, Any]] = []
     logical_requests: list[dict[str, Any]] = []
-    from xsgent.agent.magpie_prices import magpie_prices
     from xsgent.app.audit.root_cause import extract_logical_requests
 
-    price_snapshot = dict(magpie_prices()) if selection.include_cost else {}
+    price_snapshot = (
+        (effective_model_prices() if prices is None else dict(prices))
+        if selection.include_cost
+        else {}
+    )
     allowed_session_ids: set[str] = {cand.session_id for cand in preview.sessions}
     for cand in preview.sessions:
         final_fingerprints[cand.session_id] = store.fingerprint(cand.session_id)
@@ -967,7 +975,11 @@ def build_scoped_artifacts(
     )
     total_read_bytes += trace_bytes
     rsi_projected = project_rsi_stats_only(
-        compute_rsi_from_audits(selected_audits, since_days=None, logical_requests=logical_requests)
+        compute_rsi_from_audits(
+            selected_audits, since_days=None, logical_requests=logical_requests,
+            prices=price_snapshot if selection.include_cost else None,
+        ),
+        include_cost=selection.include_cost,
     )
     choices_projected = project_choices_stats_only(scoped_choices)
     traces_projected = project_traces_stats_only(
@@ -1087,10 +1099,11 @@ def dry_run_scoped_export(
     selection: ExportSelection,
     *,
     rules_config: RedactRulesConfig | None = None,
+    prices: Mapping[str, ModelPrice] | None = None,
 ) -> ExportDryRunResult:
     """阶段二干跑预审：完整运行脱敏管线并返回命中统计与体量估算，不落盘、不输出明文。"""
     preview, files, _manifest, report, warnings = build_scoped_artifacts(
-        store, selection, rules_config=rules_config
+        store, selection, rules_config=rules_config, prices=prices
     )
     est_bytes = sum(len(data) for data in files.values())
     return ExportDryRunResult(
@@ -1112,10 +1125,15 @@ def build_scoped_export_bundle(
     rules_config: RedactRulesConfig | None = None,
     return_bytes: bool = False,
     expected_sources: dict[str, str] | None = None,
+    prices: Mapping[str, ModelPrice] | None = None,
 ) -> ExportBundleResult:
     """阶段二正式导出：生成层级 ZIP 审计包（带 ``manifest.json`` 与 SHA-256 清单）。"""
     preview, files, manifest, report, warnings = build_scoped_artifacts(
-        store, selection, rules_config=rules_config, expected_sources=expected_sources
+        store,
+        selection,
+        rules_config=rules_config,
+        expected_sources=expected_sources,
+        prices=prices,
     )
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode()
     if sum(map(len, files.values())) + len(manifest_bytes) > selection.max_zip_bytes:
@@ -1174,6 +1192,7 @@ __all__ = [
     "RedactConfigError",
     "SessionCandidate",
     "build_scoped_export_bundle",
+    "cleanup_orphan_audit_temp_dirs",
     "dry_run_scoped_export",
     "preview_export_selection",
     "resolve_time_window",

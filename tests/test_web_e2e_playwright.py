@@ -1068,3 +1068,168 @@ def test_web_e2e_source_cards_revision_bound_draft_tests_and_cas(
     finally:
         release.set()
         server.stop()
+
+
+def test_web_e2e_model_context_profiles_real_cas_and_fake_turn(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """C02/C05: browser route draft → real CAS → disk → provider-clamped fake model turn."""
+    from xsgent.app.preferences import load_tui_settings
+    from xsgent.config import load_settings
+
+    (isolated_home / "config.toml").write_text(
+        'model = "e2e-fake-model"\napi_key = "e2e-only"\n'
+        'base_url = "http://127.0.0.1:1/v1"\nsuggest_next = false\n'
+        '[model_context_profiles."e2e-fake-model"]\nwindow_tokens = 64000\n',
+        encoding="utf-8",
+    )
+    server = LiveWebE2EServer(
+        tmp_path, script_fn=lambda *_args: ScriptedStep(chunks=("PROFILE_FAKE_DONE",))
+    )
+    session = server.store.create(server.root)
+    session.set_title("Context profiles E2E")
+    server.start()
+    prefs_path = isolated_home / "tui-settings.json"
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            contexts = [
+                browser.new_context(viewport={"width": 1440, "height": 900}) for _ in range(2)
+            ]
+            pages = [context.new_page() for context in contexts]
+            for page in pages:
+                _login_and_wait_hello(page, server.base_url, server.token)
+                page.evaluate("(sid) => location.hash = sid", session.id)
+                page.wait_for_function(
+                    "(sid) => import('/static/js/api.js').then(m => m.state.meta?.id === sid)",
+                    arg=session.id,
+                )
+                page.locator('button[data-hint="settings"]').click()
+                page.locator("dialog.settings").wait_for(state="visible")
+
+            page, stale_page = pages
+            del stale_page
+            box, stale = [item.locator("dialog.settings") for item in pages]
+
+            def field(dialog, suffix):
+                return dialog.locator(f'[data-field="modelContextProfile{suffix}"]')
+
+            assert field(box, "Route").inner_text() == "default/e2e-fake-model"
+            assert field(box, "Window").input_value() == "64000"
+            field(box, "Window").fill("200000.5")
+            box.get_by_role("button", name="保存", exact=True).click()
+            box.get_by_text("上下文窗口必须为不少于 4096 的整数", exact=False).wait_for()
+            assert not prefs_path.exists()
+            field(box, "Window").fill("200000")
+            field(box, "RatioMode").select_option("custom")
+            field(box, "AutoCompactPct").fill("40")
+            assert field(box, "WarningPct").input_value() == "40"
+            assert field(box, "OrdinaryEarlyPct").input_value() == "40"
+            field(box, "PhaseEarlyPctEnabled").uncheck()
+            field(box, "OrdinaryEarlyPctEnabled").uncheck()
+            field(box, "KeepRecentPct").fill("12.5")
+
+            # Quickly changing the main model refreshes the controls and keeps
+            # each route's unsubmitted edits separate.
+            model = box.get_by_label("默认模型", exact=True)
+            model.fill("alternate-model")
+            assert field(box, "Route").inner_text() == "default/alternate-model"
+            assert field(box, "Window").input_value() == ""
+            field(box, "Window").fill("90000")
+            model.fill("e2e-fake-model")
+            assert field(box, "Window").input_value() == "200000"
+            assert field(box, "AutoCompactPct").input_value() == "40"
+            assert not field(box, "PhaseEarlyPctEnabled").is_checked()
+            assert not field(box, "OrdinaryEarlyPctEnabled").is_checked()
+
+            # Non-direct orchestration is explicitly a configured candidate,
+            # not an implemented runtime strategy. Save it using the same CAS.
+            box.get_by_role("button", name="子代理", exact=True).click()
+            box.get_by_text("实际生效：direct。非 direct 仅保存候选", exact=False).wait_for()
+            box.locator('[data-field="orchestrationPreset"]').select_option("planner_executor")
+            box.get_by_role("button", name="模型与网络", exact=True).click()
+            assert field(box, "Window").input_value() == "200000"
+            box.get_by_role("button", name="保存", exact=True).click()
+            box.wait_for(state="hidden", timeout=10000)
+            disk = json.loads(prefs_path.read_text())["model_context_profiles"]
+            assert disk["default/alternate-model"]["window_tokens"] == 90000
+            assert disk["default/e2e-fake-model"]["window_tokens"] == 200000
+            assert disk["default/e2e-fake-model"]["ratios"]["phase_early_pct"] is None
+            assert disk["default/e2e-fake-model"]["ratios"]["ordinary_early_pct"] is None
+
+            # The old settings revision loses a CAS conflict, without losing its draft.
+            field(stale, "Window").fill("180000")
+            stale.get_by_role("button", name="保存", exact=True).click()
+            stale.get_by_text("设置已被其他客户端更新或需要恢复", exact=False).wait_for()
+            assert field(stale, "Window").input_value() == "180000"
+            stale.get_by_role("button", name="在最新设置上重新应用我的修改", exact=True).click()
+            stale.get_by_text(
+                "需要手动审核重叠修改或复合设置：modelContextProfiles", exact=False
+            ).wait_for()
+            assert json.loads(prefs_path.read_text())["model_context_profiles"] == disk
+
+            # Reopen from disk, and cancel a new edit without saving.
+            page.locator('button[data-hint="settings"]').click()
+            box.wait_for(state="visible")
+            assert field(box, "Window").input_value() == "200000"
+            assert field(box, "AutoCompactPct").input_value() == "40"
+            assert not field(box, "PhaseEarlyPctEnabled").is_checked()
+            box.get_by_role("button", name="子代理", exact=True).click()
+            assert (
+                box.locator('[data-field="orchestrationPreset"]').input_value()
+                == "planner_executor"
+            )
+            box.get_by_text("实际生效：direct。非 direct 仅保存候选", exact=False).wait_for()
+            box.get_by_role("button", name="模型与网络", exact=True).click()
+            field(box, "Window").fill("192000")
+            box.get_by_role("button", name="取消", exact=True).click()
+            page.get_by_role("button", name="放弃修改", exact=True).click()
+            box.wait_for(state="hidden")
+            assert json.loads(prefs_path.read_text())["model_context_profiles"] == disk
+
+            # Real Hub/Agent entry point uses the saved profile: fake provider caps
+            # at 128K even when the user selected 200K. No actual model calls.
+            _send_chat_message(page, "context profile test")
+            page.get_by_text("PROFILE_FAKE_DONE", exact=True).wait_for(timeout=10000)
+            deadline = time.monotonic() + 5
+            while server.running_views() and time.monotonic() < deadline:
+                page.wait_for_timeout(30)
+            budgets = [
+                event
+                for event in server.store.read_events(session.id)
+                if event.get("type") == "context/budget_resolved"
+            ]
+            assert budgets[-1]["configured_window"] == 200000
+            assert budgets[-1]["effective_window"] == 128000
+            assert budgets[-1]["auto_compact_tokens"] == 51200
+            assert budgets[-1]["keep_recent_tokens"] == 16000
+
+            # Removing a TOML-backed route is persistent, not silently merged back.
+            page.locator('button[data-hint="settings"]').click()
+            box.wait_for(state="visible")
+            box.get_by_role("button", name="清除本路由画像（继承全局）", exact=True).click()
+            box.get_by_role("button", name="保存", exact=True).click()
+            box.wait_for(state="hidden", timeout=10000)
+            assert "e2e-fake-model" not in load_tui_settings(load_settings()).model_context_profiles
+            assert (
+                "default/e2e-fake-model"
+                not in load_tui_settings(load_settings()).model_context_profiles
+            )
+            page.locator('button[data-hint="settings"]').click()
+            box.wait_for(state="visible")
+            assert field(box, "Window").input_value() == ""
+            box.get_by_role("button", name="恢复本路由 TOML 基准", exact=True).click()
+            assert field(box, "Window").input_value() == "64000"
+            box.get_by_role("button", name="保存", exact=True).click()
+            box.wait_for(state="hidden", timeout=10000)
+            assert (
+                load_tui_settings(load_settings())
+                .model_context_profiles["e2e-fake-model"]
+                .window_tokens
+                == 64000
+            )
+            for context in contexts:
+                context.close()
+            browser.close()
+    finally:
+        server.stop()

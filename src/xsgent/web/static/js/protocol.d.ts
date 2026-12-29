@@ -367,6 +367,8 @@ export interface SettingsSaveRequest {
   webSearch?: unknown;
   speechSources?: unknown;
   searchSources?: unknown;
+  modelContextProfiles?: unknown;
+  orchestrationPreset?: unknown;
   webNetwork?: unknown;
   expectedRevision?: string | null;
   settingsRevision?: string | null;

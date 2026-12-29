@@ -16,6 +16,7 @@ import {
 import {
   advanceBaselineToSubmitted,
   beginSettingsOpen,
+  validateModelContextProfiles,
   beginSettingsSave,
   buildSettingsSubmission,
   canonicalStringify,
@@ -34,6 +35,7 @@ import {
 } from "./settings_state.js";
 import { getAvatars, openAvatarDialog } from "./avatars.js";
 import { sourceEditor } from "./source_editor.js";
+import { modelContextEditor } from "./model_context_editor.js";
 import { $, attempt, diffView, h, highlight, icon, iconButton, isFunctionKey, keyLabel, keyName, openMenu, pathSeparatorOf, toast } from "./util.js";
 
 /**
@@ -1215,6 +1217,7 @@ export async function settingsDialog(options = null) {
     data[key] = draft;
     sourceInitialSerialized[key] = canonicalStringify(normalizeSourceStore(key, draft));
   }
+  let contextProfilesInitialSerialized = canonicalStringify(data.modelContextProfiles);
   let revision = data.settingsRevision;
   let saveOutcomeUnknown = false;
   const sourcePanels = {};
@@ -1355,6 +1358,22 @@ export async function settingsDialog(options = null) {
         return h("label", {}, h("span", {}, "Worktree 合入后组合验证命令（worktree_post_apply_cmd）"), postInput);
       })(),
       ...(() => {
+        const orchModes = Array.isArray(data.orchestrationModes) && data.orchestrationModes.length
+          ? data.orchestrationModes
+          : ["direct", "planner_executor", "parallel_investigation", "rigorous_review"];
+        const orchLabels = {
+          direct: "direct（当前已实现：单模型直连执行）",
+          planner_executor: "planner_executor（规划执行候选 · 未实现）",
+          parallel_investigation: "parallel_investigation（并行调查候选 · 未实现）",
+          rigorous_review: "rigorous_review（严格复核候选 · 未实现）",
+        };
+        data.orchestrationPreset = data.orchestrationPreset || "direct";
+        const orchSel = h("select", {
+          "data-field": "orchestrationPreset",
+          onchange: () => { data.orchestrationPreset = orchSel.value; },
+        }, ...orchModes.map((m) =>
+          h("option", { value: m, selected: data.orchestrationPreset === m }, orchLabels[m] || m)
+        ));
         data.policyModes = data.policyModes ?? {};
         const defs = [
           ["branch_budget_mode", "分支预算与自动交接（branch_budget_mode）"],
@@ -1382,6 +1401,9 @@ export async function settingsDialog(options = null) {
         const allEnforce = Object.fromEntries(defs.map(([k]) => [k, "enforce"]));
         const allOff = Object.fromEntries(defs.map(([k]) => [k, "off"]));
         return [
+          h("label", {}, h("span", {}, "角色编排候选配置（orchestration_preset）"), orchSel),
+          h("p.dim", {}, "实际生效：direct。非 direct 仅保存候选，尚未接入执行链；"
+            + "不会切换模型、启动额外付费调用或强制规划/确认/复核。"),
           h("p.dim", {}, "执行治理策略（0030）：off=关闭 · observe=仅观测记录 · enforce=启用拦截/续期"),
           h(
             "div.audit-tabs",
@@ -1652,12 +1674,20 @@ export async function settingsDialog(options = null) {
       wsFlag("sendOriginalQuestion", "发送脱敏后的用户原始问题（ori_question，仅 deepseek Search API 且主回合生效）"));
   };
   const tabs = {
-    模型与网络: () => [
+    模型与网络: () => {
+      const primaryModel = modelField("model", "默认模型");
+      const contextEditor = Object.prototype.hasOwnProperty.call(data, "modelContextProfiles")
+        ? modelContextEditor(data, confirmBox) : null;
+      if (contextEditor) {
+        primaryModel.querySelector("input")?.addEventListener("input", () => contextEditor.refresh());
+      }
+      return [
       data.override ? h("p.warning", {}, `本会话指定了 ${data.override}，/model default 可跟随默认值`) : null,
-      modelField("model", "默认模型"), h("div", {}, button("刷新模型列表", refresh)),
+      primaryModel, h("div", {}, button("刷新模型列表", refresh)),
       text("baseUrl", "API Base URL（请求会携带当前 API Key，请只填可信地址）"),
       text("proxy", "HTTP(S) 代理（留空使用系统代理）", { placeholder: "http://127.0.0.1:7890" }),
       ...effortField(),
+      contextEditor?.element,
       text("reasoningOffValue", "off 档位 API 参数覆盖（留空用协议默认；填 omit 省略字段）", { placeholder: "none / omit / minimal" }),
       h("p.dim", {}, "辅助任务模型（留空均跟随主模型，可填便宜快速的小模型）："),
       auxModelField("title", "会话标题模型"),
@@ -1669,7 +1699,8 @@ export async function settingsDialog(options = null) {
       auxModelField("auto_review", "自动评审模型（auto 预设，留空跟随主模型）"),
       hasSearchSourceStore
         ? h("p.dim", {}, "网页搜索与语音的默认账号独立管理，请使用相应来源页。")
-        : webSearchSection()],
+        : webSearchSection()];
+    },
     子代理: subagentTab,
     模型来源: () => {
       const expand = pendingExpandProvider;
@@ -1922,6 +1953,7 @@ export async function settingsDialog(options = null) {
     initialNetBindHosts,
     session: capturedSession,
     sourceInitialSerialized,
+    contextProfilesInitialSerialized,
   });
   let baselineComparable = buildCurrentSubmission().comparable;
   if (options?.reapplyPatch) {
@@ -2000,6 +2032,10 @@ export async function settingsDialog(options = null) {
     try {
       submission = buildCurrentSubmission();
       const { payload, comparable: submittedComparable, bindChanged } = submission;
+      if (Object.prototype.hasOwnProperty.call(payload, "modelContextProfiles")) {
+        const problem = validateModelContextProfiles(payload.modelContextProfiles);
+        if (problem) throw new Error(problem);
+      }
       const reply = await api.call("settings.save", { ...payload, expectedRevision: revision, operationId });
       if (!reply?.settingsRevision || reply.operationId !== operationId) {
         saveOutcomeUnknown = true;
@@ -2007,6 +2043,9 @@ export async function settingsDialog(options = null) {
         return false;
       }
       revision = reply.settingsRevision;
+      if (Object.prototype.hasOwnProperty.call(submission.payload, "modelContextProfiles")) {
+        contextProfilesInitialSerialized = canonicalStringify(submission.payload.modelContextProfiles);
+      }
       finalizeSourceCommit(submission);
       baselineComparable = advanceBaselineToSubmitted(submittedComparable);
       if (close && !isDirty() && isActiveSettingsDialog(settingsCoord, binding.dialogId)) box.close();
@@ -2030,6 +2069,9 @@ export async function settingsDialog(options = null) {
           );
           if (reloaded?.committedOperation?.revision && reloaded.committedOperation.revision === reloaded.settingsRevision) {
             revision = reloaded.settingsRevision;
+            if (Object.prototype.hasOwnProperty.call(submission.payload, "modelContextProfiles")) {
+              contextProfilesInitialSerialized = canonicalStringify(submission.payload.modelContextProfiles);
+            }
             finalizeSourceCommit(submission);
             baselineComparable = advanceBaselineToSubmitted(submission.comparable);
             saveOutcomeUnknown = false;

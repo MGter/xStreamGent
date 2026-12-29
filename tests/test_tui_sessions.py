@@ -1222,3 +1222,54 @@ async def test_background_approval_has_priority_over_ask(monkeypatch: Any, tmp_p
         await _until(pilot, lambda: not app.any_task_running)
         assert outcomes == [ApprovalOutcome.ALLOWED_ONCE]
         assert responses == [AskResponse(AskOutcome.ANSWERED, option_id="o1")]
+
+
+async def test_suggest_late_tui_result_cannot_replace_new_worker(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Actual TUI prompt and worker lifecycle, including cancellation-resistant result."""
+    from xsgent.agent import suggest
+    from xsgent.tui.widgets import SuggestionBar
+
+    app, _ = _make_app(monkeypatch, tmp_path)
+    started: asyncio.Queue[tuple[asyncio.Event, asyncio.Event, int]] = asyncio.Queue()
+    calls = 0
+
+    async def fake_turn(settings: Settings, question: str, *args: Any, **kwargs: Any) -> None:
+        args[2].finish()
+
+    async def fake_suggest(settings: Settings, session: Session) -> list[str]:
+        nonlocal calls
+        calls += 1
+        call = calls
+        release, finished = asyncio.Event(), asyncio.Event()
+        await started.put((release, finished, call))
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        finally:
+            finished.set()
+        return [f"response-{call}"]
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+    monkeypatch.setattr(suggest, "suggest_followups", fake_suggest)
+    async with app.run_test(size=(110, 34)) as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        bar = app.query_one(SuggestionBar)
+        prompt.value = "first"
+        await pilot.press("enter")
+        await _until(pilot, lambda: not started.empty())
+        r1, f1, _ = started.get_nowait()
+        prompt.value = "second"
+        await pilot.press("enter")
+        await _until(pilot, lambda: not started.empty())
+        r2, f2, _ = started.get_nowait()
+        r1.set()
+        await asyncio.wait_for(f1.wait(), 3)
+        await pilot.pause()
+        assert app._view.suggest_worker is not None
+        assert "response-1" not in bar.suggestions
+        r2.set()
+        await asyncio.wait_for(f2.wait(), 3)
+        await _until(pilot, lambda: bar.suggestions == ["response-2"])

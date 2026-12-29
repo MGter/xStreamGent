@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import os
+from dataclasses import asdict
 from typing import Any
 
 from pydantic import SecretStr
@@ -13,6 +14,7 @@ from pydantic import SecretStr
 from xsgent import model_catalog, persona
 from xsgent.app import providers as provider_service
 from xsgent.app import sources as source_service
+from xsgent.app.orchestration import effective_orchestration_mode
 from xsgent.app.settings import SettingsSaveRequest as AppSettingsSaveRequest
 from xsgent.app.settings import fresh_settings, save_all_settings, web_search_settings_payload
 from xsgent.app.settings_cas import (
@@ -385,7 +387,7 @@ def _settings_payload(hub: Any, client: Client, args: dict[str, Any]) -> dict[st
     active_port = getattr(hub, "runtime_port", None)
     client_ip = getattr(client, "client_ip", "") or ""
     view = hub.views.get(text_arg(args, "session"))
-    _, current = fresh_settings(hub.base)
+    base, current = fresh_settings(hub.base)
     root = view.root if view is not None and workspace_for(view.root) is None else None
     experts = [feat.ExpertConfig.from_spec(spec) for spec in feat.load_experts().values()]
     return {
@@ -448,6 +450,29 @@ def _settings_payload(hub: Any, client: Client, args: dict[str, Any]) -> dict[st
         "maxActiveSubagents": current.max_active_subagents,
         "subagentInheritMcp": current.subagent_inherit_mcp,
         "worktreePostApplyCmd": current.worktree_post_apply_cmd or "",
+        "modelContextProfilesVersion": 1,
+        "modelContextProfiles": {
+            name: prof.model_dump(mode="json")
+            for name, prof in current.model_context_profiles.items()
+        },
+        "modelContextBaseProfiles": {
+            name: prof.model_dump(mode="json")
+            for name, prof in base.model_context_profiles.items()
+        },
+        "modelContextGlobalRatios": (
+            asdict(current.context_ratio_profile) if current.context_ratio_profile else None
+        ),
+        "modelContextGlobalWindow": current.max_context_tokens,
+        "orchestrationPreset": current.orchestration.mode,
+        "orchestrationEffectiveMode": effective_orchestration_mode(current),
+        "orchestrationImplementedModes": ["direct"],
+        "orchestrationCandidateOnly": current.orchestration.mode != "direct",
+        "orchestrationModes": [
+            "direct",
+            "planner_executor",
+            "parallel_investigation",
+            "rigorous_review",
+        ],
         "policyModes": {
             "branch_budget_mode": current.branch_budget_mode,
             "file_hint_mode": current.file_hint_mode,
@@ -602,6 +627,10 @@ async def _settings_save(hub: Any, req: SettingsSaveRequest) -> Any:
         request_kwargs["speech_sources"] = args["speechSources"]
     if "searchSources" in args and args["searchSources"] is not None:
         request_kwargs["search_sources"] = args["searchSources"]
+    if "modelContextProfiles" in args:
+        request_kwargs["model_context_profiles"] = args["modelContextProfiles"]
+    if "orchestrationPreset" in args and args["orchestrationPreset"] is not None:
+        request_kwargs["orchestration_preset"] = args["orchestrationPreset"]
     if "worktreePostApplyCmd" in args:
         request_kwargs["worktree_post_apply_cmd"] = text_arg(args, "worktreePostApplyCmd")
     if "policyModes" in args and isinstance(args["policyModes"], dict):

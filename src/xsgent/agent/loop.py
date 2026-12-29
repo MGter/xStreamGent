@@ -1468,6 +1468,22 @@ class Agent:
         if self._apply_llm_effort(new_effort) and notice:
             self._on_notice(notice)
 
+    def _effort_supported_by_llm(self, effort: str | None) -> bool | None:
+        """检查当前模型/provider 是否支持指定的推理强度参数。"""
+        if effort is None:
+            return True
+        check = getattr(self._llm, "reasoning_effort_support", None)
+        if callable(check):
+            support = check(effort)
+            return support if isinstance(support, bool) else None
+        supported = getattr(self._llm, "supported_reasoning_efforts", None)
+        if supported is not None:
+            try:
+                return effort in supported
+            except TypeError:
+                return False
+        return False if getattr(self._llm, "supports_reasoning_effort", None) is False else None
+
     def _maybe_record_effort_policy(
         self, session: Session | None, step: int
     ) -> tuple[str | None, bool]:
@@ -1483,7 +1499,32 @@ class Agent:
         signals = self._budget.build_step_signals(phase=phase, step=step)
         decision = self._budget.select_effort(self._reasoning_effort, signals)
         chosen = decision.chosen_effort
+        direction = decision.direction
+        reason = decision.reason
+        if phase == "verify" and direction in ("down", "downgrade"):
+            chosen = self._reasoning_effort
+            direction = "hold"
+            reason = "verify_phase_no_downgrade"
         enforce = mode == "enforce"
+        capability = self._effort_supported_by_llm(chosen)
+        unsupported = capability is False
+        if enforce and chosen != self._reasoning_effort and capability is True:
+            import inspect
+
+            try:
+                params = inspect.signature(self._llm.stream_turn).parameters
+                stateless = "reasoning_effort" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (AttributeError, TypeError, ValueError):
+                stateless = False
+            if not stateless:
+                capability = None
+        if enforce and chosen != self._reasoning_effort and capability is not True:
+            enforce = False
+            chosen = self._reasoning_effort
+            direction = "hold"
+            reason = "unsupported_by_provider" if unsupported else "unknown_provider_capability"
         applied = enforce and chosen != self._reasoning_effort
         session.record_telemetry(
             "harness/effort_policy",
@@ -1492,10 +1533,18 @@ class Agent:
                 "phase": phase,
                 "base_effort": self._reasoning_effort,
                 "chosen_effort": chosen,
-                "direction": decision.direction,
-                "reason": decision.reason,
+                "direction": direction,
+                "reason": reason,
                 "consecutive_errors": signals.consecutive_errors,
                 "applied": applied,
+                # This is the selection for a requested wire override, not proof
+                # that the upstream provider accepted/honored it. Match llm/call.
+                "applied_scope": "request_override_selected",
+                "step": step,
+                "unsupported": unsupported,
+                "capability": "supported"
+                if capability is True
+                else ("rejected" if unsupported else "unknown"),
                 "forced_reflection": False,
             },
         )
@@ -4634,13 +4683,9 @@ class Agent:
                     param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
                 )
                 if not has_var_kw:
-                    if enforce_effort and "reasoning_effort" not in sig.parameters:
-                        # 兼容未接受无状态 reasoning_effort 入参的旧式客户端/测试桩
-                        self._apply_llm_effort(step_effort)
                     guard_kwargs = {k: v for k, v in guard_kwargs.items() if k in sig.parameters}
             except (TypeError, ValueError):
-                if enforce_effort:
-                    self._apply_llm_effort(step_effort)
+                if not isinstance(self._llm, LLM):
                     guard_kwargs.pop("reasoning_effort", None)
         stream = (
             self._llm.stream_turn(messages, tools=tools, **guard_kwargs)

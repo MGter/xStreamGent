@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 import secrets
-import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
+from xsgent.app.audit.economics import effective_model_prices, price_snapshot_revision
 from xsgent.web.hub import Hub, HubError, View
 from xsgent.web.read_cache import (
     sessions_dir_fingerprint,
@@ -80,12 +80,15 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             cfg = await asyncio.to_thread(load_redact_rules_config)
             force_refresh = request.query_params.get("refresh") in ("1", "true")
             fp = single_session_fingerprint(hub.store.directory, sid)
+            prices = await asyncio.to_thread(effective_model_prices, hub.settings)
+            price_revision = price_snapshot_revision(prices)
 
             async def _compute_single() -> dict[str, Any]:
                 def _work() -> dict[str, Any]:
                     doc, _ = prepare_export_audit(
                         hub.store,
                         sid,
+                        prices=prices,
                         profile=profile,  # type: ignore[arg-type]
                         session=RedactionSession(profile=profile, config=cfg),  # type: ignore[arg-type]
                     )
@@ -95,7 +98,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 return await asyncio.to_thread(_work)
 
             audit_doc = await audit_cache.get_or_compute(
-                f"audit:single:{sid}:{profile}:{cfg.revision}",
+                f"audit:single:{sid}:{profile}:{cfg.revision}:{price_revision}",
                 fp,
                 _compute_single,
                 force_refresh=force_refresh,
@@ -130,12 +133,16 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
 
             cfg = await asyncio.to_thread(load_redact_rules_config)
 
+            prices = await asyncio.to_thread(effective_model_prices, hub.settings)
+            price_revision = price_snapshot_revision(prices)
+
             def _build() -> dict[str, Any]:
                 raw = build_multi_session_audit(
                     hub.store,
                     since_days=days,
                     archetype=archetype,
                     include_benign_cmds=include_benign,
+                    prices=prices,
                 )
                 cleaned, _ = redact_audit_payload(
                     raw,
@@ -157,7 +164,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             fp = sessions_dir_fingerprint(hub.store.directory)
             cache_key = (
                 f"audit:multi:{since}:{archetype or ''}:{profile}:"
-                f"{int(include_benign)}:{cfg.revision}"
+                f"{int(include_benign)}:{cfg.revision}:{price_revision}"
             )
             multi = await audit_cache.get_or_compute(
                 cache_key,
@@ -364,6 +371,9 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 None if (since is None or since.lower() == "all") else parse_since_days(since)
             )
 
+            prices = await asyncio.to_thread(effective_model_prices, hub.settings)
+            price_revision = price_snapshot_revision(prices)
+
             def _build_compare() -> dict[str, Any]:
                 raw = build_cohort_comparison(
                     hub.store,
@@ -375,6 +385,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                     since_days=since_days,
                     model=model,
                     archetype=archetype,
+                    prices=prices,
                 )
                 cleaned, _ = redact_audit_payload(
                     raw,
@@ -386,7 +397,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             fp = sessions_dir_fingerprint(hub.store.directory)
             compare_key = (
                 f"audit:compare:{split_date}:{from_commit}:{to_commit}:"
-                f"{from_version}:{to_version}:{since}:{model}:{archetype}:{profile}"
+                f"{from_version}:{to_version}:{since}:{model}:{archetype}:{profile}:{price_revision}"
             )
             report = await audit_cache.get_or_compute(
                 compare_key,
@@ -424,10 +435,12 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             if profile not in ("standard", "strict"):
                 raise HubError("非法脱敏档位")
             filename = default_audit_filename("SESSION", fmt)  # type: ignore[arg-type]
-            temp = tempfile.TemporaryDirectory(prefix="xsgent-audit-")
+            from xsgent.app.audit.temp_lease import AuditTempLease
+
+            temp = AuditTempLease()
             try:
                 out_file = Path(temp.name) / filename
-                await asyncio.to_thread(
+                await temp.run_worker(
                     export_session_audit,
                     hub.store,
                     sid,
@@ -663,15 +676,23 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             # Save only the final redacted ZIP, never source content, then serve
             # that same file if the owner explicitly confirms download.
             _clear_pending()
-            temp = tempfile.TemporaryDirectory(prefix="xsgent-audit-plan-")
+            from xsgent.app.audit.temp_lease import AuditTempLease
+
+            temp = AuditTempLease()
             output = Path(temp.name) / "audit.zip"
+            prices = (
+                await asyncio.to_thread(effective_model_prices, hub.settings)
+                if selection.include_cost
+                else {}
+            )
             try:
-                result = await asyncio.to_thread(
+                result = await temp.run_worker(
                     build_scoped_export_bundle,
                     hub.store,
                     selection,
                     out_path=output,
                     rules_config=cfg,
+                    prices=prices,
                     expected_sources={sid: frozen[3][sid] for sid in ids},
                 )
             except ExportSelectionError:

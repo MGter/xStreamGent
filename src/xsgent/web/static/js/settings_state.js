@@ -167,7 +167,9 @@ function cloneJson(value) {
   /** @type {Record<string, unknown>} */
   const out = {};
   for (const [k, v] of Object.entries(value)) {
-    if (v !== undefined) out[k] = cloneJson(v);
+    if (v !== undefined) Object.defineProperty(out, k, {
+      value: cloneJson(v), enumerable: true, writable: true, configurable: true,
+    });
   }
   return /** @type {T} */ (out);
 }
@@ -393,6 +395,177 @@ export function sourceTestTarget(kind, row, savedProviders, currentProviders) {
   return { draft, origin: url.origin, host: url.hostname.toLowerCase().replace(/^\[|\]$/g, "") };
 }
 
+/** Context profile helpers intentionally mirror config.resolve_model's provider prefix rules. */
+export const DEFAULT_CONTEXT_RATIOS = Object.freeze({
+  warning_pct: 70, auto_compact_pct: 80, keep_recent_pct: 15,
+  max_keep_recent_pct: 25, phase_early_pct: 35, ordinary_early_pct: 50,
+});
+const optionalEarlyRatios = new Set(["phase_early_pct", "ordinary_early_pct"]);
+
+/**
+ * @param {unknown} model
+ * @param {Record<string, any>[]} providers
+ * @returns {{target: string, key: string, display: string} | null}
+ */
+export function resolveContextProfileRoute(model, providers = []) {
+  const target = String(model ?? "").trim();
+  if (!target) return null;
+  const rows = providers.filter(provider => provider && provider.id !== "default");
+  const rawPrefix = (/** @type {Record<string, any>} */ p) => {
+    const name = String(p.name ?? "").trim().replaceAll("/", "-");
+    return name && name.toLowerCase() !== "default" ? name : "";
+  };
+  const prefix = (/** @type {Record<string, any>} */ p) => {
+    const candidate = rawPrefix(p);
+    if (!candidate) return p.id;
+    const lower = candidate.toLowerCase();
+    return rows.some(other => other.id !== p.id &&
+      (rawPrefix(other).toLowerCase() === lower || String(other.id).toLowerCase() === lower))
+      ? p.id : candidate;
+  };
+  const slash = target.indexOf("/");
+  if (slash > 0 && slash < target.length - 1) {
+    const head = target.slice(0, slash);
+    const rest = target.slice(slash + 1);
+    if (head === "default") return { target, key: "default/" + rest, display: rest };
+    const provider = rows.find(p => p.id === head)
+      || rows.find(p => prefix(p) === head)
+      || rows.find(p => String(prefix(p)).toLowerCase() === head.toLowerCase());
+    if (provider) return { target, key: provider.id + "/" + rest, display: prefix(provider) + "/" + rest };
+  }
+  return { target, key: "default/" + target, display: target };
+}
+
+/**
+ * @param {Record<string, any>} profiles
+ * @param {{target: string, key: string, display: string}} route
+ */
+export function effectiveContextProfile(profiles, route) {
+  for (const key of [route.key, route.target, route.display]) {
+    if (Object.prototype.hasOwnProperty.call(profiles, key)) return cloneJson(profiles[key]);
+  }
+  return null;
+}
+
+/**
+ * Replace precisely one stable route's aliases; other route drafts survive switching.
+ * A null profile is an explicit route removal, including a TOML-supplied profile.
+ * @param {Record<string, any>} profiles
+ * @param {{key: string}} route
+ * @param {Record<string, any> | null} profile
+ * @param {Record<string, any>[]} providers
+ * @returns {Record<string, any>}
+ */
+export function editContextProfile(profiles, route, profile, providers) {
+  const retained = Object.entries(profiles).filter(([name]) =>
+    resolveContextProfileRoute(name, providers)?.key !== route.key);
+  if (profile !== null) retained.push([route.key, cloneJson(profile)]);
+  return Object.fromEntries(retained);
+}
+
+/**
+ * Restore this route's exact TOML entries, preserving unrelated UI overrides.
+ * @param {Record<string, any>} profiles
+ * @param {Record<string, any>} base
+ * @param {{key: string}} route
+ * @param {Record<string, any>[]} providers
+ */
+export function restoreBaseContextProfile(profiles, base, route, providers) {
+  const cleaned = editContextProfile(profiles, route, null, providers);
+  return Object.fromEntries([
+    ...Object.entries(cleaned),
+    ...Object.entries(base).filter(([name]) => resolveContextProfileRoute(name, providers)?.key === route.key)
+      .map(([name, row]) => [name, cloneJson(row)]),
+  ]);
+}
+
+/**
+ * @param {string} raw
+ * @returns {number | string | null}
+ */
+export function parseProfileWindow(raw) {
+  const value = raw.trim();
+  if (!value) return null;
+  const n = Number(value);
+  return /^\d+$/.test(value) && Number.isSafeInteger(n) ? n : value;
+}
+
+/** @param {string} raw @returns {number | string} */
+export function parseProfilePercentage(raw) {
+  const value = raw.trim();
+  const n = Number(value);
+  return /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value) && Number.isFinite(n) ? n : value;
+}
+
+/**
+ * Lower dependent thresholds deterministically when the auto threshold is reduced;
+ * explicitly disabled early stages (null/false) are never re-enabled.
+ * @param {Record<string, any>} ratios
+ * @param {string} field
+ * @param {unknown} value
+ */
+export function editContextRatio(ratios, field, value) {
+  const next = { ...ratios, [field]: value };
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100) {
+    if (field === "auto_compact_pct") {
+      for (const key of ["warning_pct", "phase_early_pct", "ordinary_early_pct"]) {
+        if (typeof next[key] === "number") next[key] = Math.min(next[key], value);
+      }
+    }
+    if (field === "ordinary_early_pct" && typeof next.phase_early_pct === "number") {
+      next.phase_early_pct = Math.min(next.phase_early_pct, value);
+    }
+    if (field === "max_keep_recent_pct" && typeof next.keep_recent_pct === "number") {
+      next.keep_recent_pct = Math.min(next.keep_recent_pct, value);
+    }
+  }
+  return next;
+}
+
+/**
+ * Exact validation mirrors Python boundary; invalid partial strings survive in draft
+ * and block saving instead of being rounded or silently discarded.
+ * @param {unknown} profiles
+ * @returns {string | null}
+ */
+export function validateModelContextProfiles(profiles) {
+  if (profiles === null) return null; // explicit reset to TOML
+  if (!profiles || typeof profiles !== "object" || Array.isArray(profiles)) return "上下文画像必须为对象";
+  for (const [name, raw] of Object.entries(profiles)) {
+    if (!name.trim() || name.trim().length > 200 || /[\x00-\x1f\x7f]/.test(name)) return "上下文画像路由名非法";
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return name + " 的画像必须为对象";
+    const row = /** @type {Record<string, any>} */ (raw);
+    if (Object.keys(row).some(key => !["window_tokens", "ratios"].includes(key))) return name + " 含不支持的画像字段";
+    if (row.window_tokens != null && (!Number.isSafeInteger(row.window_tokens) || row.window_tokens < 4096)) {
+      return name + "：上下文窗口必须为不少于 4096 的整数";
+    }
+    if (row.ratios == null) continue;
+    if (typeof row.ratios !== "object" || Array.isArray(row.ratios)) return name + "：比例配置必须为对象";
+    const ratios = { ...DEFAULT_CONTEXT_RATIOS, ...row.ratios };
+    for (const [key, val] of Object.entries(ratios)) {
+      if (!Object.prototype.hasOwnProperty.call(DEFAULT_CONTEXT_RATIOS, key)) return name + "：未知比例字段 " + key;
+      if (optionalEarlyRatios.has(key) && (val === null || val === false)) continue;
+      if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 100) {
+        return name + "：" + key + " 必须为 0–100 的有限数值";
+      }
+    }
+    if (ratios.warning_pct > ratios.auto_compact_pct) return name + "：预警比例不能超过自动压缩比例";
+    if (ratios.max_keep_recent_pct > 25 || ratios.keep_recent_pct > ratios.max_keep_recent_pct) {
+      return name + "：保留比例不能超过保留上限（安全上限 25%）";
+    }
+    for (const key of optionalEarlyRatios) {
+      if (typeof ratios[key] === "number" && ratios[key] > ratios.auto_compact_pct) {
+        return name + "：提前压缩比例不能超过自动压缩比例";
+      }
+    }
+    if (typeof ratios.phase_early_pct === "number" && typeof ratios.ordinary_early_pct === "number" &&
+        ratios.phase_early_pct > ratios.ordinary_early_pct) {
+      return name + "：阶段提前压缩比例不能超过普通提前压缩比例";
+    }
+  }
+  return null;
+}
+
 /**
  * 仅保留 settings.save 真正消费的领域字段（剔除 UI 辅助字段与只读元数据）。
  * 严格区分省略、null、false、0 与空字符串。
@@ -403,6 +576,7 @@ export function sourceTestTarget(kind, row, savedProviders, currentProviders) {
  *   initialNetBindMode?: string,
  *   initialNetBindHosts?: string,
  *   session?: string,
+ *   contextProfilesInitialSerialized?: string,
  *   sourceInitialSerialized?: Partial<Record<SourceStoreKey, string>>,
  * }} [opts]
  * @returns {{
@@ -452,6 +626,7 @@ export function buildSettingsSubmission(draft, opts = {}) {
     "subagentInheritMcp",
     "worktreePostApplyCmd",
     "policyModes",
+    "orchestrationPreset",
   ];
   for (const key of optionalKeys) {
     if (Object.prototype.hasOwnProperty.call(draft, key) && draft[key] !== undefined) {
@@ -485,6 +660,15 @@ export function buildSettingsSubmission(draft, opts = {}) {
 
   const comparable = cloneJson(domain);
   const payload = cloneJson(domain);
+  if (Object.prototype.hasOwnProperty.call(draft, "modelContextProfiles")
+      && (draft.modelContextProfilesVersion === undefined || draft.modelContextProfilesVersion === 1)) {
+    comparable.modelContextProfiles = cloneJson(draft.modelContextProfiles);
+    const serial = canonicalStringify(draft.modelContextProfiles);
+    if (opts.contextProfilesInitialSerialized === undefined
+        || opts.contextProfilesInitialSerialized !== serial) {
+      payload.modelContextProfiles = cloneJson(draft.modelContextProfiles);
+    }
+  }
   for (const kind of SOURCE_STORE_KEYS) {
     const source = normalizeSourceStore(kind, draft[kind]);
     if (!source) continue;

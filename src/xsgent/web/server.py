@@ -278,6 +278,10 @@ def create_app(
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         del app
         install_asyncio_handler(asyncio.get_running_loop(), echo=False)
+        from xsgent.app.audit.scoped_export import cleanup_orphan_audit_temp_dirs
+
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(cleanup_orphan_audit_temp_dirs)
         hub.start()
         try:
             yield

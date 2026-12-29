@@ -1165,7 +1165,11 @@ def session_stats_text(
         from xsgent.app.audit import build_multi_session_audit, format_multi_text
 
         store = session.store if session.store is not None else SessionStore()
-        multi_doc = build_multi_session_audit(store, since_days=7.0, cwd=root)
+        from xsgent.app.audit.economics import effective_model_prices
+
+        multi_doc = build_multi_session_audit(
+            store, since_days=7.0, cwd=root, prices=effective_model_prices(settings)
+        )
         return format_multi_text(multi_doc)
 
     from xsgent.agent.stats import build_metrics_snapshot
@@ -1231,8 +1235,11 @@ def session_stats_text(
         try:
             from xsgent.app.audit import build_session_audit
             from xsgent.app.audit.charts_text import format_audit_increment_text
+            from xsgent.app.audit.economics import effective_model_prices
 
-            audit = build_session_audit(session.store, session.id, price=price)
+            audit = build_session_audit(
+                session.store, session.id, prices=effective_model_prices(settings)
+            )
             return base + "\n\n" + format_audit_increment_text(audit)
         except Exception:
             return base

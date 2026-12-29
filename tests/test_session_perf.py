@@ -17,7 +17,7 @@ from websockets.asyncio.client import ClientConnection, connect
 
 from xsgent.agent.session import Session, SessionError, SessionStore
 from xsgent.app.pairing import create_pairing_ticket
-from xsgent.config import Settings
+from xsgent.config import ModelContextProfile, ModelPrice, Settings
 from xsgent.llm import TokenUsage
 from xsgent.remote import active as remote_active
 from xsgent.web.hub import Hub
@@ -359,3 +359,38 @@ async def test_snapshot_does_not_synchronously_load_subagent_files(
     assert snap["subagents"][0]["id"] == child.id
     assert snap["subagents"][0]["lastOutput"] == "已完成"
     hub._snapshot_cache.close()
+
+async def test_changed_context_and_price_invalidate_web_snapshot_and_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同数量价格覆盖与模型窗口变化均需要重新计算已打开/冷缓存视图。"""
+    from xsgent import model_catalog
+
+    monkeypatch.setattr(model_catalog, "model_context_window", lambda *_: 256_000)
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    session.record_usage(TokenUsage(1000, 100, 1100), model="fake-model")
+    settings = Settings(
+        api_key=SecretStr("fake"),
+        model="fake-model",
+        model_context_profiles={"fake-model": ModelContextProfile(window_tokens=128_000)},
+        pricing=(ModelPrice(model="fake-model", input_per_million=1, output_per_million=2),),
+    )
+    hub = Hub(settings=settings, root=tmp_path, store=store)
+    view = await hub._open(session.id)
+    initial = hub._snapshot(view)
+    signature = hub._snapshot_settings_sig()
+    assert initial["meta"]["context"]["max"] == 128_000
+    assert initial["metrics"]["cost"]["total"] == pytest.approx(0.0012)
+
+    hub.settings = settings.model_copy(update={
+        "pricing": (ModelPrice(model="fake-model", input_per_million=2, output_per_million=4),),
+    })
+    assert hub._snapshot_settings_sig() != signature
+    assert hub._metrics_payload(view)["cost"]["total"] == pytest.approx(0.0024)
+    signature = hub._snapshot_settings_sig()
+    hub.settings = hub.settings.model_copy(update={
+        "model_context_profiles": {"fake-model": ModelContextProfile(window_tokens=160_000)},
+    })
+    assert hub._snapshot_settings_sig() != signature
+    assert hub._snapshot(view)["meta"]["context"]["max"] == 160_000
