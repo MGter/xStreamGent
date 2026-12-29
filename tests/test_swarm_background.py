@@ -135,11 +135,16 @@ async def test_swarm_auto_background_timeout_marks_job_and_kills_tree(
         job_id = _parse_job_id(result)
         job = JOBS.get(job_id)
         pid_file = tmp_path / "child.pid"
-        for _ in range(100):
-            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip():
-                break
-            await asyncio.sleep(0.02)
-        assert pid_file.exists()
+        # The child can write its PID before the asynchronous stdout reader
+        # has delivered the shell PID into job.lines. Observe both signals.
+        async with asyncio.timeout(5):
+            while not (
+                job.lines
+                and job.lines[0][1].strip()
+                and pid_file.exists()
+                and pid_file.read_text(encoding="utf-8").strip()
+            ):
+                await asyncio.sleep(0.02)
         script_pid = int(job.lines[0][1].strip())
         child_pid = int(pid_file.read_text(encoding="utf-8").strip())
 

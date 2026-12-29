@@ -57,3 +57,7 @@ C03/C04 可选择不实施真实编排，但必须明确保持 direct 且隐藏�
 - 真实 Chromium + fake 服务完整组合（Web、语音、审计导出）19 passed，包含上下文编辑 CAS、模型路由切换、候选编排真实保存/始终 direct 与实际配置预算。
 - JS 单测 76 passed、Ruff、全量 Pyright 0 errors/0 warnings、Web 局部类型与生成协议检查通过。
 - 价格、作用域、租约、上下文持久化、契约及请求能力专项均已加入原有测试/Windows CI 矩阵；原生 Windows 和 Linux 严格沙箱的最终官方 CI 仍须实际推送后验证。所有部署状态、真实模型 E1、费用及厂商准确性未在本次宣称通过。
+
+### v0.24.0 首轮官方 CI 与时序回归修复
+
+[1884a32 官方 CI](https://github.com/MGter/xStreamGent/actions/runs/52557503703) 的 lint/type、Windows、Web E2E、Evals 四项通过；Linux 全量 3061 passed、25 skipped、2 failed。两项均在正常串行运行通过，较严格复现进一步暴露出 TUI 回调确实能在用户已滚动离开底部后拉回，故不能简单当作 flaky 隐藏。使用单次 guarded after-refresh 回调、在 callback 当下重新核对当前视图和跟随状态，并立即滚动避免嵌套延迟；旧 FollowChanged 不覆盖新状态。后台测试等齐 PID 文件和异步 stdout 行，再执行原进程超时/清理断言，不修改 timeout、不放松进程树验证。对应 AC-021/022，两个定向测试连续三轮全通过。

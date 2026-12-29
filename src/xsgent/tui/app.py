@@ -1278,8 +1278,14 @@ class XsgentApp(App[None]):
             target.following = True
         with contextlib.suppress(NoMatches):  # 退出时定时器可能还在同步外部改动，界面已拆掉
             self.query_one(JumpToLatest).show(visible=False, unseen=0)
-        target.scroll_end(animate=False)
-        self.call_after_refresh(target.scroll_end, animate=False)
+        def follow_after_refresh() -> None:
+            # Textual's scroll_end defaults to another deferred refresh. A
+            # queued callback from before the user scrolled up must not drag
+            # them back; resolve the current layout and intent in one callback.
+            if target is self._view.scroll and _following(target):
+                target.scroll_end(animate=False, immediate=True)
+
+        self.call_after_refresh(follow_after_refresh)
 
     def action_jump_to_latest(self) -> None:
         self.scroll_to_end(force=True)
@@ -1289,7 +1295,10 @@ class XsgentApp(App[None]):
         self.scroll_to_end(force=True)
 
     def on_transcript_scroll_follow_changed(self, message: TranscriptScroll.FollowChanged) -> None:
-        if message.scroll is not self._view.scroll:
+        if (
+            message.scroll is not self._view.scroll
+            or message.following != message.scroll.following
+        ):
             return
         bar = self.query_one(JumpToLatest)
         if message.following:

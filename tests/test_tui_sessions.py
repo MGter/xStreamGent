@@ -693,13 +693,14 @@ async def test_scrolled_up_transcript_is_not_dragged_down(monkeypatch: Any, tmp_
         scroll = app.query_one(TranscriptScroll)
         for index in range(40):
             await app.mount_message(SystemLine(f"第 {index} 行"))
-        await pilot.pause()
-        assert scroll.is_vertical_scroll_end
         bar = app.query_one(JumpToLatest)
-        assert not bar.display
+        # scroll_to_end schedules an after-refresh callback. A single pause
+        # need not finish layout under parallel CI load; await the condition.
+        await _until(pilot, lambda: scroll.is_vertical_scroll_end and not bar.display)
+        assert scroll.is_vertical_scroll_end and not bar.display
 
         scroll.scroll_home(animate=False)
-        await pilot.pause()
+        await _until(pilot, lambda: scroll.scroll_y == 0 and not scroll.following)
         await app.mount_message(SystemLine("新来的"))
         await app.mount_message(SystemLine("又一条"))
         await pilot.pause()
@@ -707,7 +708,7 @@ async def test_scrolled_up_transcript_is_not_dragged_down(monkeypatch: Any, tmp_
         assert bar.display and bar.unseen == 2
 
         await pilot.press("ctrl+end")
-        await pilot.pause()
+        await _until(pilot, lambda: scroll.is_vertical_scroll_end and not bar.display)
         assert scroll.is_vertical_scroll_end and not bar.display
 
 

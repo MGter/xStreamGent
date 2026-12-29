@@ -54,6 +54,8 @@
 | AC-018 P1 定价消费与缺失字段 | 用户定价合并 helper 未被实际入口消费；同数量价格变更命中旧缓存；仅总 token 或未观测缓存不能定准确折扣费 | `test_audit_pricing_entrypoints.py`、现有 AC-003 与 Web metrics 测试：单/多会话、RSI、CLI/Web ZIP 同一冻结表；已知/未定价、默认脱敏、价格变化与不完整用量负例 |
 | AC-019 P1 档位与建议竞态 | fake 支持属性不能证明生产协议；取消/关闭后旧辅助请求可回写新视图 | `test_c07_c08_runtime.py`、`test_tui_sessions.py::test_suggest_late_tui_result_cannot_replace_new_worker`、`test_web.py::test_suggestions_discard_late_responses_after_toggle_switch_and_input`；实际请求覆盖不等于供应商支持或收益，真实 ROI 待评测 |
 | AC-020 P0 本地审计与作用域快照边界 | 优化重复读取时普通审计误用作用域快照默认，遗漏本地 review/Swarm sidecar | `test_audit.py::test_rsi_noise_reduction_dynamic_summary_and_review_links`、`test_audit_modular_and_task.py::test_swarm_board_tasks_and_multi_session_aggregation` / `test_rsi_regression_verification_lifecycle`、`test_audit_export_scope.py`：本地入口明确读取授权侧车；作用域导出仍不默认读取侧车，防止数据扩围。|
+| AC-021 P1 TUI 滚动迟到事件 | CI 首轮发现布局刷新时序不稳定；复现旧的嵌套 after-refresh 滚动回调在用户已离开底部后仍将其拖回 | `test_tui_sessions.py::test_scrolled_up_transcript_is_not_dragged_down` 等待真实状态（不放宽断言）；回调执行时检查当前视图及跟随意图，单次立即滚动，丢弃过期 FollowChanged。|
+| AC-022 P1 后台 stdout 读取与进程启动竞态 | CI 测试观察到 child.pid 已写出，但异步 stdout reader 尚未写入 deque；直接索引报错，不表示进程树未清理 | `test_swarm_background.py::test_swarm_auto_background_timeout_marks_job_and_kills_tree` 同时等待有界 PID 文件及 stdout 信号，仍断言 timed_out、退出状态和两个进程已终止；不修改真实超时或跳过测试。|
 
 ## 3. 每次遇到新案例如何沉淀
 
