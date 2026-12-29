@@ -1052,8 +1052,9 @@ def test_web_e2e_source_cards_revision_bound_draft_tests_and_cas(
             first.get_by_role("button", name="删除", exact=True).click()
             page.get_by_role("button", name="删除并关闭", exact=True).click()
             remaining = box.locator('[data-source-kind="searchSources"] [data-source-id]')
-            assert remaining.count() == 1
+            playwright_sync.expect(remaining).to_have_count(1)
             remaining.get_by_role("button", name="清除已保存密钥", exact=True).click()
+            remaining.get_by_role("button", name="撤销清除", exact=True).wait_for()
             box.get_by_role("button", name="保存", exact=True).click()
             box.wait_for(state="hidden", timeout=10000)
             final = load_web_search_sources_store()
