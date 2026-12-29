@@ -43,7 +43,14 @@ class _SyntheticUpstream:
     async def send(self, data: str) -> None:
         event = json.loads(data)
         if event["type"] == "session.create":
-            self.incoming.put_nowait({"type": "session.created"})
+            assert event["event_id"]
+            assert event["session"]["type"] == "transcription"
+            assert event["session"]["audio"]["input"] == {
+                "format": {"type": "pcm", "rate": 16000},
+                "transcription": {"model": "seed-asr-realtime-2.0", "delay": "medium"},
+                "turn_detection": {"type": "server_vad", "silence_duration_ms": 800},
+            }
+            self.incoming.put_nowait({"type": "session.created", "session": {"id": "fake"}})
         elif event["type"] == "input_audio_buffer.append":
             frame = base64.b64decode(event["audio"], validate=True)
             self.frames.append(frame)

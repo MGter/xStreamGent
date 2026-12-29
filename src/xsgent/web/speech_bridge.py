@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import json
 import re
@@ -21,14 +20,19 @@ from typing import Any
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from xsgent.app.sources import DOUBAO_DEFAULT_MODEL, DOUBAO_REALTIME_PROTOCOL
+from xsgent.app.sources import DOUBAO_REALTIME_PROTOCOL
 from xsgent.app.speech_transport import (
+    DOUBAO_DEFAULT_MODEL,
+    DOUBAO_DEFAULT_TIER,
     MAX_SPEECH_UPSTREAM_CONNECTIONS,
     SPEECH_UPSTREAM_SLOTS,
     SpeechProtocolError,
     connect_speech_upstream,
     connection_error_kind,
     decode_speech_event,
+    speech_audio_event,
+    speech_close_event,
+    speech_create_event,
     speech_endpoint,
     speech_key,
 )
@@ -242,8 +246,7 @@ async def run_speech_bridge(
         endpoint = speech_endpoint(source_snapshot.get("endpoint", ""))
         api_key = speech_key(source_snapshot.get("api_key", ""))
         model = source_snapshot.get("model", DOUBAO_DEFAULT_MODEL)
-        if not isinstance(model, str) or not model.strip() or len(model.encode("utf-8")) > 128:
-            raise ValueError("invalid speech model")
+        create_frame = speech_create_event(model, source_snapshot.get("tier", DOUBAO_DEFAULT_TIER))
     except (ValueError, UnicodeError):
         await error("INVALID_SPEECH_SOURCE", "语音来源协议、端点或字段不合法")
         return
@@ -361,10 +364,7 @@ async def run_speech_bridge(
                         endpoint, api_key, timeout_seconds=limits.connect_timeout_seconds,
                         ws_connect=ws_connect,
                     ))
-                    await upstream.send(json.dumps({
-                        "type": "session.create", "model": model,
-                        "audio": {"format": "pcm", "sample_rate": 16000, "channels": 1},
-                    }))
+                    await upstream.send(create_frame)
                     first = decode_speech_event(await upstream.recv())
                     if first["type"] != "session.created":
                         raise SpeechProtocolError("语音服务未正常建立会话")
@@ -382,14 +382,11 @@ async def run_speech_bridge(
                         if chunk is None:
                             closing.set()
                             async with asyncio.timeout(limits.io_timeout_seconds):
-                                await upstream.send(json.dumps({"type": "session.close"}))
+                                await upstream.send(speech_close_event())
                             return
                         # In-flight bytes count until send actually completes.
                         async with asyncio.timeout(limits.io_timeout_seconds):
-                            await upstream.send(json.dumps({
-                                "type": "input_audio_buffer.append",
-                                "audio": base64.b64encode(chunk).decode("ascii"),
-                            }))
+                            await upstream.send(speech_audio_event(chunk))
                         queued_bytes -= len(chunk)
                         queued_frames -= 1
 
@@ -411,7 +408,7 @@ async def run_speech_bridge(
                             if not closing.is_set():
                                 raise SpeechProtocolError("语音服务提前关闭会话")
                             return
-                        if evt_type == "error":
+                        if evt_type in ("error", "session.failed"):
                             raise _BridgeError("UPSTREAM_ERROR", "语音服务返回识别异常")
                         if evt_type not in (
                             "conversation.item.input_audio_transcription.partial",

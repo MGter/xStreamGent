@@ -71,6 +71,18 @@ class Upstream:
 
     async def send(self, data: str) -> None:
         msg = json.loads(data)
+        # Independently validate the vendor's documented nested contract.
+        assert isinstance(msg.get("event_id"), str) and msg["event_id"]
+        assert all(old["event_id"] != msg["event_id"] for old in self.sent)
+        if msg["type"] == "session.create":
+            assert set(msg) == {"type", "event_id", "session"}
+            session = msg["session"]
+            assert session["type"] == "transcription"
+            inp = session["audio"]["input"]
+            assert inp["format"] == {"type": "pcm", "rate": 16000}
+            assert inp["transcription"]["model"] == "seed-asr-realtime-2.0"
+            assert inp["transcription"]["delay"] in ("low", "medium", "high")
+            assert inp["turn_detection"] == {"type": "server_vad", "silence_duration_ms": 800}
         self.sent.append(msg)
         if msg["type"] == "input_audio_buffer.append" and self.send_fail:
             raise RuntimeError(_SECRET)
@@ -199,7 +211,9 @@ async def test_normal_stop_requires_ack_and_redacts_transcript() -> None:
     assert upstream.exited.is_set() and not registry._active
 
 
-@pytest.mark.parametrize("case", ["early_close", "upstream_error", "recv_failure", "send_failure"])
+@pytest.mark.parametrize(
+    "case", ["early_close", "upstream_error", "session_failed", "recv_failure", "send_failure"]
+)
 async def test_upstream_fault_stops_idle_browser_without_completed(case: str) -> None:
     browser = Browser()
     upstream = Upstream(send_fail=case == "send_failure")
@@ -210,6 +224,8 @@ async def test_upstream_fault_stops_idle_browser_without_completed(case: str) ->
         upstream.inbox.put_nowait({"type": "session.closed"})
     elif case == "upstream_error":
         upstream.inbox.put_nowait({"type": "error", "message": _SECRET})
+    elif case == "session_failed":
+        upstream.inbox.put_nowait({"type": "session.failed", "error": {"message": _SECRET}})
     elif case == "recv_failure":
         upstream.inbox.put_nowait(RuntimeError(_SECRET))
     else:
@@ -367,9 +383,28 @@ async def test_sample_probe_only_uploads_fixed_pcm_and_never_echoes_error() -> N
     assert result.ok and result.billed
     assert len(base64.b64decode(upstream.sent[1]["audio"])) == 2560
     assert base64.b64decode(upstream.sent[1]["audio"]) == b"\0" * 2560
+    assert upstream.sent[0]["session"]["audio"]["input"]["transcription"]["delay"] == "low"
     assert "tier" not in upstream.sent[0] and "auto_punctuate" not in upstream.sent[0]
     bad = Upstream()
     bad.inbox.get_nowait()
     bad.inbox.put_nowait({"type": _SECRET, "message": _SECRET})
     result = await probe({"apiKey": _SECRET}, ws_connect=bad.connector)
     assert not result.ok and _SECRET not in json.dumps(result.payload())
+
+
+@pytest.mark.parametrize(
+    ("tier", "delay"), [("fast", "low"), ("medium", "medium"), ("accurate", "high")]
+)
+async def test_documented_session_create_for_each_tier(tier: str, delay: str) -> None:
+    upstream = Upstream()
+    result = await probe({"apiKey": _SECRET, "tier": tier}, ws_connect=upstream.connector)
+    assert result.ok
+    create_frame = upstream.sent[0]
+    assert create_frame["session"]["audio"]["input"]["transcription"] == {
+        "model": "seed-asr-realtime-2.0", "delay": delay,
+    }
+    # Unsupported model must never reach the transport.
+    other = Upstream()
+    result = await probe({"apiKey": _SECRET, "model": "invalid-model"},
+                         ws_connect=other.connector)
+    assert not result.ok and not other.sent

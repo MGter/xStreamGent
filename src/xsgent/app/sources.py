@@ -18,6 +18,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from xsgent.app.speech_transport import (
+    DOUBAO_DEFAULT_MODEL,
+    DOUBAO_DEFAULT_TIER,
+    DOUBAO_DELAY_BY_TIER,
     DOUBAO_REALTIME_OFFICIAL_HOST,
     DOUBAO_REALTIME_WSS_URL,
     SPEECH_UPSTREAM_SLOTS,
@@ -25,6 +28,9 @@ from xsgent.app.speech_transport import (
     connect_speech_upstream,
     connection_error_kind,
     decode_speech_event,
+    speech_audio_event,
+    speech_close_event,
+    speech_create_event,
     speech_endpoint,
     speech_key,
 )
@@ -50,9 +56,7 @@ SPEECH_SOURCES_SCHEMA_VERSION = 1
 SEARCH_SOURCES_SCHEMA_VERSION = 2
 
 DOUBAO_REALTIME_PROTOCOL = "doubao-asr-realtime"
-DOUBAO_DEFAULT_MODEL = "seed-asr-realtime-2.0"
-DOUBAO_DEFAULT_TIER = "medium"
-DOUBAO_VALID_TIERS: frozenset[str] = frozenset({"fast", "medium", "accurate"})
+DOUBAO_VALID_TIERS: frozenset[str] = frozenset(DOUBAO_DELAY_BY_TIER)
 
 SPEECH_PROTOCOLS: frozenset[str] = frozenset({DOUBAO_REALTIME_PROTOCOL})
 SEARCH_PROTOCOLS: frozenset[str] = frozenset(
@@ -341,6 +345,8 @@ def validate_speech_sources(
         endpoint = speech_endpoint(_speech_text(entry, "endpoint", max_bytes=512))
         model = _speech_text(entry, "model", default=DOUBAO_DEFAULT_MODEL) or DOUBAO_DEFAULT_MODEL
         tier = _speech_text(entry, "tier", default=DOUBAO_DEFAULT_TIER)
+        if model != DOUBAO_DEFAULT_MODEL:
+            raise ValueError("不支持的豆包实时语音模型")
         if tier not in DOUBAO_VALID_TIERS:
             raise ValueError("不支持的识别档位")
         auto_punctuate = _speech_bool(entry, "autoPunctuate", "auto_punctuate", default=True)
@@ -762,6 +768,8 @@ async def test_speech_source(
         endpoint = speech_endpoint(_speech_text(draft, "endpoint", max_bytes=512))
         model = _speech_text(draft, "model", default=DOUBAO_DEFAULT_MODEL) or DOUBAO_DEFAULT_MODEL
         tier = _speech_text(draft, "tier", default=DOUBAO_DEFAULT_TIER)
+        if model != DOUBAO_DEFAULT_MODEL:
+            raise ValueError("不支持的豆包实时语音模型")
         if tier not in DOUBAO_VALID_TIERS:
             raise ValueError("识别档位不合法")
         _speech_bool(draft, "autoPunctuate", "auto_punctuate", default=True)
@@ -795,29 +803,21 @@ async def test_speech_source(
             async with connect_speech_upstream(
                 endpoint, secret, timeout_seconds=_TEST_TIMEOUT_SECONDS, ws_connect=ws_connect,
             ) as conn:
-                await conn.send(json.dumps({
-                    "type": "session.create", "model": model,
-                    "audio": {"format": "pcm", "sample_rate": 16000, "channels": 1},
-                }))
+                await conn.send(speech_create_event(model, tier))
                 first = decode_speech_event(await conn.recv())
                 if first["type"] != "session.created":
                     return fail("protocol", "语音服务未正常建立会话")
                 if mode == "sample":
-                    import base64
-
                     # Never forward a browser-provided recording or text.
                     # This only validates audio upload, not recognition accuracy.
                     billed = True  # send attempted; upstream billing is unknown
-                    await conn.send(json.dumps({
-                        "type": "input_audio_buffer.append",
-                        "audio": base64.b64encode(b"\x00" * 2560).decode("ascii"),
-                    }))
-                await conn.send(json.dumps({"type": "session.close"}))
+                    await conn.send(speech_audio_event(b"\x00" * 2560))
+                await conn.send(speech_close_event())
                 for _ in range(128):
                     closed = decode_speech_event(await conn.recv())
                     if closed["type"] == "session.closed":
                         break
-                    if closed["type"] == "error":
+                    if closed["type"] in ("error", "session.failed"):
                         return fail("protocol", "语音服务返回异常")
                 else:
                     return fail("protocol", "语音服务未正常关闭会话")
@@ -837,7 +837,7 @@ async def test_speech_source(
     finally:
         SPEECH_UPSTREAM_SLOTS.release()
 
-    suffix = "；识别档位与自动标点未接线，计费以厂商实际规则为准"
+    suffix = "；档位按官方 delay 字段发送，自动标点未接线，计费以厂商实际规则为准"
     return SourceTestResult(
         ok=True, kind="speech", mode=mode, target_host=DOUBAO_REALTIME_OFFICIAL_HOST,
         billed=billed,

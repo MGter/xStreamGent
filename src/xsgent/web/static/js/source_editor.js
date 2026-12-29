@@ -340,9 +340,16 @@ export function sourceEditor(kind, store, presets, {
     } else {
       children.push(textInput(row, "endpoint", "可信 API Base URL（会发送查询与凭据）", { placeholder: "https://..." }));
     }
-    if (speech || hasReference) children.push(textInput(row, "model", "模型标识"));
+    if (speech) children.push(label("固定模型", h("input", { value: "seed-asr-realtime-2.0", readOnly: true })));
+    else if (hasReference) children.push(textInput(row, "model", "模型标识"));
     if (speech) {
-      children.push(h("p.dim", {}, `识别档位：${row.tier || "medium"}；自动标点：${row.autoPunctuate !== false ? "开启" : "关闭"}。厂商参数契约尚待真机核验，本版暂只读，不承诺这些档位已生效。`));
+      const tier = h("select", { onchange: e => mutate(row, "tier", e.target.value) },
+        h("option", { value: "fast" }, "低延迟（low）"),
+        h("option", { value: "medium" }, "均衡（medium）"),
+        h("option", { value: "accurate" }, "高准确率（high）"));
+      tier.value = row.tier || "medium";
+      children.push(label("识别档位", editable(tier)));
+      children.push(h("p.dim", {}, "档位使用官方 delay 字段；自动标点尚未接线。真实厂商效果仍待验收。"));
     }
     if (!row.providerRef && row.protocol !== "searxng") {
       const password = h("input", {

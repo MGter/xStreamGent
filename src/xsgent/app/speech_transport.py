@@ -1,10 +1,12 @@
 """Private, bounded speech transport. No redirects or logging of vendor payloads."""
 from __future__ import annotations
 
+import base64
 import inspect
 import json
 import logging
 import threading
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -12,6 +14,10 @@ DOUBAO_REALTIME_OFFICIAL_HOST = "openspeech.bytedance.com"
 DOUBAO_REALTIME_WSS_URL = (
     f"wss://{DOUBAO_REALTIME_OFFICIAL_HOST}/api/v3/speech-to-text/realtime"
 )
+DOUBAO_DEFAULT_MODEL = "seed-asr-realtime-2.0"
+DOUBAO_DEFAULT_TIER = "medium"
+DOUBAO_DELAY_BY_TIER = {"fast": "low", "medium": "medium", "accurate": "high"}
+
 MAX_SPEECH_UPSTREAM_CONNECTIONS = 8
 MAX_SPEECH_UPSTREAM_MESSAGE_BYTES = 128 * 1024
 _MAX_SPEECH_KEY_BYTES = 4096
@@ -31,6 +37,41 @@ class SpeechSlots:
 
 
 SPEECH_UPSTREAM_SLOTS = SpeechSlots(MAX_SPEECH_UPSTREAM_CONNECTIONS)
+
+
+def speech_create_event(model: Any = DOUBAO_DEFAULT_MODEL, tier: Any = DOUBAO_DEFAULT_TIER) -> str:
+    """Encode the documented Doubao Realtime transcription session shape.
+
+    The provider fixes this model; the stored fast/medium/accurate labels are
+    mapped to the wire's low/medium/high delay values.
+    """
+    if (model != DOUBAO_DEFAULT_MODEL or not isinstance(tier, str)
+            or tier not in DOUBAO_DELAY_BY_TIER):
+        raise ValueError("不支持的豆包实时语音模型或识别档位")
+    return json.dumps({
+        "type": "session.create",
+        "event_id": uuid.uuid4().hex,
+        "session": {
+            "type": "transcription",
+            "audio": {"input": {
+                "format": {"type": "pcm", "rate": 16000},
+                "transcription": {"model": model, "delay": DOUBAO_DELAY_BY_TIER[tier]},
+                "turn_detection": {"type": "server_vad", "silence_duration_ms": 800},
+            }},
+        },
+    })
+
+
+def speech_audio_event(chunk: bytes) -> str:
+    return json.dumps({
+        "type": "input_audio_buffer.append",
+        "event_id": uuid.uuid4().hex,
+        "audio": base64.b64encode(chunk).decode("ascii"),
+    })
+
+
+def speech_close_event() -> str:
+    return json.dumps({"type": "session.close", "event_id": uuid.uuid4().hex})
 
 
 def speech_endpoint(raw: Any) -> str:

@@ -59,3 +59,9 @@
 - Chromium：整组 17 passed / 1 失败（权限弹窗等待超时），该项单独复验通过；两条新增真实浏览器链路均通过。来源删除确认测试补显式等待 UI 更新后再次通过。麦克风使用合成 WAV 虚拟设备；所有来源测试、语音上游均为模拟。
 - Node 原生 72 passed；Ruff、全量 Pyright 0 errors/0 warnings、局部 Web checkJs、协议声明一致性、JS 语法和 uv 离线锁文件校验均通过。
 - 新 Windows 定向及 Chromium 测试已接入 CI；当前候选尚未推送，**GitHub Actions 尚未针对本候选执行**，不能称为跨平台全绿。上一远端基准 f577633 的五项 CI 已独立验证。
+
+### 官方协议复核追加
+
+依据[豆包实时语音识别 API](https://docs.volcengine.com/docs/doubao-voice/real-time-speech-recognition?lang=zh) 与[接入必读](https://docs.volcengine.com/docs/doubao-voice/realtime-voice-access-guide?lang=zh)，先前扁平 session.create 请求与该官方端点的嵌套 transcription 会话结构不一致。统一生产听写与草稿测试的编码（固定模型、16k PCM、VAD、唯一 event_id，fast/medium/accurate 对应 low/medium/high delay），将 session.failed 作为立即失败终态；严格离线模拟验证准确结构，不再仅检查事件 type。自动标点仍未接线。本轮未连接真实厂商，不能由离线验收推断实际服务成功或费率。
+
+本次共享编码与会话失败终态修复：47 项 Python 专项、2 项真实 Chromium（合成麦克风/模拟厂商和来源设置）通过，Ruff、修改模块 Pyright、73 项 JS 与 Web 类型检查通过。上一远端 9e495fd 的五项官方 CI 已全绿；新修复的官方结果以其自己的 CI 为准。
