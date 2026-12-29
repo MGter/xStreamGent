@@ -309,6 +309,7 @@ def build_target_env(
             and not is_secret_env_key(clean)
             and upper not in _DANGEROUS_INJECTION_KEYS
             and not upper.startswith("XSGENT_")
+            and not ((strict_home or private_home is not None) and upper in _HOME_KEYS)
         ):
             allowed_upper.add(upper)
 
@@ -328,7 +329,11 @@ def build_target_env(
             secret_like_dropped += 1
             continue
         upper = key.upper()
-        if upper in _DANGEROUS_INJECTION_KEYS or upper.startswith("XSGENT_"):
+        if (
+            upper in _DANGEROUS_INJECTION_KEYS
+            or upper.startswith("XSGENT_")
+            or ((strict_home or private_home is not None) and upper in _HOME_KEYS)
+        ):
             dropped_count += 1
             continue
         permitted = upper in allowed_upper or any(upper.startswith(p) for p in _ALLOWED_PREFIXES)
@@ -350,7 +355,7 @@ def build_target_env(
     if private_home is not None:
         home_str = str(private_home)
         if "\x00" not in home_str:
-            for hkey in (("HOME", "USERPROFILE") if win else ("HOME",)):
+            for hkey in ("HOME", "USERPROFILE") if win else ("HOME",):
                 fold = hkey.casefold() if win else hkey
                 result_by_fold[fold] = (hkey, home_str)
             if win:
@@ -434,6 +439,7 @@ def build_launcher_env(
                 or is_secret_env_key(key)
                 or upper in _DANGEROUS_INJECTION_KEYS
                 or upper.startswith("XSGENT_")
+                or upper not in allowed_upper
             ):
                 continue
             fold = key.casefold() if win else key

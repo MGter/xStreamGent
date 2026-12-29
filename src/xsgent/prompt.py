@@ -194,6 +194,14 @@ def permission_prompt_text(
 ) -> str:
     """生成 # Permissions 正文（含 shell 可用与不可用两分支，供冻结与增量通知共用）。"""
     if shell:
+        if state.strict_isolation:
+            mode = state.sandbox.value
+            return (
+                f"Strict isolation enabled: sandbox={mode}; approval={state.approval.value}; "
+                f"network={state.network_mode}. Only verified sandbox capabilities and approved "
+                "filesystem roots are available. Unsupported host tools fail closed. "
+                "Do not request danger-full-access. " + _shell_note()
+            )
         return _permission_note(state, sandbox_backend)
     return (
         f"Sandbox: {state.sandbox.value}. Shell execution is unavailable. "
@@ -261,9 +269,7 @@ def build_system_prompt(
             else "sed/cat/head/tail/grep/find/ls"
         )
         unbounded_search = (
-            "`dir /s C:\\` or scanning whole drives"
-            if _is_windows()
-            else "`find /` or `grep -r ~`"
+            "`dir /s C:\\` or scanning whole drives" if _is_windows() else "`find /` or `grep -r ~`"
         )
         shell_guidance = (
             " Prefer read_file, grep, glob and list_dir (batched concurrently) over run_command "
@@ -284,9 +290,7 @@ def build_system_prompt(
         analysis_tools=analysis,
         schedule_guidance=schedule_guidance,
         shell_guidance=shell_guidance,
-        shell_examples=", and read-only shell commands like git diff/status/log"
-        if shell
-        else "",
+        shell_examples=", and read-only shell commands like git diff/status/log" if shell else "",
     )
     if available_tools is not None:
         if not available_tools.intersection({"write_file", "edit_file", "multi_edit"}):

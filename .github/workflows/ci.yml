@@ -90,6 +90,9 @@ jobs:
             tests/test_crossplatform_hardening_w01_w06.py `
             tests/test_winconsole.py `
             tests/test_sandbox_windows.py `
+            tests/test_process_environment_policy.py `
+            tests/test_sandbox_capability_matrix.py `
+            tests/test_strict_isolation_closure.py `
             tests/test_desktop.py `
             tests/test_desktop_app.py `
             tests/test_terminal.py `

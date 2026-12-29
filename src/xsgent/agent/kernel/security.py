@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from xsgent.agent.permissions import SandboxMode, evaluate_permission_rules
-from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
+from xsgent.agent.sandbox_linux import SandboxExecutionPolicy, SandboxUnavailable
 
 
 @dataclass(frozen=True)
@@ -117,6 +117,8 @@ class SecurityGate:
             if strict_isolation is not None
             else bool(getattr(perm, "strict_isolation", False))
         )
+        if eff_strict and mode is SandboxMode.DANGER_FULL_ACCESS:
+            raise SandboxUnavailable("POLICY_UNAVAILABLE：严格隔离不能升权至 danger-full-access")
         return SandboxExecutionPolicy(
             mode=mode,
             workspace_root=self._workspace_root,

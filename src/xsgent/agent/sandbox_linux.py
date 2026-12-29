@@ -10,10 +10,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import tempfile
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -63,7 +67,7 @@ class SandboxCapabilities:
     def from_dict(cls, data: object) -> SandboxCapabilities | None:
         if not isinstance(data, dict):
             return None
-        valid = {"verified", "partial", "unavailable", "disabled"}
+        valid = {"verified", "partial", "unavailable", "disabled", "unverified"}
 
         def _cap(key: str) -> CapabilityStatus:
             val = str(data.get(key, "unavailable"))
@@ -173,7 +177,6 @@ def path_has_junction(path: Path) -> bool:
     return any(part.is_junction() for part in (path, *path.parents))
 
 
-
 _SENSITIVE_HOME_RELPATHS: tuple[tuple[str, ...], ...] = (
     (".ssh",),
     (".aws",),
@@ -249,7 +252,7 @@ def is_sensitive_or_broad_mount_root(
     ):
         return f"XSGENT_HOME 或其包含/子目录 {resolved}"
     for sens in sensitive_list:
-        if resolved == sens or sens in resolved.parents:
+        if resolved == sens or sens in resolved.parents or resolved in sens.parents:
             return f"敏感凭据目录 {resolved}"
     return None
 
@@ -393,6 +396,26 @@ def _resolve_active_toolchain_ro_roots() -> list[Path]:
     return roots
 
 
+def require_strict_capabilities(
+    policy: SandboxExecutionPolicy, backend: SandboxBackend | None
+) -> None:
+    """严格请求必须验证各必需维度，不从 legacy enforcement 或 notes 推导能力。"""
+    if not policy.strict_isolation:
+        return
+    if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
+        raise SandboxUnavailable("POLICY_UNAVAILABLE：严格隔离不能跳过沙箱")
+    caps = backend.capabilities if backend is not None else None
+    required = ["fs_write", "fs_read", "ipc", "env_profile", "process_scope"]
+    if policy.network_mode == "deny":
+        required.append("network")
+    missing = [name for name in required if caps is None or getattr(caps, name) != "verified"]
+    if missing:
+        raise SandboxUnavailable("POLICY_UNAVAILABLE：严格隔离能力未验证：" + ", ".join(missing))
+
+
+_TRUSTED_BWRAP = "/usr/bin/bwrap"
+
+
 class BwrapProvider:
     """bubblewrap 后端：支持兼容写隔离与 0036 严格网络/读/IPC 隔离。"""
 
@@ -412,11 +435,18 @@ class BwrapProvider:
             )
         )
         self._backend = SandboxBackend("bwrap", "full", capabilities=caps)
+        self._probed = capabilities is not None
 
     def _confine_strict(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv:
         ws_root = validate_strict_mount_root(policy.workspace_root, label="工作区")
+        if policy.env_tmp_dir is not None:
+            tmp = validate_strict_mount_root(policy.env_tmp_dir, label="私有临时目录")
+            if tmp not in validated_granted_writable_roots(policy) and not (
+                policy.mode is SandboxMode.WORKSPACE_WRITE and tmp.is_relative_to(ws_root)
+            ):
+                raise SandboxUnavailable("POLICY_UNAVAILABLE：私有临时目录未获写授权")
         payload = [
-            "bwrap",
+            _TRUSTED_BWRAP,
             "--unshare-pid",
             "--unshare-ipc",
             "--clearenv",
@@ -432,9 +462,30 @@ class BwrapProvider:
             payload.append("--unshare-net")
 
         ro_mounts: list[Path] = []
-        for sys_dir in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"):
+        # /etc 不整体暴露；仅映射常规运行/解析所需的非秘密配置。
+        for sys_dir in (
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/etc/ssl/certs",
+            "/etc/alternatives",
+            "/etc/hosts",
+            "/etc/resolv.conf",
+            "/etc/nsswitch.conf",
+            "/etc/ld.so.cache",
+            "/etc/passwd",
+            "/etc/group",
+            "/etc/localtime",
+        ):
             p_dir = Path(sys_dir)
             if p_dir.exists():
+                reason = is_sensitive_or_broad_mount_root(p_dir.resolve())
+                if reason is not None:
+                    raise SandboxUnavailable(
+                        f"POLICY_UNAVAILABLE：系统挂载与保护目录重叠：{reason}"
+                    )
                 ro_mounts.append(p_dir)
         for tc_root in _resolve_active_toolchain_ro_roots():
             if not any(tc_root == m or m in tc_root.parents for m in ro_mounts):
@@ -485,12 +536,15 @@ class BwrapProvider:
 
     def confine(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv:
         if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
+            if policy.strict_isolation:
+                raise SandboxUnavailable("POLICY_UNAVAILABLE：严格隔离不能跳过沙箱")
             return ConfinedArgv(list(argv), "none", (), ())
         if policy.strict_isolation:
+            require_strict_capabilities(policy, self._backend)
             return self._confine_strict(argv, policy)
 
         payload = [
-            "bwrap",
+            _TRUSTED_BWRAP if self._probed else "bwrap",
             "--ro-bind",
             "/",
             "/",
@@ -550,6 +604,8 @@ class LandlockProvider:
 
     def confine(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv:
         if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
+            if policy.strict_isolation:
+                raise SandboxUnavailable("POLICY_UNAVAILABLE：严格隔离不能跳过沙箱")
             return ConfinedArgv(list(argv), "none", (), ())
         if policy.strict_isolation:
             raise SandboxUnavailable(
@@ -592,7 +648,7 @@ class LandlockProvider:
 def probe_bwrap(timeout: float = 5.0) -> bool:
     """运行一次只读 profile；非零退出或出现 bwrap 错误即不可用。"""
     argv = [
-        "bwrap",
+        _TRUSTED_BWRAP,
         "--ro-bind",
         "/",
         "/",
@@ -605,9 +661,12 @@ def probe_bwrap(timeout: float = 5.0) -> bool:
         "--",
         "/bin/true",
     ]
+    from xsgent.agent.process_environment import build_launcher_env
+
     try:
         completed = subprocess.run(
             argv,
+            env=build_launcher_env(),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -622,7 +681,7 @@ def probe_bwrap(timeout: float = 5.0) -> bool:
 
 def _probe_bwrap_flags(extra_flags: tuple[str, ...], *, timeout: float = 5.0) -> bool:
     argv = [
-        "bwrap",
+        _TRUSTED_BWRAP,
         "--ro-bind",
         "/",
         "/",
@@ -633,9 +692,12 @@ def _probe_bwrap_flags(extra_flags: tuple[str, ...], *, timeout: float = 5.0) ->
         "--",
         "/bin/true",
     ]
+    from xsgent.agent.process_environment import build_launcher_env
+
     try:
         completed = subprocess.run(
             argv,
+            env=build_launcher_env(),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -647,35 +709,119 @@ def _probe_bwrap_flags(extra_flags: tuple[str, ...], *, timeout: float = 5.0) ->
 
 
 def probe_bwrap_capabilities(timeout: float = 5.0) -> SandboxCapabilities:
-    """按维度实测当前宿主机 bwrap 能力；未通过探测的维度严禁标为 verified。"""
-    base_ok = probe_bwrap()
-    if not base_ok:
-        return SandboxCapabilities(
-            fs_write="unavailable",
-            fs_read="unavailable",
-            network="unavailable",
-            ipc="unavailable",
-            env_profile="verified",
-            process_scope="unavailable",
-            notes=("bwrap_probe_failed",),
-        )
-    net_ok = _probe_bwrap_flags(("--unshare-net",), timeout=timeout)
-    ipc_ok = _probe_bwrap_flags(("--unshare-ipc",), timeout=timeout)
-    clear_ok = _probe_bwrap_flags(
-        ("--clearenv", "--setenv", "PATH", "/usr/bin:/bin"), timeout=timeout
-    )
-    notes: list[str] = ["probed_on_host"]
-    if net_ok and ipc_ok and clear_ok:
-        notes.append("strict_isolation_supported")
-    return SandboxCapabilities(
-        fs_write="verified",
-        fs_read="verified" if clear_ok else "partial",
-        network="verified" if net_ok else "unavailable",
-        ipc="verified" if ipc_ok else "unavailable",
-        env_profile="verified",
-        process_scope="verified",
-        notes=tuple(notes),
-    )
+    """验证实际严格 profile，而非把参数探活当作隔离事实。仅使用合成文件和本地连接。"""
+    if not probe_bwrap():
+        return SandboxCapabilities(notes=("bwrap_probe_failed",))
+    # 旧写隔离仍可使用；严格能力没有全部证明时一律拒绝。
+    unavailable = SandboxCapabilities(fs_write="partial", notes=("strict_profile_unavailable",))
+    if not _probe_bwrap_flags(("--unshare-net", "--unshare-ipc"), timeout=timeout):
+        return unavailable
+    from xsgent.agent.process_environment import build_launcher_env
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="xsgent-cap-") as raw:
+            base = Path(raw)
+            workspace = base / "workspace"
+            workspace.mkdir()
+            outside = base / "outside"
+            outside.write_text("synthetic", encoding="utf-8")
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                port = listener.getsockname()[1]
+                namespaces = {k: os.readlink(f"/proc/self/ns/{k}") for k in ("net", "ipc", "pid")}
+                script = """
+import json, os, socket, subprocess, sys
+from pathlib import Path
+ws, outside, port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
+ok = {}
+(ws/'write').write_text('fixture')
+ok['write'] = (ws/'write').read_text() == 'fixture'
+ok['read'] = not outside.exists()
+ok['env'] = os.environ.get('XSGENT_PROBE_CANARY') is None
+for kind in ('net', 'ipc', 'pid'):
+    ok[kind] = os.readlink('/proc/self/ns/' + kind)
+try:
+    with socket.create_connection(('127.0.0.1', port), timeout=0.5):
+        ok['network_denied'] = False
+except OSError:
+    ok['network_denied'] = True
+# 后台子进程在沙箱退出后不应继续改写工作区。
+subprocess.Popen([sys.executable, '-c',
+    "import time; from pathlib import Path; time.sleep(0.6); "
+    "Path('orphan-probe').write_text('fixture')"],
+    cwd=ws, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(json.dumps(ok))
+"""
+                provider = BwrapProvider()
+                policy = SandboxExecutionPolicy(
+                    SandboxMode.WORKSPACE_WRITE, workspace, strict_isolation=True
+                )
+                confined = provider._confine_strict(
+                    [sys.executable, "-c", script, str(workspace), str(outside), str(port)], policy
+                )
+                env = build_launcher_env()
+                env["XSGENT_PROBE_CANARY"] = "synthetic"
+                proc = subprocess.run(
+                    confined.argv,
+                    cwd=workspace,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    return unavailable
+                fact = json.loads(proc.stdout)
+                time.sleep(0.8)
+                if (workspace / "orphan-probe").exists():
+                    return unavailable
+                readonly = SandboxExecutionPolicy(
+                    SandboxMode.READ_ONLY, workspace, strict_isolation=True
+                )
+                denied = provider._confine_strict(
+                    [
+                        sys.executable,
+                        "-c",
+                        "from pathlib import Path; Path('read-only-probe').write_text('fixture')",
+                    ],
+                    readonly,
+                )
+                ro = subprocess.run(
+                    denied.argv,
+                    cwd=workspace,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                if not (
+                    ro.returncode != 0
+                    and not (workspace / "read-only-probe").exists()
+                    and "bwrap:" not in ro.stderr.casefold()
+                ):
+                    return unavailable
+                if not (
+                    fact.get("write")
+                    and fact.get("read")
+                    and fact.get("env")
+                    and fact.get("network_denied")
+                    and all(fact.get(k) != namespaces[k] for k in namespaces)
+                ):
+                    return unavailable
+                return SandboxCapabilities(
+                    fs_write="verified",
+                    fs_read="verified",
+                    network="verified",
+                    ipc="verified",
+                    env_profile="verified",
+                    process_scope="verified",
+                    notes=("strict_profile_probed",),
+                )
+    except (OSError, ValueError, subprocess.TimeoutExpired, SandboxUnavailable):
+        return unavailable
 
 
 def probe_landlock() -> int | None:

@@ -297,7 +297,7 @@ def test_p0_3_unified_sensitive_and_mount_root_validation_with_synthetic_dirs(
         strict_isolation=True,
     )
     with pytest.raises(SandboxUnavailable, match="POLICY_UNAVAILABLE"):
-        BwrapProvider().confine(["echo", "ok"], bad_ro)
+        BwrapProvider()._confine_strict(["echo", "ok"], bad_ro)
 
 
 # ---------------------------------------------------------------------------

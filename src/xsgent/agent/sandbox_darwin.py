@@ -106,7 +106,11 @@ class DarwinSeatbeltProvider:
 
     def confine(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv:
         if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
+            if policy.strict_isolation:
+                raise SandboxUnavailable("POLICY_UNAVAILABLE：严格隔离不能跳过沙箱")
             return ConfinedArgv(list(argv), "none", (), ())
+        if policy.strict_isolation:
+            raise SandboxUnavailable("POLICY_UNAVAILABLE：实验性 Seatbelt 尚未验证完整严格隔离")
         if not SEATBELT_BIN.is_file():
             raise SandboxUnavailable("POLICY_UNAVAILABLE：缺少 /usr/bin/sandbox-exec")
 

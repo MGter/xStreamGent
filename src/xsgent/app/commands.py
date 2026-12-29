@@ -852,7 +852,7 @@ async def _handle_diagnose(ctx: CommandContext, argument: str) -> CommandResult:
 
 async def _handle_verify(ctx: CommandContext, argument: str) -> CommandResult:
     tokens = shlex.split(argument) if argument.strip() else []
-    if tokens and tokens[0] in ('recipes', 'list'):
+    if tokens and tokens[0] in ("recipes", "list"):
         from xsgent.agent.verification.recipes import (
             is_recipe_trusted,
             load_verify_recipes,
@@ -865,15 +865,15 @@ async def _handle_verify(ctx: CommandContext, argument: str) -> CommandResult:
                 "可用 `/verify save <命令> [--paths glob]` 沉淀验证配方。"
             )
             return CommandResult(ctx.session)
-        lines = [f'项目验证配方（共 {len(recipes)} 条）：']
+        lines = [f"项目验证配方（共 {len(recipes)} 条）："]
         for r in recipes:
-            trust = '已信任' if is_recipe_trusted(ctx.root, r) else '首次需审批'
-            p_str = ', '.join(r.paths) if r.paths else '全仓库'
-            lines.append(f'  [{r.id}] ({trust} · {p_str}) `{r.command}`')
-        ctx.renderer.info('\n'.join(lines))
+            trust = "已信任" if is_recipe_trusted(ctx.root, r) else "首次需审批"
+            p_str = ", ".join(r.paths) if r.paths else "全仓库"
+            lines.append(f"  [{r.id}] ({trust} · {p_str}) `{r.command}`")
+        ctx.renderer.info("\n".join(lines))
         return CommandResult(ctx.session)
 
-    if tokens and tokens[0] == 'save':
+    if tokens and tokens[0] == "save":
         from xsgent.agent.verification.recipes import (
             VerifyRecipe,
             infer_recipe_from_command,
@@ -888,21 +888,21 @@ async def _handle_verify(ctx: CommandContext, argument: str) -> CommandResult:
         i = 1
         while i < len(tokens):
             tok = tokens[i]
-            if tok == '--id' and i + 1 < len(tokens):
+            if tok == "--id" and i + 1 < len(tokens):
                 recipe_id = tokens[i + 1].strip()
                 i += 2
                 continue
-            if tok == '--paths' and i + 1 < len(tokens):
-                paths_opt.extend(x.strip() for x in tokens[i + 1].split(',') if x.strip())
+            if tok == "--paths" and i + 1 < len(tokens):
+                paths_opt.extend(x.strip() for x in tokens[i + 1].split(",") if x.strip())
                 i += 2
                 continue
-            if tok == '--local':
+            if tok == "--local":
                 local_only = True
                 i += 1
                 continue
             cmd_parts.append(tok)
             i += 1
-        cmd_text = ' '.join(cmd_parts).strip()
+        cmd_text = " ".join(cmd_parts).strip()
         if not cmd_text:
             ctx.renderer.error(
                 "用法：/verify save <验证命令> [--id 名称] [--paths glob1,glob2] [--local]"
@@ -917,9 +917,7 @@ async def _handle_verify(ctx: CommandContext, argument: str) -> CommandResult:
         )
         saved_path = save_verify_recipe(ctx.root, recipe, local=local_only)
         trust_recipe(ctx.root, recipe)
-        ctx.renderer.info(
-            f'已保存并信任验证配方 [{recipe.id}] 到 {saved_path}：`{recipe.command}`'
-        )
+        ctx.renderer.info(f"已保存并信任验证配方 [{recipe.id}] 到 {saved_path}：`{recipe.command}`")
         return CommandResult(ctx.session)
 
     from xsgent.agent.toolchain.contract import render_execution_result
@@ -1685,7 +1683,9 @@ def _complete_permission(ctx: CompletionContext, args: list[str], prefix: str) -
         # 有配置上下文且未启用 auto_review 时隐藏实验性 auto 候选；ctx 缺省时列出全部
         auto_enabled = ctx.settings is None or ctx.settings.auto_review.enabled
         names = [name for name in PRESETS if name != "auto" or auto_enabled]
-        return _filter([*names, "forget"], prefix)
+        return _filter(
+            [*names, "forget", "strict-on", "strict-off", "network-allow", "network-deny"], prefix
+        )
     if args[0] == "forget" and len(args) == 1:
         rules = ctx.session.approval_rules if ctx.session is not None else []
         return _filter(["all", *(str(i) for i in range(1, len(rules) + 1))], prefix)
@@ -2011,7 +2011,7 @@ _SPECS: tuple[CommandSpec, ...] = (
     _spec(
         "/permission",
         "查看或切换沙箱与审批预设",
-        "[预设|forget <序号|all>]",
+        "[预设|strict-on|strict-off|network-allow|network-deny|forget <序号|all>]",
         aliases=("/permissions",),
         complete=_complete_permission,
     ),

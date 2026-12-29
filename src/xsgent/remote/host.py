@@ -69,9 +69,10 @@ class Host:
             arguments = str(params.get("arguments") or "{}")
             policy = params.get("policy")
             meta = ToolExecMeta()
-            token = CURRENT_TELEMETRY.set(meta)
             decoded_policy = policy_from_json(policy) if isinstance(policy, dict) else None
             if decoded_policy is not None and decoded_policy.strict_isolation:
+                if decoded_policy.workspace_root.resolve() != self.root.resolve():
+                    raise ToolError("POLICY_UNAVAILABLE：严格策略工作区与远端工作区不一致")
                 backend = (
                     self.registry.provider.describe()
                     if self.registry.provider is not None
@@ -81,10 +82,13 @@ class Host:
                     validate_remote_strict_capability(
                         decoded_policy,
                         backend,
-                        peer_policy_version=PROTOCOL_POLICY_VERSION,
+                        peer_policy_version=int(policy.get("policy_version", 1))
+                        if isinstance(policy, dict)
+                        else 1,
                     )
                 except SandboxUnavailable as exc:
                     raise ToolError(str(exc)) from None
+            token = CURRENT_TELEMETRY.set(meta)
             try:
                 output = await self.registry.execute(
                     name,
@@ -219,53 +223,85 @@ class Host:
             files = ["--files", "--hidden", "--glob", "!.git"]
             search = ["-il", "--hidden", "--glob", "!.git", "--max-filesize", "128K", "--"]
             rest = argv[1:]
-            if rest[:len(files)] == files and rest[len(files):] in (
-                [rest[-1]], ["--", rest[-1]]
-            ):
+            if rest[: len(files)] == files and rest[len(files) :] in ([rest[-1]], ["--", rest[-1]]):
                 return ["rg", "--no-config", *files, "--", str(self._inside(rest[-1]))]
-            if rest[:len(search)] == search and len(rest) == len(search) + 2:
+            if rest[: len(search)] == search and len(rest) == len(search) + 2:
                 return ["rg", "--no-config", *search, rest[-2], str(self._inside(rest[-1]))]
         if argv[0] == "git":
             rest = argv[1:]
             prefix = ["--literal-pathspecs", "-c", "core.fsmonitor=false"]
-            if rest[:len(prefix)] == prefix:
-                rest = rest[len(prefix):]
+            if rest[: len(prefix)] == prefix:
+                rest = rest[len(prefix) :]
             if not rest:
                 raise ValueError("不允许空 Git 操作")
             sub, *args = rest
             opts, sep, paths = args, False, []
             if "--" in args:
                 index = args.index("--")
-                opts, sep, paths = args[:index], True, args[index+1:]
+                opts, sep, paths = args[:index], True, args[index + 1 :]
             for path in paths:
                 self._inside(path)
             allowed = {
-                "status": {"--porcelain", "--porcelain=v2", "--branch",
-                           "--untracked-files=no", "-uall", "-z"},
-                "diff": {"--relative", "--no-renames", "--no-ext-diff", "--no-textconv",
-                         "--no-color", "--cached", "--name-status", "-z"},
+                "status": {
+                    "--porcelain",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--untracked-files=no",
+                    "-uall",
+                    "-z",
+                },
+                "diff": {
+                    "--relative",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--cached",
+                    "--name-status",
+                    "-z",
+                },
                 "ls-files": {"--others", "--exclude-standard", "-z"},
                 "show": {"--no-color", "--no-ext-diff", "--no-textconv", "--stat", "--patch"},
-                "log": {"--graph", "--all", "--decorate=short", "--decorate=full", "--no-color",
-                        "--topo-order", "--branches", "--remotes", "--tags", "HEAD",
-                        "--decorate-refs=HEAD", "--decorate-refs=refs/",
-                        "--decorate-refs-exclude=refs/heads/xsgent/*",
-                        "--decorate-refs-exclude=refs/heads/worktree-agent-*",
-                        "--exclude=xsgent/*", "--exclude=worktree-agent-*"},
+                "log": {
+                    "--graph",
+                    "--all",
+                    "--decorate=short",
+                    "--decorate=full",
+                    "--no-color",
+                    "--topo-order",
+                    "--branches",
+                    "--remotes",
+                    "--tags",
+                    "HEAD",
+                    "--decorate-refs=HEAD",
+                    "--decorate-refs=refs/",
+                    "--decorate-refs-exclude=refs/heads/xsgent/*",
+                    "--decorate-refs-exclude=refs/heads/worktree-agent-*",
+                    "--exclude=xsgent/*",
+                    "--exclude=worktree-agent-*",
+                },
             }
             valid = sub in allowed and all(
                 arg in allowed[sub]
                 or (sub == "show" and re.fullmatch(r"[0-9a-fA-F]{7,64}", arg))
-                or (sub == "log" and (
-                    arg.startswith("--format=") or re.fullmatch(r"-n[0-9]{1,5}", arg)
-                ))
+                or (
+                    sub == "log"
+                    and (arg.startswith("--format=") or re.fullmatch(r"-n[0-9]{1,5}", arg))
+                )
                 for arg in opts
             )
             # diff/show may invoke configured external diff helpers unless explicitly disabled.
             if valid:
                 safe = ["--no-ext-diff", "--no-textconv"] if sub in {"diff", "show", "log"} else []
-                return ["git", *prefix, "--no-pager", sub, *safe, *opts,
-                        *(["--", *paths] if sep else [])]
+                return [
+                    "git",
+                    *prefix,
+                    "--no-pager",
+                    sub,
+                    *safe,
+                    *opts,
+                    *(["--", *paths] if sep else []),
+                ]
         raise ValueError("不允许的只读辅助命令")
 
     async def _exec(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -289,7 +325,9 @@ class Host:
         )
         try:
             stdout, _, truncated = await read_process_streams_bounded(
-                process, timeout=timeout, max_bytes=limit,
+                process,
+                timeout=timeout,
+                max_bytes=limit,
                 hard_limit_bytes=MAX_AUX_OUTPUT_BYTES + 65536,
             )
         except BaseException:

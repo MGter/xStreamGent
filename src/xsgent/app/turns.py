@@ -343,6 +343,12 @@ def permission_limits_text(state: PermissionState, provider: SandboxProvider | N
     backend: SandboxBackend | None = provider.describe() if provider is not None else None
     backend_name = backend.name if backend is not None else ""
     parts: list[str] = []
+    if state.strict_isolation:
+        return (
+            "严格隔离：只运行已验证能力的沙箱与工具；网络策略="
+            + state.network_mode
+            + "；不支持的操作拒绝执行，禁止自动退回兼容模式。"
+        )
     if state.preset_name == "auto":
         parts.append(
             "实验性 auto 预设：非只读工具由 LLM 评审（low 放行 / medium 审批 / high 拒绝，"
@@ -758,9 +764,7 @@ async def run_agent_turn_unlocked(
                     update={"model": child_model, "reasoning_effort": child_effort}
                 )
             ),
-            effort_resolver=lambda m, e: model_catalog.resolve_effective_effort(
-                settings, m, e
-            ),
+            effort_resolver=lambda m, e: model_catalog.resolve_effective_effort(settings, m, e),
             live_effort_getter=lambda live_session: model_catalog.resolve_effective_effort(
                 settings, model, effective_effort(settings, live_session)
             ),
@@ -1685,6 +1689,12 @@ async def handle_slash_command(
             if not settings.auto_review.enabled and "auto" in PRESETS:
                 preset_line += "（auto 需先启用 [auto_review] enabled = true）"
             renderer.info(preset_line)
+            renderer.info(
+                "隔离："
+                + ("strict" if state.strict_isolation else "兼容写隔离（不保证禁网/读隔离）")
+                + f"；网络策略：{state.network_mode}"
+                + "；/permission strict-on|strict-off|network-allow|network-deny"
+            )
             if session.approval_rules:
                 rules = "\n".join(
                     f"  {index}. {rule}" for index, rule in enumerate(session.approval_rules, 1)

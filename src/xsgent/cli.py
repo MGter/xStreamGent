@@ -378,9 +378,7 @@ def _idle_hint_text(settings: Settings, session: Session) -> str:
     )
 
 
-def _apply_permission_option(
-    session: Session, permission: str | None, settings: Settings
-) -> None:
+def _apply_permission_option(session: Session, permission: str | None, settings: Settings) -> None:
     """显式传入 --permission 时切换会话权限；未传时沿用会话已保存的状态。"""
     if permission is None:
         return
@@ -994,7 +992,7 @@ def _common_options(func: Any) -> Any:
     )(func)
     func = click.option(
         "--permission",
-        type=click.Choice(list(PRESETS)),
+        type=click.Choice([*PRESETS, "strict-on", "strict-off", "network-allow", "network-deny"]),
         default=None,
         help=(
             "权限预设：read-only 只读（命令在沙箱中执行但写入被拒）；"
@@ -1343,9 +1341,7 @@ def run(
     usage_before = session.usage
     started = time.monotonic()
 
-    def emit_json(
-        result: str | None, error: str | None, *, stop_reason: str = "completed"
-    ) -> None:
+    def emit_json(result: str | None, error: str | None, *, stop_reason: str = "completed") -> None:
         """json 模式：把本次运行结果写成一个 JSON 对象到 stdout。"""
         used = session.usage
         delta = TokenUsage(

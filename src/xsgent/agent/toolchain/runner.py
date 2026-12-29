@@ -21,6 +21,7 @@ from xsgent.agent.sandbox_linux import (
     ConfinedFailure,
     SandboxUnavailable,
     classify_failure,
+    require_strict_capabilities,
 )
 from xsgent.agent.tools import ToolContext, read_process_streams_bounded, restore_windows_labels
 from xsgent.winconsole import hidden_window_kwargs
@@ -86,9 +87,7 @@ def _decode(data: bytes | None) -> str:
     """把子进程输出解码成文本；委托 process_runtime 统一处理。"""
     from xsgent.agent.process_runtime import decode_process_output
 
-    return decode_process_output(
-        data, is_windows=IS_WINDOWS, oem_encoding_fn=_windows_oem_encoding
-    )
+    return decode_process_output(data, is_windows=IS_WINDOWS, oem_encoding_fn=_windows_oem_encoding)
 
 
 async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
@@ -111,6 +110,14 @@ class SandboxedRunner:
             raw.missing = True
             raw.error = "执行参数为空"
             return raw
+        if policy.strict_isolation:
+            try:
+                backend = context.provider.describe() if context.provider is not None else None
+                require_strict_capabilities(policy, backend)
+            except SandboxUnavailable as exc:
+                raw.denied = True
+                raw.error = str(exc)
+                return raw
         if policy.mode is not SandboxMode.DANGER_FULL_ACCESS:
             provider = context.provider
             if provider is None:
@@ -128,7 +135,7 @@ class SandboxedRunner:
                 return raw
             exec_argv = list(confined.argv)
 
-        from xsgent.agent.process_environment import build_target_env
+        from xsgent.agent.process_environment import build_launcher_env, build_target_env
 
         env_result = build_target_env(
             profile="toolchain",
@@ -142,7 +149,9 @@ class SandboxedRunner:
             "stdin": asyncio.subprocess.DEVNULL,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
-            "env": env_result.env,
+            "env": build_launcher_env()
+            if policy.strict_isolation and not IS_WINDOWS
+            else env_result.env,
             **_spawn_options(),
         }
         try:

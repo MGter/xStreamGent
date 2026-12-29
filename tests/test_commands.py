@@ -580,7 +580,14 @@ def test_candidates_other_commands_and_missing_context(tmp_path: Path) -> None:
     assert "local" in candidates("/ssh ")
 
     # ctx=None 时各补全函数安全降级，不崩溃
-    assert candidates("/permission ") == [*PRESETS, "forget"]
+    assert candidates("/permission ") == [
+        *PRESETS,
+        "forget",
+        "strict-on",
+        "strict-off",
+        "network-allow",
+        "network-deny",
+    ]
     assert candidates("/permission forget ") == ["all"]
     assert candidates("/mcp ") == ["restart"]
     assert candidates("/jobs ") == ["kill"]

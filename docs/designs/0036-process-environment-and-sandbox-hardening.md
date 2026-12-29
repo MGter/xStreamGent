@@ -254,3 +254,11 @@ remote/protocol.py 的 policy_to_json / policy_from_json 和 backend_to_json 是
 5. [OpenAI Shell 安全建议](https://developers.openai.com/api/docs/guides/tools-shell)：控制不可信网络内容与出网范围，凭据与执行面分离。此资料的托管环境机制不是本地 CLI 的现成能力。
 
 **最终安全验收条件：** S1 所有模型可触发路径不默认继承宿主认证环境；S2 严格配置有真实读取、网络、IPC、写入与进程正反例；S4 不存在旧远端协议或外部工具的无声放行；S3 在真实 Darwin 上具体维度可核验、不能满足则诚实拒绝。日志/审计资料没有额外暴露凭据，不将 Windows/Linux 旧写隔离 full 或普通 CI 绿灯当新多维安全保证。安全风险未真正关闭的项目应在 0036 后续复审标出 failed/unknown/not_run，而不是打勾。
+
+## 实施补记：严格隔离的接入与验收范围（2026-12-29）
+
+- 兼容写隔离仍是现有会话的默认值，不能称为禁网或敏感文件保密。明确执行 `/permission strict-on`（CLI 新会话可用 `--permission strict-on`）启用严格执行；新开启严格模式时网络默认拒绝，`/permission network-allow` 是用户明确放行整条网络轴（不是域名级代理）。`/permission network-deny` 收回，`/permission strict-off` 返回兼容语义。切换普通读写预设不取消严格轴，严格模式下禁止跳过沙箱。会话日志原子保存严格/网络两轴，旧日志继续沿用兼容默认值。
+- 严格命令由实际 profile 的合成文件、只读写入失败、环境金丝雀、网络/IPC/PID namespace 与宿主本地监听器测试共同判定；缺失任一必需维度，实际本地执行与远端 RPC 都明确拒绝。能力字段是当前宿主的探测证据，不是对任意未来挂载、内核或进程行为的形式证明。
+- 工作区、额外读写根及会话临时目录需经过规范路径与敏感目录双向重叠检查；角色临时目录移出控制面会话目录。系统挂载减少了整体 /etc 的暴露。模型执行面未接入严格约束的扩展、宿主 worktree 操作和 hook 暂停/拒绝，不能以兼容写隔离静默代替。严格状态仅约束新的执行，不追溯已启动的用户终端和旧后台任务。
+- Windows 受限令牌、Landlock 写约束与实验性 macOS Seatbelt 仍不足以支持全维度严格请求；不自动放宽权限。原生 bwrap 测试对环境不支持的 namespace 先验证 fail-closed，再明确 skip，禁止将 skip 写作原生通过。
+- 后续仍需原生环境持续验证，包括挂载中的宿主 Unix socket、硬链接和路径身份/TOCTOU、后台进程完整生命周期及 macOS/Windows 的原生严格后端。当前网络放行不具备域名审批代理；不要将本轮的严格 profile 作为所有宿主资源和所有控制面操作的通用隔离承诺。

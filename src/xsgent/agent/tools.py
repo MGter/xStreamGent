@@ -47,6 +47,8 @@ from xsgent.agent.sandbox_linux import (  # 沙箱策略、provider 与失败分
     SandboxUnavailable,
     classify_failure,
     path_has_junction,
+    require_strict_capabilities,
+    validate_strict_mount_root,
     validated_additional_writable_roots,
     validated_granted_writable_roots,
 )
@@ -354,6 +356,11 @@ class ToolContext:
             except OSError as exc:
                 raise ToolError(f"无法检查目录联接：{raw_path}") from exc
         resolved = candidate.resolve()  # 规范化路径：处理 ..、符号链接等
+        if self.effective_policy.strict_isolation:
+            try:
+                validate_strict_mount_root(resolved, label="文件工具路径")
+            except SandboxUnavailable as exc:
+                raise ToolError(str(exc)) from exc
         if not self.confine:
             return resolved
 
@@ -385,8 +392,12 @@ class ToolContext:
         if not for_write and self.readonly_roots:
             for raw_root in self.readonly_roots:
                 root = Path(os.path.abspath(raw_root))
-                if (root.is_symlink() or path_has_junction(root)
-                        or not root.exists() or not root.is_dir()):
+                if (
+                    root.is_symlink()
+                    or path_has_junction(root)
+                    or not root.exists()
+                    or not root.is_dir()
+                ):
                     continue
                 allowed.append(root.resolve())
         if not any(resolved.is_relative_to(root) for root in allowed):
@@ -643,9 +654,7 @@ async def read_process_streams_bounded(
 
     await asyncio.wait_for(_collect(), timeout=timeout)
     if killed_for_flood:
-        note = (
-            f"\n[输出超过上限 {hard_limit_bytes:,} 字节，进程已终止以保护内存]\n"
-        ).encode()
+        note = (f"\n[输出超过上限 {hard_limit_bytes:,} 字节，进程已终止以保护内存]\n").encode()
         stderr_buf.extend(note)
     return bytes(stdout_buf), bytes(stderr_buf), truncated
 
@@ -664,9 +673,7 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
     if not stat.S_ISREG(st_pre.st_mode):
         raise ToolError(f"目标不是普通文件（拒绝读取管道/设备/套接字等特殊文件）：{args.path}")
     budget_mode = context.read_budget_mode
-    existing = (
-        context.files.lookup(path, root=context.root) if context.files is not None else None
-    )
+    existing = context.files.lookup(path, root=context.root) if context.files is not None else None
     try:
         before_version = FileStateTracker._version(path)
         before = before_version[:2]
@@ -722,13 +729,9 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
         partial = bool(truncated or range_start > 1 or end < total)
         next_line = end + 1 if end < total else None
         page_ref = f"offset={end + 1}" if end < total else None
-        read_kind = (
-            "range" if args.offset > 1 or args.limit != DEFAULT_READ_LIMIT else "full"
-        )
+        read_kind = "range" if args.offset > 1 or args.limit != DEFAULT_READ_LIMIT else "full"
     elif budget_mode == "enforce":
-        show_outline = (
-            args.offset == 1 and args.column == 1 and args.limit == DEFAULT_READ_LIMIT
-        )
+        show_outline = args.offset == 1 and args.column == 1 and args.limit == DEFAULT_READ_LIMIT
         if show_outline:
             outline = outline_for(path, text)
         soft_budget = READ_BUDGET_SOFT_CHARS - (len(outline) + 2 if outline else 0)
@@ -752,9 +755,7 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
         page_ref = page.continuation_ref
         soft_limited = page.soft_limited
         truncated = page.truncated
-        result = (
-            outline + "\n---\n" + page.text if (outline and page.truncated) else page.text
-        )
+        result = outline + "\n---\n" + page.text if (outline and page.truncated) else page.text
         if next_col is not None and next_col > 1:
             read_kind = "column"
         elif args.offset > 1 or args.column > 1 or args.limit != DEFAULT_READ_LIMIT:
@@ -818,8 +819,11 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
             "total_lines": total,
             # legacy/observe 会截断长行；enforce 会给出列续读。均不得宣称整行完整。
             "complete_lines": (
-                not stale_read and args.column == 1 and next_col is None
-                and "…[本行共 " not in result and "...[输出过长，已截断" not in result
+                not stale_read
+                and args.column == 1
+                and next_col is None
+                and "…[本行共 " not in result
+                and "...[输出过长，已截断" not in result
             ),
             "delivered_chars": len(result),
             "sent_tokens_est": estimate_tokens(result),
@@ -991,9 +995,7 @@ def _atomic_write_bytes(
                     if not path.is_file() or FileStateTracker._version(path) != expected_version:
                         if context.telemetry is not None:
                             context.telemetry.pre_mutation_failure = True
-                        raise ToolError(
-                            f"{raw_path} 在提交前被修改过，请重新 read_file。"
-                        ) from exc
+                        raise ToolError(f"{raw_path} 在提交前被修改过，请重新 read_file。") from exc
     except ToolError:
         raise
     except OSError as exc:
@@ -1211,9 +1213,7 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
     """在内存中依次替换，全部成功后写一次并生成最终差异。"""
     multi = isinstance(args, MultiEditArgs)
     policy = context.effective_policy
-    path = _resolve_write_target(
-        context, args.path, "multi_edit" if multi else "edit_file"
-    )
+    path = _resolve_write_target(context, args.path, "multi_edit" if multi else "edit_file")
     if policy.mode is SandboxMode.READ_ONLY and not any(
         path.is_relative_to(root) for root in validated_granted_writable_roots(policy)
     ):
@@ -1318,9 +1318,7 @@ def _decode(data: bytes | None) -> str:
     """把子进程输出解码成文本；委托 process_runtime 统一处理。"""
     from xsgent.agent.process_runtime import decode_process_output
 
-    return decode_process_output(
-        data, is_windows=IS_WINDOWS, oem_encoding_fn=_windows_oem_encoding
-    )
+    return decode_process_output(data, is_windows=IS_WINDOWS, oem_encoding_fn=_windows_oem_encoding)
 
 
 def _combine_output(stdout: str, stderr: str) -> str:
@@ -1442,6 +1440,7 @@ def _is_long_verify_command(command: str) -> bool:
         return False
     if not tokens:
         return False
+
     def _exe_stem(raw: str) -> str:
         name = raw.replace("\\", "/").rsplit("/", 1)[-1]
         low = name.casefold()
@@ -2010,6 +2009,36 @@ class ToolRegistry:
                     telemetry.pre_mutation_failure = True
                 raise ToolError(f"工具 {name} 的参数必须是 JSON 对象")
         effective = policy if policy is not None else self.default_policy()
+        if effective.strict_isolation:
+            try:
+                backend = self.provider.describe() if self.provider is not None else None
+                require_strict_capabilities(effective, backend)
+                # 仅明确审计过的本地文件操作及沙箱命令；未接入隔离的扩展须拒绝。
+                if tool.source != "builtin" or name not in {
+                    "read_file",
+                    "write_file",
+                    "edit_file",
+                    "multi_edit",
+                    "run_command",
+                    "command_output",
+                    "command_kill",
+                    "calculate",
+                }:
+                    raise SandboxUnavailable("POLICY_UNAVAILABLE：该工具尚未接入严格隔离")
+                if self.remote is None:
+                    validate_strict_mount_root(effective.workspace_root, label="工作区")
+                    for root in (
+                        *effective.additional_writable_roots,
+                        *effective.read_only_roots,
+                        *effective.granted_writable_roots,
+                    ):
+                        validate_strict_mount_root(root, label="额外挂载根")
+            except SandboxUnavailable as exc:
+                if telemetry is not None:
+                    telemetry.status = ToolStatus.DENIED
+                    telemetry.reason_code = ReasonCode.SANDBOX_UNAVAILABLE
+                    telemetry.pre_mutation_failure = True
+                raise ToolError(str(exc)) from exc
         effective_telemetry = telemetry if telemetry is not None else _CURRENT_TELEMETRY.get()
         effective_bg_exit = on_bg_job_exit if on_bg_job_exit is not None else _CURRENT_BG_EXIT.get()
         if effective_telemetry is not None:
@@ -2036,7 +2065,8 @@ def register_background_tools(registry: ToolRegistry) -> None:
         from xsgent.agent.freeze import CURRENT_FREEZE_SESSION_ID
 
         sid = (
-            context.session_id or context.effective_policy.session_id
+            context.session_id
+            or context.effective_policy.session_id
             or CURRENT_FREEZE_SESSION_ID.get()
         )
         JOBS.get_owned(job_id, sid, context.root)
@@ -2090,6 +2120,8 @@ def build_default_registry(
     readonly_roots: tuple[Path, ...] = (),
     target_os: str | None = None,
     resolve_root: bool = True,
+    strict_isolation: bool = False,
+    network_mode: Literal["deny", "allow"] = "deny",
 ) -> ToolRegistry:
     """创建带内置工具（读/写/编辑/命令/搜索）的注册表。
 
@@ -2103,6 +2135,8 @@ def build_default_registry(
         additional_roots=additional_roots,
         readonly_roots=readonly_roots,
         resolve_root=resolve_root,
+        strict_isolation=strict_isolation,
+        network_mode=network_mode,
     )
 
     registry.register(
@@ -2234,6 +2268,7 @@ def build_default_registry(
 
         register_web_tools(registry, web_search)
     return registry
+
 
 # 供同层/上层模块复用的公开别名（消除跨模块私有符号导入，对照 0008 R4）
 CURRENT_BG_EXIT = _CURRENT_BG_EXIT

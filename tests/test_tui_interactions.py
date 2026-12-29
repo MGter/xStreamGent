@@ -552,6 +552,10 @@ async def test_tui_tab_cycles_permission_argument_and_ignores_plain_text(
         await pilot.press("tab")
         await pilot.pause()
         assert prompt.value == "/permission forget"
+        for choice in ("strict-on", "strict-off", "network-allow", "network-deny"):
+            await pilot.press("tab")
+            await pilot.pause()
+            assert prompt.value == f"/permission {choice}"
         await pilot.press("tab")
         await pilot.pause()
         assert prompt.value == "/permission read-only"

@@ -79,6 +79,10 @@ class PermissionState:
     network_mode: NetworkMode = "deny"
     strict_isolation: bool = False
 
+    def notice_key(self) -> tuple[str, ...]:
+        base = (self.sandbox.value, self.approval.value)
+        return (*base, "strict", self.network_mode) if self.strict_isolation else base
+
     @property
     def preset_name(self) -> str:
         """由核心权限轴推导预设名；不匹配任何内置预设时返回 ``custom``。"""
@@ -173,7 +177,7 @@ def with_strict_isolation(state: PermissionState, *, enabled: bool) -> Permissio
     return PermissionState(
         sandbox=state.sandbox,
         approval=state.approval,
-        network_mode=state.network_mode,
+        network_mode=state.network_mode if enabled and state.strict_isolation else "deny",
         strict_isolation=bool(enabled),
     )
 
@@ -185,9 +189,7 @@ def effective_child_permission(
     network_cap: NetworkMode | None = None,
 ) -> PermissionState:
     """计算子会话的有效权限状态（受可选沙箱/网络上限约束，绝不静默降级严格隔离）。"""
-    effective_net: NetworkMode = (
-        "deny" if network_cap == "deny" else parent.network_mode
-    )
+    effective_net: NetworkMode = "deny" if network_cap == "deny" else parent.network_mode
     if sandbox_cap is None or not is_wider_mode(parent.sandbox, sandbox_cap):
         if effective_net == parent.network_mode:
             return parent

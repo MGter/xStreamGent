@@ -871,7 +871,14 @@ def test_slash_candidates() -> None:
     """斜杠命令补全只给出当前词位置上的候选。"""
     assert cli._slash_candidates("/perm") == ["/permission"]
     permission = cli._slash_candidates("/permission ")
-    assert set(permission) == {"forget", *cli.PRESETS}
+    assert set(permission) == {
+        "forget",
+        *cli.PRESETS,
+        "strict-on",
+        "strict-off",
+        "network-allow",
+        "network-deny",
+    }
     assert cli._slash_candidates("/permission re") == ["read-only"]
     assert cli._slash_candidates("/permission readonly") == []
     assert cli._slash_candidates("/name ") == ["user", "agent"]
@@ -1045,9 +1052,7 @@ def test_permission_auto_switches_when_enabled(monkeypatch: Any, tmp_path: Path)
     """启用 [auto_review] 后可以切到自动评审预设，并给出实验性提示。"""
     from xsgent.config import AutoReviewConfig
 
-    enabled = _settings().model_copy(
-        update={"auto_review": AutoReviewConfig(enabled=True)}
-    )
+    enabled = _settings().model_copy(update={"auto_review": AutoReviewConfig(enabled=True)})
     monkeypatch.setattr(cli, "load_settings", lambda: enabled)
     lines = iter(["/permission auto", "/permission", "/exit"])
     monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))

@@ -16,6 +16,7 @@ from xsgent.agent.sandbox_linux import (
     SandboxCapabilities,
     SandboxExecutionPolicy,
     SandboxUnavailable,
+    require_strict_capabilities,
 )
 from xsgent.agent.telemetry import CommandMeta, ReasonCode, ToolExecMeta, ToolStatus
 
@@ -72,9 +73,7 @@ def _serialize_policy_path(path: Path, *, posix: bool | None) -> str:
     return str(path)
 
 
-def policy_to_json(
-    policy: SandboxExecutionPolicy, *, posix: bool | None = None
-) -> dict[str, Any]:
+def policy_to_json(policy: SandboxExecutionPolicy, *, posix: bool | None = None) -> dict[str, Any]:
     return {
         "policy_version": PROTOCOL_POLICY_VERSION,
         "mode": policy.mode.value,
@@ -93,7 +92,10 @@ def policy_to_json(
 
 
 def policy_from_json(data: dict[str, Any]) -> SandboxExecutionPolicy:
-    net_raw = str(data.get("network_mode") or "deny")
+    net_raw = data.get("network_mode", "deny")
+    strict = data.get("strict_isolation", False)
+    if net_raw not in ("deny", "allow") or not isinstance(strict, bool):
+        raise SandboxUnavailable("POLICY_UNAVAILABLE：远端隔离策略字段不合法")
     network_mode = "allow" if net_raw == "allow" else "deny"
     return SandboxExecutionPolicy(
         mode=SandboxMode(str(data["mode"])),
@@ -103,11 +105,9 @@ def policy_from_json(data: dict[str, Any]) -> SandboxExecutionPolicy:
         ),
         session_id=data.get("session_id"),
         network_mode=network_mode,  # type: ignore[arg-type]
-        strict_isolation=bool(data.get("strict_isolation", False)),
+        strict_isolation=strict,
         env_profile=str(data.get("env_profile") or "model_exec"),
-        read_only_roots=tuple(
-            Path(str(root)) for root in data.get("read_only_roots") or ()
-        ),
+        read_only_roots=tuple(Path(str(root)) for root in data.get("read_only_roots") or ()),
     )
 
 
@@ -151,18 +151,7 @@ def validate_remote_strict_capability(
             f"（v{peer_policy_version} < v{PROTOCOL_POLICY_VERSION}），"
             "无法验证严格隔离策略"
         )
-    if backend is None or backend.capabilities is None:
-        raise SandboxUnavailable("POLICY_UNAVAILABLE：远端主机未声明多维沙箱能力，拒绝严格模式执行")
-    caps = backend.capabilities
-    if policy.network_mode == "deny" and caps.network != "verified":
-        raise SandboxUnavailable(
-            f"POLICY_UNAVAILABLE：远端沙箱 {backend.name} 网络隔离能力为 "
-            f"{caps.network}，拒绝静默降级"
-        )
-    if caps.fs_read != "verified" and "strict_isolation_supported" not in caps.notes:
-        raise SandboxUnavailable(
-            f"POLICY_UNAVAILABLE：远端沙箱 {backend.name} 读隔离能力为 {caps.fs_read}，拒绝静默降级"
-        )
+    require_strict_capabilities(policy, backend)
 
 
 def tool_meta_to_json(meta: ToolExecMeta) -> dict[str, Any]:
@@ -227,11 +216,7 @@ def apply_tool_meta_from_json(meta: ToolExecMeta, data: dict[str, Any]) -> None:
             command_preview=str(raw_cmd.get("command_preview") or ""),
             command_prefix=str(raw_cmd.get("command_prefix") or ""),
             is_verify=bool(raw_cmd.get("is_verify", False)),
-            exit_code=(
-                int(raw_cmd["exit_code"])
-                if raw_cmd.get("exit_code") is not None
-                else None
-            ),
+            exit_code=(int(raw_cmd["exit_code"]) if raw_cmd.get("exit_code") is not None else None),
             timed_out=bool(raw_cmd.get("timed_out", False)),
             timeout_seconds=(
                 float(raw_cmd["timeout_seconds"])
@@ -246,20 +231,14 @@ def apply_tool_meta_from_json(meta: ToolExecMeta, data: dict[str, Any]) -> None:
             output_compacted=bool(raw_cmd.get("output_compacted", False)),
             output_compacted_chars=int(raw_cmd.get("output_compacted_chars") or 0),
             filter_pack=(
-                str(raw_cmd["filter_pack"])
-                if raw_cmd.get("filter_pack") is not None
-                else None
+                str(raw_cmd["filter_pack"]) if raw_cmd.get("filter_pack") is not None else None
             ),
             filter_fallback_reason=(
                 str(raw_cmd["filter_fallback_reason"])
                 if raw_cmd.get("filter_fallback_reason") is not None
                 else None
             ),
-            spill_ref=(
-                str(raw_cmd["spill_ref"])
-                if raw_cmd.get("spill_ref") is not None
-                else None
-            ),
+            spill_ref=(str(raw_cmd["spill_ref"]) if raw_cmd.get("spill_ref") is not None else None),
             masked_failure=(
                 str(raw_cmd["masked_failure"])
                 if raw_cmd.get("masked_failure") is not None

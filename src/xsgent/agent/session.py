@@ -36,7 +36,7 @@ import tempfile  # 判断 /tmp 等临时工作区
 import threading  # 保护索引与会话缓存并发访问
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field, fields  # 定义数据类
+from dataclasses import dataclass, field, fields, replace  # 定义数据类
 from datetime import UTC, datetime  # 创建时间戳
 from pathlib import Path  # 文件路径
 from typing import TYPE_CHECKING, Any, Literal, cast  # Any=任意类型；cast=类型检查器断言
@@ -57,6 +57,8 @@ from xsgent.agent.permissions import (
     SandboxMode,
     effective_child_permission,
     is_wider_mode,
+    with_network_access,
+    with_strict_isolation,
 )
 from xsgent.agent.storage import (
     SESSION_ID_PATTERN,
@@ -159,6 +161,7 @@ class ExternalChange:
             "todos": "更新了任务清单",
             "sandbox/mode": "改了权限",
             "approval/policy": "改了权限",
+            "permission/isolation": "改了隔离策略",
             "approval/rule": "改了审批记忆",
             "checkpoint": "打了检查点",
             "feedback": "评价了回答",
@@ -275,8 +278,9 @@ def _cache_observed_tokens(event: dict[str, Any]) -> int:
     explicit = _optional_nonneg_int(event.get("cache_observed_prompt_tokens"))
     if explicit is not None:
         return min(prompt, explicit)
-    if (event.get("cache_reported") is True
-            or (_optional_nonneg_int(event.get("cached_tokens")) or 0)):
+    if event.get("cache_reported") is True or (
+        _optional_nonneg_int(event.get("cached_tokens")) or 0
+    ):
         return prompt
     return 0
 
@@ -451,6 +455,9 @@ class Session:
     has_turn_timing: bool = False
     _pending_main_usage_idx: int | None = field(default=None, repr=False, compare=False)
     permission: PermissionState = field(default_factory=PermissionState)  # 当前有效权限状态
+    _strict_tmp: tempfile.TemporaryDirectory[str] | None = field(
+        default=None, repr=False, compare=False
+    )
     goal: GoalState | None = None  # 当前长任务目标（/goal），没有时为 None
     todos: list[TodoItem] = field(default_factory=list)  # 任务清单（todo_write）
     # 审批记忆：“本会话始终允许”的规则（工具 / 命令前缀 / 升权目标），见 approval_rule_for
@@ -472,7 +479,7 @@ class Session:
         default=None, repr=False, compare=False
     )
     permission_prompt_snapshot: str | None = field(default=None, repr=False)
-    notified_permission: tuple[str, str] | None = field(default=None, repr=False)
+    notified_permission: tuple[str, ...] | None = field(default=None, repr=False)
     # 效率统计（/stats，见 agent/stats.py）：只在内存，随进程结束
     stats: Any = field(default=None, repr=False, compare=False)
     # 最近一次 /swarm 或分支引擎的运行时，供 /swarm board 与 /branch 查看；只在内存
@@ -569,7 +576,7 @@ class Session:
             return None
         fresh = self.store.load(self.id)
         for item in fields(self):
-            if item.name in _RUNTIME_ONLY_FIELDS:
+            if item.name in _RUNTIME_ONLY_FIELDS or item.name == "_strict_tmp":
                 continue
             setattr(self, item.name, getattr(fresh, item.name))
         return change
@@ -673,13 +680,18 @@ class Session:
 
     def record_permission_notified(self, state: PermissionState) -> None:
         """记录已向模型通报过的权限状态（避免跨轮重复追加权限变更通知）。"""
-        key = (state.sandbox.value, state.approval.value)
+        key = state.notice_key()
         if self.notified_permission == key:
             return
         self.notified_permission = key
         self.record_telemetry(
             "session/permission_notified",
-            {"sandbox": key[0], "approval": key[1]},
+            {
+                "sandbox": key[0],
+                "approval": key[1],
+                "strict": state.strict_isolation,
+                "network": state.network_mode,
+            },
         )
 
     def clear_prompt_snapshots(self, *, reason: str = "manual") -> None:
@@ -797,6 +809,11 @@ class Session:
 
     def private_tmp_dir(self, *, create: bool = True) -> Path | None:
         """返回本会话私有临时目录 `<sessions_dir>/<id>/tmp`（权限 0700，设计 0025）。"""
+        if self.permission.strict_isolation:
+            # 不把控制面会话目录挂入严格沙箱。临时目录生命周期归属当前会话对象。
+            if self._strict_tmp is None and create:
+                self._strict_tmp = tempfile.TemporaryDirectory(prefix="xsgent-role-")
+            return Path(self._strict_tmp.name) if self._strict_tmp is not None else None
         if self.path is None:
             return None
         tmp_dir = self.path.with_suffix("") / "tmp"
@@ -1094,6 +1111,8 @@ class Session:
         所以即使两条写入之间崩溃，文件里的有效状态也已经是完整的新轴。
         """
         current = self.permission
+        if new_state.strict_isolation and new_state.sandbox is SandboxMode.DANGER_FULL_ACCESS:
+            raise ValueError("严格隔离不能与 danger-full-access 共存；请先显式关闭严格隔离")
         if new_state == current:
             return False
 
@@ -1108,6 +1127,18 @@ class Session:
                 {
                     "type": "approval/policy",
                     "policy": new_state.approval.value,
+                    "at": timestamp,
+                }
+            )
+        if (new_state.strict_isolation, new_state.network_mode) != (
+            current.strict_isolation,
+            current.network_mode,
+        ):
+            events.append(
+                {
+                    "type": "permission/isolation",
+                    "strict": new_state.strict_isolation,
+                    "network": new_state.network_mode,
                     "at": timestamp,
                 }
             )
@@ -1160,7 +1191,16 @@ class Session:
 
         默认（``propagate=True``）在状态实际变化时同步传播给内存中已有的后代子会话。
         """
-        changed = self.set_permission_state(PermissionState.from_preset(preset_name))
+        if preset_name in ("strict-on", "strict-off"):
+            target = with_strict_isolation(self.permission, enabled=preset_name == "strict-on")
+        elif preset_name in ("network-allow", "network-deny"):
+            if not self.permission.strict_isolation:
+                raise ValueError("请先执行 /permission strict-on；兼容模式不提供网络隔离保证")
+            target = with_network_access(self.permission, allow=preset_name == "network-allow")
+        else:
+            preset = PermissionState.from_preset(preset_name)
+            target = replace(self.permission, sandbox=preset.sandbox, approval=preset.approval)
+        changed = self.set_permission_state(target)
         if changed and propagate:
             self.propagate_permission_to_children()
         return changed
@@ -1685,7 +1725,7 @@ class _ReplayState:
     notified_persona_hash: str | None = None
     notified_persona_text: str | None = None
     permission_prompt_snapshot: str | None = None
-    notified_permission: tuple[str, str] | None = None
+    notified_permission: tuple[str, ...] | None = None
     has_run: bool = False
     last_run_at: float | None = None
     line_count: int = 0
@@ -1872,11 +1912,19 @@ class _ReplayState:
                     self.permission_prompt_snapshot = note
                 sandbox, approval = event.get("sandbox"), event.get("approval")
                 if isinstance(sandbox, str) and isinstance(approval, str):
-                    self.notified_permission = (sandbox, approval)
+                    self.notified_permission = (
+                        (sandbox, approval, "strict", str(event.get("network", "deny")))
+                        if event.get("strict") is True
+                        else (sandbox, approval)
+                    )
             elif kind == "session/permission_notified":
                 sandbox, approval = event.get("sandbox"), event.get("approval")
                 if isinstance(sandbox, str) and isinstance(approval, str):
-                    self.notified_permission = (sandbox, approval)
+                    self.notified_permission = (
+                        (sandbox, approval, "strict", str(event.get("network", "deny")))
+                        if event.get("strict") is True
+                        else (sandbox, approval)
+                    )
             elif kind == "session/prompt_snapshots_cleared":
                 self._reset_prompt_snapshots()
             elif kind == "compaction":
@@ -1964,9 +2012,7 @@ class _ReplayState:
                     raise SessionError(
                         f"会话文件损坏：{path} 第 {line_no} 行沙箱模式不合法"
                     ) from exc
-                self.permission = PermissionState(
-                    sandbox=sandbox, approval=self.permission.approval
-                )
+                self.permission = replace(self.permission, sandbox=sandbox)
             elif kind == "approval/policy":
                 try:
                     policy = ApprovalPolicy(event.get("policy"))
@@ -1974,7 +2020,17 @@ class _ReplayState:
                     raise SessionError(
                         f"会话文件损坏：{path} 第 {line_no} 行审批策略不合法"
                     ) from exc
-                self.permission = PermissionState(sandbox=self.permission.sandbox, approval=policy)
+                self.permission = replace(self.permission, approval=policy)
+            elif kind == "permission/isolation":
+                strict = event.get("strict")
+                network = event.get("network")
+                if not isinstance(strict, bool) or network not in ("deny", "allow"):
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行隔离策略不合法")
+                self.permission = replace(
+                    self.permission,
+                    strict_isolation=strict,
+                    network_mode=cast(Literal["deny", "allow"], network),
+                )
             elif kind == "permission/preset":
                 preset_name = event.get("preset")
                 if not isinstance(preset_name, str):

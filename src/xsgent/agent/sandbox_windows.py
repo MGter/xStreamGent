@@ -63,6 +63,8 @@ class WindowsRestrictedTokenProvider:
 
     def confine(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv:
         if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
+            if policy.strict_isolation:
+                raise SandboxUnavailable("POLICY_UNAVAILABLE：严格隔离不能跳过沙箱")
             return ConfinedArgv(list(argv), "none", (), ())
         if policy.strict_isolation:
             raise SandboxUnavailable(

@@ -1005,13 +1005,19 @@ def _session_permission_prompt(
         shell=shell,
     )
     if persist:
-        key = (session.permission.sandbox.value, session.permission.approval.value)
+        key = session.permission.notice_key()
         session.permission_prompt_snapshot = note
         session.notified_permission = key
         # 原子写入冻结基线与已通报权限，避免两条事件之间崩溃产生伪权限变更通知
         session.record_telemetry(
             "session/permission_snapshot",
-            {"sandbox": key[0], "approval": key[1], "note": note},
+            {
+                "sandbox": key[0],
+                "approval": key[1],
+                "note": note,
+                "strict": session.permission.strict_isolation,
+                "network": session.permission.network_mode,
+            },
         )
     return note
 
@@ -3028,7 +3034,7 @@ class Agent:
         )
         _log.debug("回合输入全文 session=%s：%s", session.id, question)
         cp_before = len(session.checkpoints)
-        if self._checkpoints and session.depth == 0:
+        if self._checkpoints and session.depth == 0 and not session.permission.strict_isolation:
             cp_started = time.monotonic()
             await self._checkpoint(session, question)
             acc.add_harness("checkpoint", ms_since(cp_started))
@@ -3290,7 +3296,7 @@ class Agent:
         prompt = question
         self._last_status = None
         self._last_activity = None
-        hooks = self._features.hooks
+        hooks = None if session.permission.strict_isolation else self._features.hooks
         if hooks is not None:
             decision = await hooks.user_prompt(session.id, question)
             hook_ms = self._record_hook_records(session, decision.records)
@@ -3772,7 +3778,7 @@ class Agent:
     def _sync_permission_notice(self, session: Session) -> None:
         """权限相对上次通报值变化时，在对话末尾幂等追加完整权限变更通知。"""
         current = session.permission
-        key = (current.sandbox.value, current.approval.value)
+        key = current.notice_key()
         if session.notified_permission is None or session.notified_permission == key:
             return
         available_tools = _available_tools_for(session, self._registry)
@@ -3842,9 +3848,12 @@ class Agent:
         """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
         self._emit_status(StatusPhase.THINKING, "")
         self._emit_activity(StatusActivity.THINKING, "")
-        system_prompt, tools, can_delegate, expert_note = (
-            await self._prepare_round_prompt_and_tools(session)
-        )
+        (
+            system_prompt,
+            tools,
+            can_delegate,
+            expert_note,
+        ) = await self._prepare_round_prompt_and_tools(session)
         notified_trim = False  # 上下文裁剪提示只打印一次
         notified_vision_drop = False  # 不支持识图时的图片降级提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
@@ -5581,7 +5590,7 @@ class Agent:
         started = time.monotonic()
         _log.info("工具开始 session=%s %s 参数%d字节", session.id, call.name, len(call.arguments))
         _log.debug("工具参数 %s：%s", call.name, call.arguments)
-        hooks = self._features.hooks
+        hooks = None if session.permission.strict_isolation else self._features.hooks
         meta = ToolExecMeta()
         pending_disc = self._pending_discovery.pop(call.id, None)
         if pending_disc is not None:
@@ -6028,6 +6037,12 @@ class Agent:
 
         try:
             escalation = parse_escalation(call.name, call.arguments, mode)
+            if (
+                permission.strict_isolation
+                and escalation is not None
+                and escalation.target is SandboxMode.DANGER_FULL_ACCESS
+            ):
+                raise EscalationError("严格隔离不能升权至 danger-full-access")
             write_grant = parse_write_grant(
                 call.name,
                 call.arguments,
@@ -6397,6 +6412,8 @@ class Agent:
                 )
                 if args.worktree_id:
                     isolation = "worktree"
+                if session.permission.strict_isolation and isolation == "worktree":
+                    return "错误：POLICY_UNAVAILABLE：严格隔离暂不支持未隔离的 worktree 创建"
                 if mode is SandboxMode.READ_ONLY and isolation == "worktree":
                     if meta is not None:
                         meta.status = ToolStatus.DENIED
@@ -6617,6 +6634,8 @@ class Agent:
 
     async def _run_worktree_tool(self, call: ToolCall, session: Session) -> str:
         """执行 worktree_list / status / diff / apply / rm 正交小工具。"""
+        if session.permission.strict_isolation:
+            return "错误：POLICY_UNAVAILABLE：严格隔离暂不支持宿主 worktree 操作"
         raw = call.arguments or "{}"
         mode = session.permission.sandbox
         try:

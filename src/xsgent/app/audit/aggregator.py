@@ -145,11 +145,15 @@ def _aggregate_approvals_and_security(
             approvals.append(entry)
             if ask.get("requested_mode"):
                 escalations.append(entry)
-        elif t in ("sandbox/mode", "approval/policy", "permission/preset"):
+        elif t in ("sandbox/mode", "approval/policy", "permission/preset", "permission/isolation"):
             perm_changes.append(
                 {
                     "type": t,
-                    "value": ev.get("mode") or ev.get("policy") or ev.get("preset"),
+                    "value": (
+                        {"strict": ev.get("strict"), "network": ev.get("network")}
+                        if t == "permission/isolation"
+                        else ev.get("mode") or ev.get("policy") or ev.get("preset")
+                    ),
                     "at": ev.get("at"),
                 }
             )
@@ -334,16 +338,12 @@ def _aggregate_user_friction(
         )
         label_counts[str(result["label"])] += 1
     total_interjections = len(interjection_bodies)
-    classified_count = sum(
-        count for label, count in label_counts.items() if label != "unknown"
-    )
+    classified_count = sum(count for label, count in label_counts.items() if label != "unknown")
     interjection_classification = {
         "definition_version": "r18-interjection-v1",
         "counts": {label: int(label_counts.get(label, 0)) for label in INTERJECTION_LABELS},
         "coverage": (
-            round(classified_count / total_interjections, 4)
-            if total_interjections
-            else None
+            round(classified_count / total_interjections, 4) if total_interjections else None
         ),
         "scope": "explicit_interjections_only",
     }
@@ -380,10 +380,14 @@ def _aggregate_user_friction(
                 if isinstance(lm, str) and lm and lm != "unknown":
                     last_model_seen = lm
             st = str(ev.get("status") or "ok")
-            last_op_was_bad = (
-                st in ("failed", "timeout", "error", "denied", "blocked", "cancelled")
-                or bool(ev.get("error_kind"))
-            )
+            last_op_was_bad = st in (
+                "failed",
+                "timeout",
+                "error",
+                "denied",
+                "blocked",
+                "cancelled",
+            ) or bool(ev.get("error_kind"))
         elif et == "session/model":
             new_m = ev.get("model")
             if (
