@@ -118,7 +118,11 @@ def test_p1_5_native_linux_bwrap_rw_net_ipc_and_lifecycle(tmp_path: Path) -> Non
     outside = tmp_path / "secret.txt"
     outside.write_text("top-secret", encoding="utf-8")
 
-    from xsgent.agent.sandbox_linux import SandboxUnavailable, _probe_bwrap_flags
+    from xsgent.agent.sandbox_linux import (
+        SandboxUnavailable,
+        _probe_bwrap_flags,
+        _resolve_active_toolchain_ro_roots,
+    )
 
     details: list[str] = []
     caps = probe_bwrap_capabilities(diagnostic=details.append)
@@ -136,7 +140,13 @@ def test_p1_5_native_linux_bwrap_rw_net_ipc_and_lifecycle(tmp_path: Path) -> Non
             provider.confine(["true"], policy)
         pytest.skip("宿主机不允许创建网络/IPC namespace；已验证 fail-closed")
     # native namespace available: do not skip implementation failure.
-    assert caps.fs_read == caps.fs_write == caps.network == caps.ipc == "verified", (caps, details)
+    assert caps.fs_read == caps.fs_write == caps.network == caps.ipc == "verified", (
+        caps,
+        details,
+        sys.executable,
+        str(Path(sys.executable).resolve()),
+        _resolve_active_toolchain_ro_roots(),
+    )
     confined = provider.confine(
         [
             sys.executable,

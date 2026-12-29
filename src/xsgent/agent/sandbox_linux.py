@@ -379,17 +379,28 @@ _BWRAP_RUNNER_FAILURE = RunnerFailureRule(fatal_signatures=("bwrap: ",))
 def _resolve_active_toolchain_ro_roots() -> list[Path]:
     """解析当前激活解释器/虚拟环境 realpath 所在只读根（仅挂工具目录，绝不挂整个 $HOME）。"""
     home = Path.home().resolve()
-    candidates = [
-        Path(sys.executable).resolve().parent.parent,
-        Path(sys.prefix).resolve(),
-        Path(sys.base_prefix).resolve(),
-    ]
+    # 保留词法路径和真实路径：uv 的 venv Python 可能经过多级链接/目录别名。
+    # 仅挂最终 realpath 会令 sandbox 内仍指向旧别名的解释器无法启动。
+    executable = Path(os.path.abspath(sys.executable))
+    candidates = [Path(sys.prefix), Path(sys.base_prefix), executable.resolve().parent.parent]
+    visited: set[Path] = set()
+    current = executable
+    while current not in visited:
+        visited.add(current)
+        candidates.append(current.parent.parent)
+        if not current.is_symlink():
+            break
+        current = Path(os.path.abspath(current.parent / os.readlink(current)))
     roots: list[Path] = []
     seen: set[Path] = set()
-    for cand in candidates:
+    for raw in candidates:
+        cand = Path(os.path.abspath(raw))
         if not cand.exists() or cand in seen:
             continue
-        if is_sensitive_or_broad_mount_root(cand, home_dir=home) is not None:
+        if (
+            is_sensitive_or_broad_mount_root(cand, home_dir=home) is not None
+            or is_sensitive_or_broad_mount_root(cand.resolve(), home_dir=home) is not None
+        ):
             continue
         seen.add(cand)
         roots.append(cand)
