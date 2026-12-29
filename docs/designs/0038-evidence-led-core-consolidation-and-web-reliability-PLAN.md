@@ -226,3 +226,5 @@ E2E 原有测试错误访问 GET /login（实际只有 POST），且定位不存
 本地评审验证：强制 E2E 使用真实 Playwright 1.52.0 + Chromium（非 skip）1 passed；node --test 10 passed，最终定向 Python 49 passed。本批全量首次回归 2763 passed / 16 skipped / 10 failed（9 项既有 IPC/测试环境 Git 祖先限制，1 项 0.4s 分支阈值测试在并行负载中失败，最终定向复测 observe/enforce 均通过）。后续少量补充回归包含在最终定向结果，不用首次全量结果冒充最终版本官方 CI。
 
 下一步优先进入 A2 回合事务和 A3 分支生命周期，在 W1 基础补 W2；E1-preflight（累计预算/原子 checkpoint/实际被测 SHA）可以独立实现，获得费用授权后再跑真实配对。保留现有安全门禁和原始基线，不以 A1 工厂接线或 W1 单测数宣称核心/前端完整治理结束。
+
+CI 首次复验发现 ubuntu-latest 已变为 26.04，Playwright 1.52.0 不支持其系统依赖安装；将独立 web-e2e runner 固定为 ubuntu-24.04（与固定浏览器版本匹配），不降级测试、不放宽安全门禁。

@@ -120,7 +120,8 @@ jobs:
         run: uv run python scripts/ci_pytest_annotations.py pytest-windows-results.xml
 
   web-e2e:
-    runs-on: ubuntu-latest
+    # Playwright 1.52 supports Ubuntu 24.04; ubuntu-latest may move ahead of its matrix.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
