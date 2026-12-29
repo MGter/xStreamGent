@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 import os
 import re
 import tempfile
@@ -295,15 +296,15 @@ def validate_safe_regex(pattern: str) -> re.Pattern[str]:
     if len(pattern) > MAX_REGEX_LENGTH:
         raise RedactConfigError(f"自定义正则长度超过上限（{MAX_REGEX_LENGTH} 字符）")
     if _RE_NESTED_QUANTIFIER.search(pattern) or _RE_CONSECUTIVE_QUANTIFIER.search(pattern):
-        raise RedactConfigError(f"拒绝存在嵌套量词/ReDoS 风险的正则：{pattern[:64]}")
+        raise RedactConfigError("拒绝存在嵌套量词/ReDoS 风险的正则")
     if _RE_BACKREF.search(pattern):
-        raise RedactConfigError(f"拒绝含反向引用的正则：{pattern[:64]}")
+        raise RedactConfigError("拒绝含反向引用的正则")
     if _RE_LOOKBEHIND.search(pattern):
-        raise RedactConfigError(f"拒绝含 lookbehind 的正则：{pattern[:64]}")
+        raise RedactConfigError("拒绝含 lookbehind 的正则")
     try:
         return re.compile(pattern)
     except re.error as exc:
-        raise RedactConfigError(f"非法自定义正则（{exc}）：{pattern[:64]}") from exc
+        raise RedactConfigError("非法自定义正则") from exc
 
 
 def _compute_revision(raw_text: str) -> str:
@@ -325,9 +326,9 @@ def load_redact_rules_config(
     try:
         raw_text = target.read_text(encoding="utf-8")
         data = tomllib.loads(raw_text)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         if strict_fail:
-            raise RedactConfigError(f"无法解析脱敏规则文件 {target.name}：{exc}") from exc
+            raise RedactConfigError("无法解析脱敏规则文件") from exc
         return RedactRulesConfig(revision="error")
 
     if not isinstance(data, dict):
@@ -335,7 +336,9 @@ def load_redact_rules_config(
 
     revision = _compute_revision(raw_text)
     raw_version = data.get("schema_version", 1)
-    schema_version = 2 if raw_version == 2 else 1
+    if type(raw_version) is not int or raw_version not in (1, 2):
+        raise RedactConfigError("不支持的脱敏规则版本")
+    schema_version = raw_version
 
     default_profile_raw = str(data.get("default_profile") or "strict").strip().lower()
     if default_profile_raw not in ("standard", "strict"):
@@ -352,8 +355,9 @@ def load_redact_rules_config(
         if not isinstance(raw_builtins, dict):
             raise RedactConfigError("builtins 字段必须是 table")
         for k, v in raw_builtins.items():
-            if k in builtins:
-                builtins[k] = bool(v)
+            if k not in builtins or type(v) is not bool:
+                raise RedactConfigError("非法内置脱敏规则配置")
+            builtins[k] = v
         # L1 密钥脱敏不可关闭
         builtins["secrets"] = True
 
@@ -450,17 +454,16 @@ def serialize_redact_rules_toml(config: RedactRulesConfig) -> str:
     lines = [
         "schema_version = 2",
         f"default_profile = {_toml_quote(config.default_profile)}",
-        "",
-        "[builtins]",
     ]
+    # TOML root keys must precede table headers, or patterns are silently
+    # interpreted as builtins. A save must preserve the legacy regex rules.
+    if config.legacy_regex_patterns:
+        pats = ", ".join(_toml_quote(p) for p in config.legacy_regex_patterns)
+        lines.append(f"legacy_regex_patterns = [{pats}]")
+    lines.extend(("", "[builtins]"))
     for key in sorted(DEFAULT_BUILTINS):
         val = True if key == "secrets" else bool(config.builtins.get(key, True))
         lines.append(f"{key} = {'true' if val else 'false'}")
-
-    if config.legacy_regex_patterns:
-        lines.append("")
-        pats = ", ".join(_toml_quote(p) for p in config.legacy_regex_patterns)
-        lines.append(f"legacy_regex_patterns = [{pats}]")
 
     for kw in config.keywords:
         lines.append("")
@@ -501,7 +504,9 @@ def save_redact_rules_config(
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.with_name(f".{target.name}.lock")
 
-    with hold_io_lock(lock_path, exclusive=True, blocking=True):
+    with hold_io_lock(lock_path, exclusive=True, blocking=True) as locked:
+        if not locked:
+            raise RedactConfigError("无法获取脱敏规则协调锁")
         existing = load_redact_rules_config(target, strict_fail=True)
         if expected_revision is not None and existing.revision != expected_revision:
             raise RedactRevisionConflictError(
@@ -1135,107 +1140,124 @@ def project_session_stats_only(
     session: RedactionSession | None = None,
     profile: RedactProfile = "strict",
 ) -> dict[str, Any]:
-    """``stats_only`` 白名单投影：仅保留允许导出的统计字段，彻底剥离正文、路径与自由文本。"""
-    raw_sess = _as_mapping(audit_doc.get("session"))
-    raw_sid = str(raw_sess.get("id") or "")
-    raw_cwd = str(raw_sess.get("cwd") or "")
+    """统计白名单逐字段投影；未知字段、自由文本及非数值计量一律省略。"""
+    aliases = session or RedactionSession(profile=profile, config=RedactRulesConfig())
 
-    sid_out = (
-        session.alias("SESSION", raw_sid)
-        if (session is not None and profile == "strict" and raw_sid)
-        else raw_sid
-    )
-    ws_out = (
-        session.alias("WS", raw_cwd.rstrip("/\\"))
-        if (session is not None and raw_cwd)
-        else ("<WORKSPACE>" if raw_cwd else "")
-    )
+    def alias(category: str, value: Any) -> str | None:
+        return aliases.alias(category, value) if isinstance(value, str) and value else None
 
-    raw_diag = _as_mapping(audit_doc.get("diagnostics"))
-    issues_val = raw_diag.get("issues")
-    raw_issues: list[Any] = issues_val if isinstance(issues_val, list) else []
-    safe_issues: list[dict[str, Any]] = []
-    for issue in raw_issues:
+    def number(value: Any) -> int | float | None:
+        if type(value) is int and value >= 0:
+            return value
+        if type(value) is float and math.isfinite(value) and value >= 0:
+            return value
+        return None
+
+    def enum(value: Any, allowed: tuple[str, ...]) -> str | None:
+        return value if isinstance(value, str) and value in allowed else None
+
+    sess = _as_mapping(audit_doc.get("session"))
+    diag = _as_mapping(audit_doc.get("diagnostics"))
+    tools = _as_mapping(audit_doc.get("tools"))
+    usage = _as_mapping(audit_doc.get("usage"))
+    if not usage:
+        usage = _as_mapping(_as_mapping(audit_doc.get("tokens_and_cost")).get("combined"))
+    requests = audit_doc.get("requests")
+    raw_tool_rows = tools.get("by_tool")
+    tool_rows = (
+        [(r.get("tool"), r) for r in raw_tool_rows if isinstance(r, Mapping)]
+        if isinstance(raw_tool_rows, list)
+        else list(_as_mapping(tools.get("by_name")).items())
+    )
+    tool_counts: dict[str, Any] = {}
+    for name, raw in tool_rows:
+        if not isinstance(raw, Mapping):
+            continue
+        label = alias("TOOL", name)
+        if label is None:
+            continue
+        tool_counts[label] = {
+            "calls": number(raw.get("calls")),
+            "errors": number(raw.get("errors")),
+            "avg_ms": number(raw.get("avg_ms")),
+            "total_ms": number(raw.get("total_ms")),
+        }
+    issues = diag.get("findings", diag.get("issues"))
+    safe_issues = []
+    for issue in issues if isinstance(issues, list) else []:
         if not isinstance(issue, Mapping):
             continue
+        code = issue.get("code") or issue.get("rule")
+        code = code if isinstance(code, str) and re.fullmatch(r"R[0-9]{2}", code) else None
         safe_issues.append(
             {
-                "code": str(issue.get("code") or issue.get("rule") or ""),
-                "severity": str(issue.get("severity") or ""),
-                "count": issue.get("count", 1),
+                "code": code,
+                "severity": enum(issue.get("severity"), ("info", "warning", "error", "critical")),
+                "count": number(issue.get("count")),
             }
         )
-
-    raw_tools = _as_mapping(audit_doc.get("tools"))
-    tool_counts: dict[str, dict[str, Any]] = {}
-    by_tool = _as_mapping(raw_tools.get("by_name"))
-    for tname, tstats in by_tool.items():
-        if not isinstance(tstats, Mapping):
-            continue
-        tool_counts[str(tname)] = {
-            "calls": int(tstats.get("calls") or 0),
-            "errors": int(tstats.get("errors") or 0),
-            "avg_ms": tstats.get("avg_ms"),
-            "total_ms": tstats.get("total_ms"),
-        }
-
-    raw_usage = _as_mapping(audit_doc.get("usage"))
-    raw_ctx = _as_mapping(audit_doc.get("context"))
-    raw_ver = _as_mapping(audit_doc.get("verification"))
-    raw_cancel = _as_mapping(audit_doc.get("cancellations"))
-    raw_sub = _as_mapping(audit_doc.get("subagents"))
-
-    projected: dict[str, Any] = {
-        "schema_version": audit_doc.get("schema_version", "2.0"),
+    context = _as_mapping(audit_doc.get("context"))
+    verification = _as_mapping(audit_doc.get("verification"))
+    cancel = _as_mapping(audit_doc.get("cancellations"))
+    subs = _as_mapping(audit_doc.get("subagents")).get("tree")
+    cwd = sess.get("cwd")
+    return {
+        "schema_version": "2.0",
         "content_mode": "stats_only",
-        "data_completeness": audit_doc.get("data_completeness"),
+        "data_completeness": enum(
+            audit_doc.get("data_completeness"), ("full", "legacy", "partial")
+        ),
         "session": {
-            "id": sid_out,
-            "workspace_alias": ws_out,
-            "model": raw_sess.get("model"),
-            "provider": raw_sess.get("provider"),
-            "task_archetype": raw_sess.get("task_archetype"),
-            "created_at": raw_sess.get("created_at"),
-            "updated_at": raw_sess.get("updated_at"),
-            "xsgent_version": raw_sess.get("xsgent_version"),
-            "harness_git_sha": raw_sess.get("harness_git_sha"),
+            "id": alias("SESSION", sess.get("id")),
+            "workspace_alias": alias("WS", cwd.rstrip("/\\") if isinstance(cwd, str) else None),
+            "model": alias("MODEL", sess.get("model")),
+            "provider": alias("PROVIDER", sess.get("provider")),
+            "task_archetype": enum(
+                sess.get("task_archetype"),
+                (
+                    "general",
+                    "qa_research",
+                    "media_analysis",
+                    "code_edit",
+                    "unknown",
+                ),
+            ),
         },
         "usage": {
-            "llm_calls": raw_usage.get("llm_calls", 0),
-            "input_tokens": raw_usage.get("input_tokens", 0),
-            "output_tokens": raw_usage.get("output_tokens", 0),
-            "cached_tokens": raw_usage.get("cached_tokens", 0),
-            "reasoning_tokens": raw_usage.get("reasoning_tokens", 0),
-            "total_tokens": raw_usage.get("total_tokens", 0),
-            "estimated_cost_usd": raw_usage.get("estimated_cost_usd"),
-            "pricing_status": raw_usage.get("pricing_status"),
+            "llm_calls": len(requests)
+            if isinstance(requests, list)
+            else number(usage.get("llm_calls")),
+            "input_tokens": number(usage.get("input_tokens", usage.get("prompt_tokens"))),
+            "output_tokens": number(usage.get("output_tokens", usage.get("completion_tokens"))),
+            "cached_tokens": number(usage.get("cached_tokens")),
+            "reasoning_tokens": number(usage.get("reasoning_tokens")),
+            "total_tokens": number(usage.get("total_tokens")),
         },
         "tools": {
-            "total_calls": raw_tools.get("total_calls", 0),
-            "error_calls": raw_tools.get("error_calls", 0),
+            "total_calls": number(tools.get("total_calls", tools.get("total"))),
+            "error_calls": number(tools.get("error_calls", tools.get("errors"))),
             "by_name": tool_counts,
         },
         "context": {
-            "compaction_count": raw_ctx.get("compaction_count", 0),
-            "max_prompt_tokens": raw_ctx.get("max_prompt_tokens"),
-            "avg_prompt_tokens": raw_ctx.get("avg_prompt_tokens"),
+            "compaction_count": number(context.get("compaction_count")),
+            "max_prompt_tokens": number(context.get("max_prompt_tokens")),
+            "avg_prompt_tokens": number(context.get("avg_prompt_tokens")),
         },
         "diagnostics": {
-            "health_score": raw_diag.get("health_score"),
+            "health_score": number(diag.get("health_score")),
             "issue_count": len(safe_issues),
             "issues": safe_issues,
         },
         "verification": {
-            "status": raw_ver.get("status"),
-            "verified": raw_ver.get("verified"),
-            "checks_run": raw_ver.get("checks_run", 0),
+            "status": enum(verification.get("status"), ("passed", "failed", "unknown")),
+            "verified": verification.get("verified")
+            if type(verification.get("verified")) is bool
+            else None,
+            "checks_run": number(verification.get("checks_run")),
         },
         "cancellations": {
-            "count": raw_cancel.get("count", 0),
-            "late_count": raw_cancel.get("late_count", 0),
+            "count": number(cancel.get("count")),
+            "late_count": number(cancel.get("late_count")),
         },
-        "subagents": {
-            "count": len(raw_sub.get("tree", [])) if isinstance(raw_sub.get("tree"), list) else 0,
-        },
+        "subagents": {"count": len(subs) if isinstance(subs, list) else None},
     }
-    return projected

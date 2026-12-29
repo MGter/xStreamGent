@@ -353,6 +353,8 @@ def preview_export_selection(
     by_day: dict[str, int] = {}
     by_ws: dict[str, int] = {}
     by_model: dict[str, int] = {}
+    scanned_bytes = 0
+    started = time.monotonic()
 
     for summary in store.list_sessions(
         include_archived=selection.include_archived,
@@ -370,6 +372,12 @@ def preview_export_selection(
             continue
 
         model_name = str(getattr(summary, "model", None) or "")
+        before, size = _file_fingerprint(store.path_for(sid))
+        scanned_bytes += size
+        if scanned_bytes > selection.max_read_bytes:
+            raise ExportLimitError("预审读取字节超过上限", code="MAX_READ_BYTES_EXCEEDED")
+        if time.monotonic() - started > selection.deadline_seconds:
+            raise ExportLimitError("预审耗时超过上限", code="DEADLINE_EXCEEDED")
         try:
             events = store.read_events(sid)
         except (SessionError, OSError):
@@ -451,6 +459,8 @@ def preview_export_selection(
             updated_iso = None
 
         fp_str, fsize = _file_fingerprint(store.path_for(sid))
+        if fp_str != before:
+            raise ExportSelectionError("会话在预审期间变化，请重试")
         cand = SessionCandidate(
             session_id=sid,
             title=str(summary.title or sid),
@@ -467,6 +477,8 @@ def preview_export_selection(
             is_subagent=is_sub,
         )
         candidates.append(cand)
+        if len(candidates) > selection.max_sessions:
+            raise ExportLimitError("选中会话数超过上限", code="MAX_SESSIONS_EXCEEDED")
         by_day[day_str] = by_day.get(day_str, 0) + 1
         by_ws[ws_norm or "(unknown)"] = by_ws.get(ws_norm or "(unknown)", 0) + 1
         by_model[cand.model] = by_model.get(cand.model, 0) + 1
@@ -564,6 +576,7 @@ def _build_scoped_artifacts(
 
     warnings: list[str] = []
     raw_audits: list[dict[str, Any]] = []
+    stats_rows: list[dict[str, Any]] = []
     files: dict[str, bytes] = {}
     session_index: list[dict[str, Any]] = []
     total_read_bytes = 0
@@ -577,6 +590,8 @@ def _build_scoped_artifacts(
 
         fpath = store.path_for(cand.session_id)
         fp_before, fsize = _file_fingerprint(fpath)
+        if fp_before == "missing" or fp_before != cand.file_fingerprint:
+            raise ExportSelectionError("会话在导出期间变化，请重新预审")
         total_read_bytes += fsize
         if total_read_bytes > selection.max_read_bytes:
             raise ExportLimitError(
@@ -591,26 +606,20 @@ def _build_scoped_artifacts(
                 cand.session_id,
                 include_messages=(selection.content_mode == "full_text"),
                 window=window_tuple,
+                include_children=False,
             )
         except (SessionError, OSError) as exc:
-            warnings.append(
-                f"跳过不可读会话 {red_session.alias('SESSION', cand.session_id)}："
-                f"{type(exc).__name__}"
-            )
-            continue
+            raise ExportSelectionError("选中会话不可读，请重新预审") from exc
 
         fp_after, _ = _file_fingerprint(fpath)
         if fp_after != fp_before:
-            warnings.append(
-                f"会话 {red_session.alias('SESSION', cand.session_id)} "
-                "导出期间发生写入（snapshot_drift）"
-            )
+            raise ExportSelectionError("会话在导出期间变化，请重新预审")
 
         raw_audits.append(audit_doc)
 
         # 层级目录路径（strict 使用一致化别名，standard 使用安全 slug）
         day_dir = _safe_slug(cand.day, "unknown-day")
-        if selection.redact_profile == "strict":
+        if selection.redact_profile != "none":
             ws_dir = red_session.alias("WS", cand.workspace or "unknown")
             sess_dir = red_session.alias("SESSION", cand.session_id)
         else:
@@ -627,14 +636,8 @@ def _build_scoped_artifacts(
                 session=red_session,
                 profile=selection.redact_profile,
             )
-            cleaned_metrics = redact_obj(
-                projected,
-                profile=selection.redact_profile,
-                workspace=cand.workspace,
-                report=report,
-                path=f"$.sessions[{len(session_index)}]",
-                session=red_session,
-            )
+            cleaned_metrics = projected
+            stats_rows.append(cleaned_metrics)
             metrics_bytes = (
                 json.dumps(cleaned_metrics, ensure_ascii=False, indent=2) + "\n"
             ).encode("utf-8")
@@ -694,8 +697,10 @@ def _build_scoped_artifacts(
             # 窗口过滤后的脱敏事件流
             try:
                 raw_events = store.read_events(cand.session_id)
-            except (SessionError, OSError):
-                raw_events = []
+            except (SessionError, OSError) as exc:
+                raise ExportSelectionError("选中会话不可读，请重新预审") from exc
+            if _file_fingerprint(fpath)[0] != fp_before:
+                raise ExportSelectionError("会话在导出期间变化，请重新预审")
             redacted_lines: list[str] = []
             for ev in raw_events:
                 if not isinstance(ev, dict):
@@ -719,101 +724,136 @@ def _build_scoped_artifacts(
                 "session_alias": sess_dir,
                 "workspace_alias": ws_dir,
                 "day": day_dir,
-                "model": cand.model,
-                "task_archetype": cand.task_archetype,
+                "model": red_session.alias("MODEL", cand.model)
+                if selection.redact_profile != "none"
+                else cand.model,
+                "task_archetype": cand.task_archetype
+                if cand.task_archetype in ("general", "qa_research", "media_analysis", "unknown")
+                else "unknown",
                 "files": sess_files,
             }
         )
 
-    # 作用域内跨会话聚合（严格只基于选中的 raw_audits，不扫描全盘）
-    multi_raw = aggregate_multi_audits(raw_audits)
-    if selection.content_mode == "stats_only" and isinstance(multi_raw.get("sessions"), list):
-        for s_row in multi_raw["sessions"]:
-            if isinstance(s_row, dict):
-                s_row.pop("title", None)
-                s_row.pop("cwd", None)
-                if selection.redact_profile == "strict" and s_row.get("id"):
-                    s_row["id"] = red_session.alias("SESSION", str(s_row["id"]))
+    if selection.content_mode == "stats_only":
+        # 汇总只能读取已经白名单投影的指标，不能再回到原始审计树。
+        # 尚未完成专门的 RSI / choices / traces 统计投影，明确省略而非带入正文。
+        totals = {
+            key: sum(row["usage"][key] for row in stats_rows)
+            if stats_rows and all(row["usage"].get(key) is not None for row in stats_rows)
+            else None
+            for key in (
+                "llm_calls",
+                "input_tokens",
+                "output_tokens",
+                "cached_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+            )
+        }
+        summary = {
+            "content_mode": "stats_only",
+            "session_count": len(stats_rows),
+            "usage": totals,
+            "sessions": stats_rows,
+            "coverage": {"rsi": "omitted", "choices": "omitted", "traces": "omitted"},
+        }
+        files["summary/audit-multi.json"] = (
+            json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+        files["summary/audit-multi.md"] = (
+            "# 作用域统计摘要\n\n"
+            + f"- 会话数：{len(stats_rows)}\n- 总 Tokens：{totals['total_tokens']}\n"
+        ).encode("utf-8")
+    else:
+        # 作用域内跨会话聚合（严格只基于选中的 raw_audits，不扫描全盘）
+        multi_raw = aggregate_multi_audits(raw_audits)
 
-    multi_clean = redact_obj(
-        multi_raw,
-        profile=selection.redact_profile,
-        report=report,
-        path="$.summary",
-        session=red_session,
-    )
-    multi_clean["redaction"] = report.to_dict()
-    files["summary/audit-multi.json"] = (
-        json.dumps(multi_clean, ensure_ascii=False, indent=2) + "\n"
-    ).encode("utf-8")
-
-    multi_md = redact_text(
-        format_multi_text(multi_clean, by_model=True) + "\n",
-        profile=selection.redact_profile,
-        report=report,
-        location="$.summary.md",
-        session=red_session,
-    )
-    files["summary/audit-multi.md"] = multi_md.encode("utf-8")
-
-    rsi_doc = multi_clean.get("rsi") if isinstance(multi_clean.get("rsi"), dict) else {}
-    files["summary/rsi.json"] = (json.dumps(rsi_doc, ensure_ascii=False, indent=2) + "\n").encode(
-        "utf-8"
-    )
-
-    # 仅保留选中会话与时间窗内的 choices / traces
-    selected_sid_set = {c.session_id for c in preview.sessions}
-    try:
-        from xsgent.agent.choices import load_choice_history
-        from xsgent.agent.trace_audit import (
-            build_lifecycle_traces_audit,
-            load_global_trace,
-        )
-
-        scoped_choices = [
-            ev
-            for ev in load_choice_history(days=None)
-            if isinstance(ev, dict)
-            and str(ev.get("session_id") or "") in selected_sid_set
-            and _in_window(_event_ts(ev), start_ts, end_ts)
-        ]
-        choices_doc = redact_obj(
-            {"count": len(scoped_choices), "events": scoped_choices},
+        multi_clean = redact_obj(
+            multi_raw,
             profile=selection.redact_profile,
             report=report,
-            path="$.choices",
+            path="$.summary",
             session=red_session,
         )
-        files["summary/choices.json"] = (
-            json.dumps(choices_doc, ensure_ascii=False, indent=2) + "\n"
+        multi_clean["redaction"] = report.to_dict()
+        files["summary/audit-multi.json"] = (
+            json.dumps(multi_clean, ensure_ascii=False, indent=2) + "\n"
         ).encode("utf-8")
 
-        scoped_global = [
-            ev
-            for ev in load_global_trace(since_days=None)
-            if isinstance(ev, dict)
-            and str(ev.get("session_id") or "") in selected_sid_set
-            and _in_window(_event_ts(ev), start_ts, end_ts)
-        ]
-        traces_doc = redact_obj(
-            build_lifecycle_traces_audit(
-                session_events=[],
-                choice_events=scoped_choices,
-                global_events=scoped_global,
-                since_days=None,
-            ),
+        multi_md = redact_text(
+            format_multi_text(multi_clean, by_model=True) + "\n",
             profile=selection.redact_profile,
             report=report,
-            path="$.traces",
+            location="$.summary.md",
             session=red_session,
         )
-        files["summary/traces.json"] = (
-            json.dumps(traces_doc, ensure_ascii=False, indent=2) + "\n"
-        ).encode("utf-8")
-    except Exception:
-        # 可选辅助指标模块异常时不阻断主导出
-        pass
+        files["summary/audit-multi.md"] = multi_md.encode("utf-8")
 
+        rsi_doc = multi_clean.get("rsi") if isinstance(multi_clean.get("rsi"), dict) else {}
+        files["summary/rsi.json"] = (
+            json.dumps(rsi_doc, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+
+        # 仅保留选中会话与时间窗内的 choices / traces
+        selected_sid_set = {c.session_id for c in preview.sessions}
+        try:
+            from xsgent.agent.choices import load_choice_history
+            from xsgent.agent.trace_audit import (
+                build_lifecycle_traces_audit,
+                load_global_trace,
+            )
+
+            scoped_choices = [
+                ev
+                for ev in load_choice_history(days=None)
+                if isinstance(ev, dict)
+                and str(ev.get("session_id") or "") in selected_sid_set
+                and _in_window(_event_ts(ev), start_ts, end_ts)
+            ]
+            choices_doc = redact_obj(
+                {"count": len(scoped_choices), "events": scoped_choices},
+                profile=selection.redact_profile,
+                report=report,
+                path="$.choices",
+                session=red_session,
+            )
+            files["summary/choices.json"] = (
+                json.dumps(choices_doc, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8")
+
+            scoped_global = [
+                ev
+                for ev in load_global_trace(since_days=None)
+                if isinstance(ev, dict)
+                and str(ev.get("session_id") or "") in selected_sid_set
+                and _in_window(_event_ts(ev), start_ts, end_ts)
+            ]
+            traces_doc = redact_obj(
+                build_lifecycle_traces_audit(
+                    session_events=[],
+                    choice_events=scoped_choices,
+                    global_events=scoped_global,
+                    since_days=None,
+                ),
+                profile=selection.redact_profile,
+                report=report,
+                path="$.traces",
+                session=red_session,
+            )
+            files["summary/traces.json"] = (
+                json.dumps(traces_doc, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8")
+        except Exception:
+            # 可选辅助指标模块异常时不阻断主导出
+            pass
+
+    if time.monotonic() - t0 > selection.deadline_seconds:
+        raise ExportLimitError("导出耗时超过上限", code="DEADLINE_EXCEEDED")
+    if any(
+        _file_fingerprint(store.path_for(c.session_id))[0] != c.file_fingerprint
+        for c in preview.sessions
+    ):
+        raise ExportSelectionError("会话在导出期间变化，请重新预审")
     manifest = {
         "schema_version": "2.0",
         "kind": "scoped_hierarchical_bundle",

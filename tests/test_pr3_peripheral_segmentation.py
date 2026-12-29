@@ -233,6 +233,11 @@ def test_make_audit_routes_paths_and_methods(tmp_path: Path) -> None:
         "/api/audit/review",
         "/api/audit/to-eval",
         "/api/audit/export",
+        "/api/audit/export/preview",
+        "/api/audit/export/dry-run",
+        "/api/audit/export/bundle",
+        "/api/audit/redact-rules",
+        "/api/audit/redact-rules/test",
     }
     assert "POST" in (by_path["/api/audit/review"] or set())
     assert "POST" in (by_path["/api/audit/to-eval"] or set())

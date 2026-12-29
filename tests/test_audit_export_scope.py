@@ -44,7 +44,15 @@ def _seed_session(
             "type": "llm/call",
             "at": at_iso,
             "model": model,
-            "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150},
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+        },
+        {
+            "type": "usage",
+            "at": at_iso,
+            "purpose": "main",
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "total_tokens": 150,
         },
     ]
     with p.open("a", encoding="utf-8") as fh:
@@ -176,3 +184,86 @@ def test_scoped_export_enforces_limits_and_fail_closed_policy(tmp_path: Path) ->
             rules_config=RedactRulesConfig(),
         )
     assert exc_info.value.code == "MAX_SESSIONS_EXCEEDED"
+
+
+def test_stats_export_never_serializes_auxiliary_text_or_provider_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xsgent.agent import choices, trace_audit
+
+    store = SessionStore(tmp_path / "sessions")
+    ws = tmp_path / "workspace-private-label"
+    ws.mkdir()
+    sid = _seed_session(
+        store,
+        ws,
+        title="private-title",
+        ts_utc=datetime(2026, 12, 29, 10, tzinfo=UTC),
+        user_text="private-prompt-text",
+        model="private-provider-route",
+    )
+    monkeypatch.setattr(
+        choices,
+        "load_choice_history",
+        lambda **_: [{"session_id": sid, "text": "private-choice-freeform"}],
+    )
+    monkeypatch.setattr(
+        trace_audit,
+        "load_global_trace",
+        lambda **_: [{"session_id": sid, "text": "private-trace-freeform"}],
+    )
+    result = build_scoped_export_bundle(
+        store,
+        ExportSelection(session_ids=[sid], redact_profile="standard"),
+        out_path=tmp_path / "safe.zip",
+        rules_config=RedactRulesConfig(),
+    )
+    assert result.output_path is not None
+    with zipfile.ZipFile(result.output_path) as zf:
+        content = b"".join(zf.read(name) for name in zf.namelist())
+        for raw in (
+            sid,
+            "workspace-private-label",
+            "private-title",
+            "private-prompt-text",
+            "private-provider-route",
+            "private-choice-freeform",
+            "private-trace-freeform",
+        ):
+            assert raw.encode() not in content
+        summary = json.loads(zf.read("summary/audit-multi.json"))
+        assert summary["usage"]["llm_calls"] == 1
+        # The usage ledger must be retained without duplicating llm/call measurements.
+        assert summary["usage"]["total_tokens"] == 150
+        assert summary["coverage"]["choices"] == "omitted"
+
+
+def test_export_blocks_snapshot_drift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from xsgent.app.audit import scoped_export
+
+    store = SessionStore(tmp_path / "sessions")
+    sid = _seed_session(
+        store,
+        tmp_path,
+        title="a",
+        ts_utc=datetime(2026, 12, 29, 10, tzinfo=UTC),
+        user_text="a",
+    )
+    real_build = scoped_export.build_session_audit
+
+    def changed(*args, **kwargs):
+        result = real_build(*args, **kwargs)
+        with store.path_for(sid).open("a", encoding="utf-8") as handle:
+            handle.write("\n")
+        return result
+
+    monkeypatch.setattr(scoped_export, "build_session_audit", changed)
+    target = tmp_path / "drift.zip"
+    with pytest.raises(ExportSelectionError, match="变化"):
+        build_scoped_export_bundle(
+            store,
+            ExportSelection(session_ids=[sid]),
+            out_path=target,
+            rules_config=RedactRulesConfig(),
+        )
+    assert not target.exists()

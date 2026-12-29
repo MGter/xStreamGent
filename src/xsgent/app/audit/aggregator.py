@@ -490,6 +490,7 @@ def build_session_audit(
     correlate_runtime_log: bool = False,
     log_dir: Path | None = None,
     window: tuple[float, float] | None = None,
+    include_children: bool = True,
 ) -> dict[str, Any]:
     """构建单会话完整审计文档（v1.2 + 增量 ``tasks`` / ``waste_leaderboard``）。"""
     path = store.path_for(session_id)
@@ -571,7 +572,7 @@ def build_session_audit(
     approvals, perm_changes, escalations, rewinds, approx_approval_wait_ms = (
         _aggregate_approvals_and_security(events)
     )
-    sub_tree, sub_meta = collect_children(store, events, window=window)
+    sub_tree, sub_meta = collect_children(store, events if include_children else [], window=window)
     econ = aggregate_tokens_and_cost(events, llm_events, sub_tree, price=price)
     timing_doc, runtime_backfill = _aggregate_timing(
         session_id,

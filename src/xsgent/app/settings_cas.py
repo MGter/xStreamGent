@@ -146,10 +146,14 @@ def compute_settings_revision(config_dir: Path | None = None) -> str:
     state_path = root / _CAS_STATE_FILENAME
     # 若状态文件尚不存在，短暂取独占锁初始化本地 HMAC 密钥以保证跨进程一致
     if not state_path.exists():
-        with hold_io_lock(lock_path, exclusive=True, blocking=True):
+        with hold_io_lock(lock_path, exclusive=True, blocking=True) as locked:
+            if not locked:
+                raise ValueError("无法获取设置协调锁")
             state = _load_or_init_state_unlocked(state_path, allow_create=True)
             return _compute_revision_unlocked(root, state)
-    with hold_io_lock(lock_path, exclusive=False, blocking=True):
+    with hold_io_lock(lock_path, exclusive=False, blocking=True) as locked:
+        if not locked:
+            raise ValueError("无法获取设置协调锁")
         state = _load_or_init_state_unlocked(state_path, allow_create=False)
         return _compute_revision_unlocked(root, state)
 
@@ -168,7 +172,9 @@ def lookup_committed_operation(
     state_path = root / _CAS_STATE_FILENAME
     if not state_path.exists():
         return None
-    with hold_io_lock(lock_path, exclusive=False, blocking=True):
+    with hold_io_lock(lock_path, exclusive=False, blocking=True) as locked:
+        if not locked:
+            raise ValueError("无法获取设置协调锁")
         state = _load_or_init_state_unlocked(state_path, allow_create=False)
         entry = state.get("recent_operations", {}).get(op_id)
         return dict(entry) if isinstance(entry, dict) else None
@@ -192,7 +198,9 @@ def run_settings_cas_transaction[T](
     state_path = root / _CAS_STATE_FILENAME
     op_id = (operation_id or "").strip() or None
 
-    with hold_io_lock(lock_path, exclusive=True, blocking=True):
+    with hold_io_lock(lock_path, exclusive=True, blocking=True) as locked:
+        if not locked:
+            raise ValueError("无法获取设置协调锁")
         state = _load_or_init_state_unlocked(state_path, allow_create=True)
         if op_id is not None:
             existing_op = state["recent_operations"].get(op_id)
@@ -234,7 +242,9 @@ def bump_settings_revision(config_dir: Path | None = None) -> str:
     root = _resolve_config_dir(config_dir)
     lock_path = root / _CAS_LOCK_FILENAME
     state_path = root / _CAS_STATE_FILENAME
-    with hold_io_lock(lock_path, exclusive=True, blocking=True):
+    with hold_io_lock(lock_path, exclusive=True, blocking=True) as locked:
+        if not locked:
+            raise ValueError("无法获取设置协调锁")
         state = _load_or_init_state_unlocked(state_path, allow_create=True)
         state["generation"] = int(state.get("generation", 0)) + 1
         new_revision = _compute_revision_unlocked(root, state)

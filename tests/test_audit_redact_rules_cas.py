@@ -42,6 +42,7 @@ def test_save_redact_rules_cas_conflict_and_permissions(tmp_path: Path) -> None:
     )
     assert updated.revision != rev1
     assert updated.legacy_regex_patterns == ["legacy-[0-9]+"]
+    assert load_redact_rules_config(cfg_path).legacy_regex_patterns == ["legacy-[0-9]+"]
     if os.name == "posix":
         mode = stat.S_IMODE(cfg_path.stat().st_mode)
         assert mode == 0o600

@@ -489,6 +489,9 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             selection = _parse_export_selection(payload)
             result = await asyncio.to_thread(preview_export_selection, hub.store, selection)
             return JSONResponse(result.to_dict(), headers={"cache-control": "no-store"})
+        except ExportLimitError as exc:
+            status = 408 if exc.code == "DEADLINE_EXCEEDED" else 413
+            return JSONResponse({"error": str(exc), "code": exc.code}, status_code=status)
         except (ExportSelectionError, RedactConfigError, *user_errors) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -514,6 +517,8 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         try:
             payload = await bindings.read_json_body(request)
             selection = _parse_export_selection(payload)
+            if not selection.session_ids:
+                raise ExportSelectionError("请明确勾选需要导出的会话")
             result = await asyncio.to_thread(
                 build_scoped_export_bundle,
                 hub.store,

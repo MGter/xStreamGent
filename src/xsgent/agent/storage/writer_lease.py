@@ -278,7 +278,9 @@ class WriterLeaseManager:
 
     def get(self, worktree_id: str) -> WriterLeaseRecord | None:
         path = self._lease_path(worktree_id)
-        with hold_io_lock(self._lock_path, exclusive=False, blocking=True):
+        with hold_io_lock(self._lock_path, exclusive=False, blocking=True) as locked:
+            if not locked:
+                raise WriterLeaseError("无法获取租约目录锁")
             return self._read_unlocked(path)
 
     def acquire(
@@ -409,7 +411,9 @@ class WriterLeaseManager:
     def heartbeat(self, worktree_id: str, *, fencing_generation: int) -> WriterLeaseRecord:
         """刷新诊断心跳；仅匹配当前 fencing generation 时更新。"""
         path = self._lease_path(worktree_id)
-        with hold_io_lock(self._lock_path, exclusive=True, blocking=True):
+        with hold_io_lock(self._lock_path, exclusive=True, blocking=True) as locked:
+            if not locked:
+                raise WriterLeaseError("无法获取租约目录锁")
             current = self._read_unlocked(path)
             if current is None or current.fencing_generation != fencing_generation:
                 raise WriterFenceError(
@@ -440,7 +444,9 @@ class WriterLeaseManager:
         recovered: list[dict[str, Any]] = []
         if not self._leases_dir.exists():
             return recovered
-        with hold_io_lock(self._lock_path, exclusive=True, blocking=True):
+        with hold_io_lock(self._lock_path, exclusive=True, blocking=True) as locked:
+            if not locked:
+                raise WriterLeaseError("无法获取租约目录锁")
             for path in sorted(self._leases_dir.glob("*.json")):
                 try:
                     record = self._read_unlocked(path)
@@ -520,7 +526,9 @@ class WriterLeaseManager:
                 f"worktree {worktree_id!r} 工作树摘要已变化，拒绝覆盖未核对改动"
             )
         path = self._lease_path(worktree_id)
-        with hold_io_lock(self._lock_path, exclusive=True, blocking=True):
+        with hold_io_lock(self._lock_path, exclusive=True, blocking=True) as locked:
+            if not locked:
+                raise WriterLeaseError("无法获取租约目录锁")
             current = self._read_unlocked(path)
             if current is None:
                 raise SettlementReconcileError(f"未找到 worktree {worktree_id!r} 的租约记录")
@@ -576,7 +584,9 @@ class SettlementLedger:
     ) -> tuple[bool, dict[str, Any]]:
         """按 ``(run_id, handoff_id)`` 幂等记账；重复回调直接返回既有结论且不复活状态。"""
         key = f"{run_id}:{handoff_id}"
-        with hold_io_lock(self._lock_path, exclusive=True, blocking=True):
+        with hold_io_lock(self._lock_path, exclusive=True, blocking=True) as locked:
+            if not locked:
+                raise WriterLeaseError("无法获取租约目录锁")
             entries: dict[str, dict[str, Any]] = {}
             if self._path.exists():
                 raw = json.loads(self._path.read_text(encoding="utf-8"))

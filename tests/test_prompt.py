@@ -43,7 +43,9 @@ def test_prompt_explains_sandbox_limits_and_tmp_backends(
     workspace = build_system_prompt(PermissionState(SandboxMode.WORKSPACE_WRITE))
     assert "bwrap" in workspace and "Landlock" in workspace
     assert "private tmpfs" in workspace
-    assert "read_file is confined to the active workspace" in workspace
+    assert "read_file covers the active workspace" in workspace
+    assert "session-authorized read-only attachment roots" in workspace
+    assert "do not bypass path denials" in workspace
     assert "network access is not sandboxed" in workspace
 
     read_only = build_system_prompt(PermissionState(SandboxMode.READ_ONLY))

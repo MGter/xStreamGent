@@ -283,8 +283,7 @@ def test_r3_delivery_four_way_gate_and_reconcile() -> None:
 
     # 崩溃恢复严格按实际 Git HEAD 事实结算
     assert (
-        reconcile_delivery_intent(intent, actual_target_head="combo-999")["status"]
-        == "delivered"
+        reconcile_delivery_intent(intent, actual_target_head="combo-999")["status"] == "delivered"
     )
     assert (
         reconcile_delivery_intent(intent, actual_target_head="head-base")["status"]
@@ -437,3 +436,22 @@ def test_w3_web_settings_get_and_save_cas_conflict(
                 expected_revision=rev1,
             )
         )
+
+
+def test_settings_lock_failure_does_not_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from contextlib import contextmanager
+
+    from xsgent.app import settings_cas
+
+    @contextmanager
+    def unavailable(*args, **kwargs):
+        yield False
+
+    monkeypatch.setattr(settings_cas, "hold_io_lock", unavailable)
+    target = tmp_path / "should-not-exist"
+    with pytest.raises(ValueError, match="锁"):
+        settings_cas.run_settings_cas_transaction(
+            lambda: target.touch(),
+            config_dir=tmp_path,
+        )
+    assert not target.exists()
