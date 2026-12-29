@@ -281,6 +281,12 @@ def test_default_provider_unsaved_key_and_proxy_used_before_save(
 
 def test_provider_presets_include_common_platforms() -> None:
     presets = {item["id"]: item for item in provider_service.provider_presets()}
+    assert presets["google-ai-studio"]["api"] == "gemini"
+    assert (
+        presets["google-ai-studio"]["baseUrl"]
+        == "https://generativelanguage.googleapis.com/v1beta"
+    )
+    assert presets["google-ai-studio"]["proxyMode"] == "inherit"
     assert presets["deepseek"]["baseUrl"] == "https://api.deepseek.com"
     assert presets["kimi"]["baseUrl"] == "https://api.moonshot.cn/v1"
     assert presets["glm"]["baseUrl"] == "https://open.bigmodel.cn/api/paas/v4"

@@ -145,58 +145,38 @@ export function syncWelcomeGreeting(userName = "") {
   }
 }
 
-function renderBookSection(book, ctx, onToggleTiers) {
+function renderBookSection(book) {
   if (!book) return null;
-  const levelText = book.level > 0 ? `Lv.${book.level} · ${book.tierName}` : book.tierName;
+  const levelLabel = `Lv.${book.level}`;
   const authorPill = book.author && book.level > 0
     ? h("span.welcome-book-author", {}, book.author)
     : null;
   const next = book.nextTier;
   const pct = next ? Math.max(0, Math.min(100, (Number(next.progress) || 0) * 100)) : 100;
-  const nextLabel = next
-    ? `距 Lv.${next.level} ${next.tierName}${next.title} 还差 ${formatCompactTokens(next.remainingTokens)} tokens`
+  const nextTip = next
+    ? `距离 Lv.${next.level} ${next.title} 还有 ${formatCompactTokens(next.remainingTokens)} tokens`
     : "已抵达最高等级 · 世界书海";
-
-  const tierToggle = h("button.welcome-tier-toggle" + (ctx.tiersOpen ? ".is-open" : ""), {
-    type: "button",
-    ariaExpanded: String(Boolean(ctx.tiersOpen)),
-    onclick: onToggleTiers,
-  }, h("span", {}, "8 级书海阶梯"), h("span.welcome-tier-chevron", { ariaHidden: "true" }, icon("chevron")));
-
-  const tierList = ctx.tiersOpen && Array.isArray(book.tiers)
-    ? h("div.welcome-tier-list", {}, ...book.tiers.map((tier) => {
-      const isCurrent = tier.level === book.level;
-      const isReached = book.level > 0 && tier.level < book.level;
-      const rangeText = tier.maxTokens !== null
-        ? `${formatCompactTokens(tier.threshold)}–${formatCompactTokens(tier.maxTokens)}`
-        : `${formatCompactTokens(tier.threshold)}+`;
-      return h(
-        "div.welcome-tier-item" + (isCurrent ? ".is-current" : isReached ? ".is-reached" : ""),
-        {},
-        h("span.welcome-tier-lv", {}, `Lv.${tier.level}`),
-        h("div.welcome-tier-info", {},
-          h("div.welcome-tier-title", {},
-            h("b", {}, `${tier.tierName} · ${tier.title}`),
-            tier.author ? h("span.welcome-tier-author", {}, tier.author) : null),
-          h("span.dim.welcome-tier-meta", {},
-            `门槛 ${rangeText} · 每 1 ${tier.unit} ≈ ${formatCompactTokens(tier.unitTokens)} tokens`)),
-        isCurrent ? h("span.welcome-tier-now", {}, "当前") : isReached ? h("span.welcome-tier-done", {}, "已达成") : null,
-      );
-    }))
-    : null;
 
   return h("section.welcome-book", { ariaLabel: "书籍量级换算" },
     h("div.welcome-book-top", {},
-      h("span.welcome-book-badge" + (book.level === 0 ? ".is-empty" : ""), {}, levelText),
+      h("span.welcome-book-badge" + (book.level === 0 ? ".is-empty" : ""), {
+        tabIndex: 0,
+        "data-tip": nextTip,
+        ariaLabel: `${levelLabel}，${nextTip}`,
+      }, levelLabel),
       h("div.welcome-book-text", {},
         h("span.welcome-book-summary", {}, book.summary),
-        authorPill),
-      tierToggle),
+        authorPill)),
     h("div.welcome-book-bar-row", {},
-      h("div.welcome-book-progress", { role: "progressbar", ariaValueMin: "0", ariaValueMax: "100", ariaValueNow: String(Math.round(pct)) },
-        h("span.welcome-book-fill", { style: `width:${pct.toFixed(1)}%` })),
-      h("span.dim.welcome-book-next", {}, nextLabel)),
-    tierList);
+      h("div.welcome-book-progress", {
+        role: "progressbar",
+        title: nextTip,
+        ariaLabel: nextTip,
+        ariaValueMin: "0",
+        ariaValueMax: "100",
+        ariaValueNow: String(Math.round(pct)),
+      },
+        h("span.welcome-book-fill", { style: `width:${pct.toFixed(1)}%` }))));
 }
 
 function renderHeatmap(heatmap, ctx) {
@@ -302,7 +282,7 @@ function renderHeatmap(heatmap, ctx) {
   return section;
 }
 
-function renderOverviewTab(data, ctx, onToggleTiers) {
+function renderOverviewTab(data, ctx) {
   const t = data.totals;
   const subRatioText = t.totalTokens <= 0
     ? "暂无用量"
@@ -340,7 +320,7 @@ function renderOverviewTab(data, ctx, onToggleTiers) {
   return h("div.welcome-overview", {},
     kpis,
     renderHeatmap(data.heatmap, ctx),
-    renderBookSection(data.book, ctx, onToggleTiers));
+    renderBookSection(data.book));
 }
 
 function renderModelsTab(data) {
@@ -497,15 +477,7 @@ function renderCardContent(root, ctx) {
       fetchOverview(root, ctx);
     });
   } else {
-    bodyNode = renderOverviewTab(data, ctx, () => {
-      ctx.tiersOpen = !ctx.tiersOpen;
-      renderWelcomeShell(root, ctx);
-      if (ctx.tiersOpen) {
-        requestAnimationFrame(() => {
-          root.querySelector(".welcome-tier-list")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-        });
-      }
-    });
+    bodyNode = renderOverviewTab(data, ctx);
   }
 
   const scopeParts = [];
@@ -523,6 +495,41 @@ function renderCardContent(root, ctx) {
       h("span.welcome-card-scope", {}, scopeParts.join(" · "))));
 }
 
+let markSeq = 0;
+
+function renderWelcomeLogo() {
+  const ns = "http://www.w3.org/2000/svg";
+  const id1 = `wm-s1-${++markSeq}`;
+  const id2 = `wm-s2-${markSeq}`;
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "welcome-logo");
+  svg.setAttribute("viewBox", "9 9 46 46");
+  svg.setAttribute("width", "24");
+  svg.setAttribute("height", "24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.innerHTML =
+    `<defs>` +
+      `<linearGradient id="${id1}" x1="0" y1="1" x2="1" y2="0">` +
+        `<stop offset="0%" stop-color="#6366f1"/>` +
+        `<stop offset="55%" stop-color="#38bdf8"/>` +
+        `<stop offset="100%" stop-color="#34d399"/>` +
+      `</linearGradient>` +
+      `<linearGradient id="${id2}" x1="0" y1="0" x2="1" y2="1">` +
+        `<stop offset="0%" stop-color="#818cf8"/>` +
+        `<stop offset="55%" stop-color="#c084fc"/>` +
+        `<stop offset="100%" stop-color="#e879f9"/>` +
+      `</linearGradient>` +
+    `</defs>` +
+    `<path d="M16 17 C24 17 28 24 32 32 C36 40 40 47 48 47" fill="none" stroke="url(#${id2})" stroke-width="5" stroke-linecap="round"/>` +
+    `<path d="M16 47 C24 47 28 40 32 32 C36 24 40 17 48 17" fill="none" stroke="url(#${id1})" stroke-width="5.4" stroke-linecap="round"/>` +
+    `<circle cx="16" cy="17" r="4.6" fill="var(--bg)" stroke="#818cf8" stroke-width="2.4"/>` +
+    `<circle cx="16" cy="47" r="4.6" fill="var(--bg)" stroke="#6366f1" stroke-width="2.4"/>` +
+    `<circle cx="48" cy="47" r="4.6" fill="var(--bg)" stroke="#e879f9" stroke-width="2.4"/>` +
+    `<circle cx="48" cy="17" r="5.2" fill="#34d399"/>` +
+    `<circle cx="32" cy="32" r="4.2" fill="var(--fg)"/>`;
+  return svg;
+}
+
 function renderWelcomeShell(root, ctx) {
   const { meta, starters, onSuggest } = ctx;
   const userName = resolveUserName(ctx.data);
@@ -532,7 +539,7 @@ function renderWelcomeShell(root, ctx) {
 
   const header = h("div.welcome-head", {},
     h("div.welcome-greeting", {},
-      h("img.welcome-logo", { src: "/static/icon.svg", alt: "", width: 28, height: 28 }),
+      renderWelcomeLogo(),
       h("h2.welcome-greeting-text", {}, formatGreeting(userName))),
     wsLabel ? h("span.welcome-ws-badge", { title: meta?.root ?? "" }, icon("folder"), h("span", {}, wsLabel)) : null);
 

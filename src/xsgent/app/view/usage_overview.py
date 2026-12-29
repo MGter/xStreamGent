@@ -40,7 +40,7 @@ HEATMAP_WEEKS = 26
 
 # 8 级世界级经典著作量级阶梯：(等级, 称号, 书名, 作者/出处, 单位, 单本基准 tokens, 门槛 tokens)
 _BOOK_TIERS: tuple[tuple[int, str, str, str, str, int, int], ...] = (
-    (1, "短篇初逢", "《麦琪的礼物》", "欧·亨利", "篇", 2_500, 0),
+    (1, "短篇初逢", "《麦琪的礼物》", "欧·亨利", "篇", 2_500, 2_500),
     (2, "星际童话", "《小王子》", "圣埃克苏佩里", "本", 25_000, 30_000),
     (3, "魔幻长卷", "《百年孤独》", "马尔克斯", "本", 180_000, 200_000),
     (4, "全集殿堂", "《莎士比亚全集》", "莎士比亚", "套", 1_200_000, 1_500_000),
@@ -138,26 +138,42 @@ def book_equivalence(total_tokens: int) -> dict[str, Any]:
             }
         )
 
-    if total <= 0:
-        _, next_name, next_title, next_author, _, _, next_threshold = _BOOK_TIERS[1]
+    (
+        first_lvl,
+        first_name,
+        first_title,
+        first_author,
+        first_unit,
+        first_unit_tokens,
+        first_threshold,
+    ) = _BOOK_TIERS[0]
+    if total < first_threshold:
+        count = total / first_unit_tokens if total > 0 else 0.0
+        formatted = _format_book_count(count)
+        summary = (
+            "扉页尚白，现在开始书写你的第一篇章。"
+            if total <= 0
+            else f"你的 Token 用量相当于 {formatted} {first_unit}{first_title}。"
+        )
+        progress = max(0.0, min(1.0, total / max(1, first_threshold)))
         return {
             "level": 0,
             "tierName": "未启程",
-            "title": _BOOK_TIERS[0][2],
-            "author": _BOOK_TIERS[0][3],
-            "unit": _BOOK_TIERS[0][4],
-            "unitTokens": _BOOK_TIERS[0][5],
-            "count": 0.0,
-            "formattedCount": "0",
-            "summary": "还没有本地用量记录，发一条消息开启你的阅读之旅。",
+            "title": first_title,
+            "author": first_author,
+            "unit": first_unit,
+            "unitTokens": first_unit_tokens,
+            "count": round(count, 4),
+            "formattedCount": formatted,
+            "summary": summary,
             "nextTier": {
-                "level": 2,
-                "tierName": next_name,
-                "title": next_title,
-                "author": next_author,
-                "threshold": next_threshold,
-                "remainingTokens": next_threshold,
-                "progress": 0.0,
+                "level": first_lvl,
+                "tierName": first_name,
+                "title": first_title,
+                "author": first_author,
+                "threshold": first_threshold,
+                "remainingTokens": max(0, first_threshold - total),
+                "progress": round(progress, 4),
             },
             "tiers": tiers_payload,
         }

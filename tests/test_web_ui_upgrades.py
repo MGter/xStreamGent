@@ -1654,7 +1654,7 @@ console.log("node-unit-ok");
         ".welcome-heatmap",
         ".hm-cell.lv-4",
         ".welcome-book",
-        ".welcome-tier-list",
+        ".welcome-book-badge",
         ".welcome-starters",
         ".sa-tree",
         ".sa-flow-line.is-selected",

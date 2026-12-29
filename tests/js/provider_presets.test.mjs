@@ -13,6 +13,7 @@ test("DEFAULT_PROVIDER_PRESETS in dialogs.js matches backend PROVIDER_PRESETS", 
   const providersSrc = fs.readFileSync(providersPyPath, "utf8");
 
   const expected = [
+    ["google-ai-studio", "https://generativelanguage.googleapis.com/v1beta"],
     ["deepseek", "https://api.deepseek.com"],
     ["kimi", "https://api.moonshot.cn/v1"],
     ["glm", "https://open.bigmodel.cn/api/paas/v4"],
@@ -34,5 +35,5 @@ test("providerEditor card carries pre-save proxy and footer controls", () => {
   const dialogsSrc = fs.readFileSync(dialogsPath, "utf8");
   assert.ok(dialogsSrc.includes("globalProxy: data.proxy"), "formPayload must forward globalProxy");
   assert.ok(dialogsSrc.includes("div.provider-form-footer"), "expanded card must render footer");
-  assert.ok(dialogsSrc.includes("provider-preset-chip"), "expanded card must render preset chips");
+  assert.ok(dialogsSrc.includes("provider-preset-select"), "expanded card must render preset dropdown");
 });

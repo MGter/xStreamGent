@@ -50,10 +50,10 @@ const firstChar = (displayName, role) => {
 
 const roleTitle = (role) => (role === "user" ? "我的" : "助手");
 
-function paintAvatarNode(el, role, displayName, { withHint = false } = {}) {
+function paintAvatarNode(el, role, displayName, { withHint = false, urlOverride } = {}) {
   const safeRole = role === "user" ? "user" : "agent";
   const name = displayName || (safeRole === "user" ? "我" : "xSgent");
-  const url = avatars[safeRole] || defaults[safeRole];
+  const url = urlOverride !== undefined ? urlOverride : (avatars[safeRole] || defaults[safeRole]);
   const content = url
     ? h("img.chat-avatar-img", { src: url, alt: name, draggable: false })
     : h("span.chat-avatar-fallback", {}, firstChar(name, safeRole));
@@ -70,17 +70,25 @@ export function syncIdentityNames({ userName, agentName } = {}) {
     if (nextUser) state.meta.userName = nextUser;
     if (nextAgent) state.meta.agentName = nextAgent;
   }
-  if (nextUser) {
-    for (const header of document.querySelectorAll("article.user > .msg-col > header")) {
-      header.textContent = nextUser;
+  const updateHeaderName = (selector, nextName) => {
+    for (const header of document.querySelectorAll(selector)) {
+      const nameEl = header.querySelector(".msg-name");
+      if (nameEl) {
+        nameEl.textContent = nextName;
+      } else {
+        const timeEl = header.querySelector(".msg-time");
+        if (timeEl) {
+          header.replaceChildren(h("span.msg-name", {}, nextName), timeEl);
+        } else {
+          header.textContent = nextName;
+        }
+      }
     }
-  }
-  if (nextAgent) {
-    for (const header of document.querySelectorAll("article.assistant > .msg-col > header")) {
-      header.textContent = nextAgent;
-    }
-  }
+  };
+  if (nextUser) updateHeaderName("article.user > .msg-col > header", nextUser);
+  if (nextAgent) updateHeaderName("article.assistant > .msg-col > header", nextAgent);
   for (const el of document.querySelectorAll(".chat-avatar[data-avatar-role], .avatar-preview-box[data-avatar-role]")) {
+    if (el.dataset.draftPreview === "1") continue;
     const role = el.dataset.avatarRole === "user" ? "user" : "agent";
     const name = role === "user" ? nextUser : nextAgent;
     if (!name) continue;
@@ -132,6 +140,7 @@ export function setAvatars(map) {
   if (changed) avatarVersion += 1;
   syncAvatarsIn(document);
   for (const box of document.querySelectorAll(".avatar-preview-box[data-avatar-role]")) {
+    if (box.dataset.draftPreview === "1") continue;
     const role = box.dataset.avatarRole === "user" ? "user" : "agent";
     const name = box.dataset.avatarName || (role === "user" ? "我" : "xSgent");
     paintAvatarNode(box, role, name, { withHint: false });
@@ -211,13 +220,16 @@ export async function processImageFile(file) {
   return cropToSquareDataUrl(raw, { targetSize: AVATAR_SIZE, preferWebp: true });
 }
 
-/** 打开统一的「身份与角色设定」弹窗：头像（即时保存）、显示名称与角色设定（点击保存设定生效）。 */
+/** 打开统一的「身份与角色设定」弹窗：头像、显示名称与角色设定均在点击「保存设定」后生效。 */
 export function openAvatarDialog(initialRole = "user") {
   let role = initialRole === "agent" ? "agent" : "user";
   let busy = false;
   let savingIdentity = false;
   let loaded = false;
   let identityRevision = "";
+
+  // 头像草稿：null 表示未修改；{ kind: "set", dataUrl, label, src } 或 { kind: "clear" } 表示待保存
+  const pendingAvatar = { user: null, agent: null };
 
   const draft = {
     userName: state.meta?.userName || "我",
@@ -233,6 +245,7 @@ export function openAvatarDialog(initialRole = "user") {
   const previewBox = h("div.avatar-preview-box", {
     "data-avatar-role": role,
     "data-avatar-name": role === "user" ? draft.userName : draft.agentName,
+    "data-draft-preview": "1",
   });
   const previewTitle = h("b.avatar-preview-title");
   const previewHint = h("span.dim.avatar-preview-sub");
@@ -289,15 +302,34 @@ export function openAvatarDialog(initialRole = "user") {
 
   const currentName = () => (role === "user" ? draft.userName : draft.agentName).trim() || (role === "user" ? "我" : "xSgent");
   const currentPersona = () => (role === "user" ? draft.userProfile : draft.soul);
+  const effectiveAvatarUrl = (targetRole) => {
+    const pending = pendingAvatar[targetRole];
+    if (pending?.kind === "set") return pending.dataUrl;
+    if (pending?.kind === "clear") return defaults[targetRole];
+    return avatars[targetRole] || defaults[targetRole];
+  };
+  const hasCustomAvatarInDraft = (targetRole) => {
+    const pending = pendingAvatar[targetRole];
+    if (pending?.kind === "set") return true;
+    if (pending?.kind === "clear") return false;
+    return Boolean(avatars[targetRole]);
+  };
 
   const updatePreviewIdentity = () => {
     const name = currentName();
+    const pending = pendingAvatar[role];
     previewBox.dataset.avatarRole = role;
     previewBox.dataset.avatarName = name;
     previewBox.className = `avatar-preview-box role-${role}`;
-    paintAvatarNode(previewBox, role, name, { withHint: false });
+    paintAvatarNode(previewBox, role, name, { withHint: false, urlOverride: effectiveAvatarUrl(role) });
     previewTitle.textContent = name;
-    previewHint.textContent = avatars[role] ? "当前使用自定义头像" : "当前使用默认头像";
+    if (pending?.kind === "set") {
+      previewHint.textContent = `待保存：${pending.label || "自定义头像"}（点击「保存设定」生效）`;
+    } else if (pending?.kind === "clear") {
+      previewHint.textContent = "待保存：恢复默认头像（点击「保存设定」生效）";
+    } else {
+      previewHint.textContent = avatars[role] ? "当前使用自定义头像" : "当前使用默认头像";
+    }
   };
 
   const updateCharCount = () => {
@@ -349,23 +381,19 @@ export function openAvatarDialog(initialRole = "user") {
 
   const setBusy = (next) => {
     busy = next;
-    uploadBtn.disabled = next;
-    resetBtn.disabled = next || !avatars[role];
+    uploadBtn.disabled = next || savingIdentity;
+    resetBtn.disabled = next || savingIdentity || !hasCustomAvatarInDraft(role);
     saveBtn.disabled = next || savingIdentity || !loaded;
-    for (const btn of presetGrid.querySelectorAll("button")) btn.disabled = next || btn.dataset.failed === "true";
+    for (const btn of presetGrid.querySelectorAll("button")) btn.disabled = next || savingIdentity || btn.dataset.failed === "true";
     for (const btn of personaSamplesBar.querySelectorAll("button")) btn.disabled = next || !loaded || savingIdentity;
   };
 
-  const saveAvatar = async (prepare, label = "头像") => {
-    if (busy) return;
+  const stageAvatar = async (prepare, label = "自定义头像", src = "") => {
+    if (busy || savingIdentity) return;
     setBusy(true);
     try {
       const dataUrl = await prepare();
-      const res = await attempt(api.call("avatar.set", { role, dataUrl }));
-      if (res?.avatars) {
-        setAvatars(res.avatars);
-        toast(`已更新${roleTitle(role)}${label}`);
-      }
+      pendingAvatar[role] = { kind: "set", dataUrl, label, src };
     } finally {
       setBusy(false);
       syncView();
@@ -373,41 +401,34 @@ export function openAvatarDialog(initialRole = "user") {
   };
 
   const applyFile = async (file) => {
-    if (busy) return;
+    if (busy || savingIdentity) return;
     try {
-      await saveAvatar(() => processImageFile(file));
+      await stageAvatar(() => processImageFile(file), "自定义图片");
     } catch (error) {
       toast(error.message || "处理图片失败", "error");
     }
   };
 
   const clearRole = async () => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      const res = await attempt(api.call("avatar.clear", { role }));
-      if (res?.avatars) {
-        setAvatars(res.avatars);
-        toast(`已恢复${roleTitle(role)}默认头像`);
-      }
-    } finally {
-      setBusy(false);
-      syncView();
-    }
+    if (busy || savingIdentity) return;
+    pendingAvatar[role] = avatars[role] ? { kind: "clear" } : null;
+    syncView();
   };
 
   const applyPreset = async (preset) => {
-    if (busy) return;
+    if (busy || savingIdentity) return;
     const src = preset.assetUrl || preset.src;
     if (!src) return;
     try {
       if (src === defaults[role]) {
-        if (avatars[role]) await clearRole();
+        pendingAvatar[role] = avatars[role] ? { kind: "clear" } : null;
+        syncView();
         return;
       }
-      await saveAvatar(
+      await stageAvatar(
         () => cropToSquareDataUrl(src, { targetSize: AVATAR_SIZE, preferWebp: false }),
-        `预设「${preset.label}」`
+        `预设「${preset.label}」`,
+        src
       );
     } catch (error) {
       toast(error.message || "应用预设头像失败", "error");
@@ -417,8 +438,7 @@ export function openAvatarDialog(initialRole = "user") {
   const saveIdentity = async () => {
     if (!loaded || !identityRevision || savingIdentity || busy) return;
     savingIdentity = true;
-    saveBtn.disabled = true;
-    updatePersonaSampleChips();
+    setBusy(false);
     try {
       const res = await attempt(api.call("identity.save", {
         session: state.meta?.id ?? "",
@@ -437,12 +457,31 @@ export function openAvatarDialog(initialRole = "user") {
       }
       identityRevision = res.settingsRevision ?? "";
       syncIdentityNames(res);
-      toast("已保存身份与角色设定（人设下一轮生效）");
+
+      let avatarChanged = false;
+      for (const targetRole of ["user", "agent"]) {
+        const pending = pendingAvatar[targetRole];
+        if (!pending) continue;
+        const avatarRes = pending.kind === "set"
+          ? await attempt(api.call("avatar.set", { role: targetRole, dataUrl: pending.dataUrl }))
+          : await attempt(api.call("avatar.clear", { role: targetRole }));
+        if (!avatarRes?.avatars) {
+          toast(`${roleTitle(targetRole)}头像保存失败，请重试`, "error");
+          return;
+        }
+        pendingAvatar[targetRole] = null;
+        setAvatars(avatarRes.avatars);
+        avatarChanged = true;
+      }
+
+      toast(avatarChanged ? "已保存头像与身份设定（人设下一轮生效）" : "已保存身份与角色设定（人设下一轮生效）");
       box.close();
     } finally {
       savingIdentity = false;
-      saveBtn.disabled = !loaded || busy;
-      updatePersonaSampleChips();
+      if (box.isConnected) {
+        setBusy(false);
+        syncView();
+      }
     }
   };
 
@@ -454,14 +493,14 @@ export function openAvatarDialog(initialRole = "user") {
           role: "tab",
           ariaSelected: String(key === role),
           onclick: () => {
-            if (busy || role === key) return;
+            if (busy || savingIdentity || role === key) return;
             role = key;
             syncView();
           },
         }, key === "user" ? "我的身份" : "助手身份"))
     );
     updatePreviewIdentity();
-    resetBtn.disabled = busy || !avatars[role];
+    resetBtn.disabled = busy || savingIdentity || !hasCustomAvatarInDraft(role);
 
     const envKey = role === "user" ? draft.userEnv : draft.agentEnv;
     envNote.hidden = !envKey;
@@ -494,11 +533,13 @@ export function openAvatarDialog(initialRole = "user") {
         h("div.avatar-section-label", {}, name),
         h("div.avatar-preset-grid", { role: "group", ariaLabel: name },
           ...items.map((preset) => {
-            const btn = h("button.avatar-preset", {
+            const selected = Boolean(pendingAvatar[role]?.kind === "set" && pendingAvatar[role].src === preset.assetUrl);
+            const btn = h("button.avatar-preset" + (selected ? ".is-selected" : ""), {
               type: "button",
-              disabled: busy,
-              title: `使用预设：${name} · ${preset.label}`,
-              ariaLabel: `使用预设 ${name} ${preset.label}`,
+              disabled: busy || savingIdentity,
+              "aria-pressed": String(selected),
+              title: `预览预设：${name} · ${preset.label}`,
+              ariaLabel: `预览预设 ${name} ${preset.label}`,
               onclick: () => applyPreset(preset),
             });
             const img = h("img", {
@@ -531,7 +572,7 @@ export function openAvatarDialog(initialRole = "user") {
           h("div.avatar-preview-actions", {}, uploadBtn, resetBtn))),
       dropZone,
       h("div.avatar-section-head", {},
-        h("div.avatar-section-label", {}, "预设头像（点击即时生效）"),
+        h("div.avatar-section-label", {}, "预设头像（点击预览，保存后生效）"),
         h("button.avatar-manage-link", {
           type: "button",
           onclick: async () => {
@@ -548,7 +589,7 @@ export function openAvatarDialog(initialRole = "user") {
           h("span.identity-label-row", {}, personaLabel, charCount),
           personaArea),
         personaSamplesBar,
-        h("span.dim.identity-hint", {}, "保存后下一轮对话生效")),
+        h("span.dim.identity-hint", {}, "点击「保存设定」后保存头像与身份（人设下一轮对话生效）")),
       fileInput,
     ],
     { className: "avatar-dialog", dismiss: true, buttons: [cancelBtn, saveBtn] }

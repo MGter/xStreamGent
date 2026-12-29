@@ -2210,6 +2210,7 @@ export async function settingsDialog(options = null) {
 
 /** 模型来源编辑器：默认来源 + 其他来源（界面管理的可编辑，config.toml 里的只读）。 */
 const DEFAULT_PROVIDER_PRESETS = [
+  { id: "google-ai-studio", label: "Google AI Studio", api: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta", proxyMode: "inherit" },
   { id: "deepseek", label: "DeepSeek", api: "openai-chat", baseUrl: "https://api.deepseek.com", proxyMode: "inherit" },
   { id: "kimi", label: "Kimi (Moonshot)", api: "openai-chat", baseUrl: "https://api.moonshot.cn/v1", proxyMode: "inherit" },
   { id: "glm", label: "GLM (智谱)", api: "openai-chat", baseUrl: "https://open.bigmodel.cn/api/paas/v4", proxyMode: "inherit" },
@@ -2446,28 +2447,28 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
   };
 
   const presetBar = (getCurrentBase, onSelect) => {
-    const buttons = [];
+    const select = h("select.provider-preset-select", {
+      ariaLabel: "常用平台预设",
+      onchange: () => {
+        const picked = presets.find((item) => item.id === select.value);
+        if (!picked) return;
+        onSelect(picked);
+        syncActive();
+      },
+    },
+      h("option", { value: "" }, "选择常用平台预设…"),
+      ...presets.map((preset) =>
+        h("option", { value: preset.id, title: preset.baseUrl }, preset.label)
+      ));
     const syncActive = () => {
       const current = (getCurrentBase() ?? "").trim().replace(/\/+$/, "").toLowerCase();
-      for (const { btn, preset } of buttons) {
-        const match = current === preset.baseUrl.replace(/\/+$/, "").toLowerCase();
-        btn.classList.toggle("active", match);
-      }
+      const matched = presets.find((preset) => current === preset.baseUrl.replace(/\/+$/, "").toLowerCase());
+      select.value = matched ? matched.id : "";
+      select.title = matched ? `${matched.label} · ${matched.baseUrl}` : "选择常用平台预设";
     };
-    const bar = h("div.provider-presets", {},
+    const bar = h("label.provider-presets", {},
       h("span.dim.provider-presets-label", {}, "常用平台预设："),
-      ...presets.map((preset) => {
-        const btn = h("button.provider-preset-chip", {
-          type: "button",
-          title: `${preset.label} · ${preset.baseUrl}`,
-          onclick: () => {
-            onSelect(preset);
-            syncActive();
-          },
-        }, preset.label);
-        buttons.push({ btn, preset });
-        return btn;
-      }));
+      select);
     syncActive();
     return { bar, syncActive };
   };

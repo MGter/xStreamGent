@@ -2394,7 +2394,13 @@ export class ChatPane {
     const modelName = this.meta?.model || "当前模型";
     const provider = this.meta?.modelProvider || "auto";
     this.setupBanner.replaceChildren(
-      h("span.model-setup-text", {}, `⚠ ${modelName} 尚未配置 API Key，第一步请先配置基础模型与 API`),
+      h("span.model-setup-text", {},
+        h("span.model-setup-icon", { "aria-hidden": "true" }, "⚠"),
+        h("span", {},
+          h("strong.model-setup-model", {}, modelName),
+          " 尚未配置 API Key，第一步请先配置基础模型与 API",
+        ),
+      ),
       h("button.model-setup-btn.primary", {
         type: "button",
         onclick: () => this.hooks.openSettings?.({ tab: "模型来源", expandProvider: provider }),

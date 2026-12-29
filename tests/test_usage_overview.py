@@ -37,14 +37,14 @@ def test_book_equivalence_zero_and_all_eight_world_classics() -> None:
     assert zero["level"] == 0
     assert zero["tierName"] == "未启程"
     assert zero["formattedCount"] == "0"
-    assert "还没有本地用量记录" in zero["summary"]
-    assert zero["nextTier"]["level"] == 2
-    assert zero["nextTier"]["threshold"] == 30_000
+    assert "书写你的第一篇章" in zero["summary"]
+    assert zero["nextTier"]["level"] == 1
+    assert zero["nextTier"]["threshold"] == 2_500
     assert zero["nextTier"]["progress"] == 0.0
     assert len(zero["tiers"]) == 8
 
     cases = [
-        (1, 1, "短篇初逢", "《麦琪的礼物》", "欧·亨利", "<0.1"),
+        (1, 0, "未启程", "《麦琪的礼物》", "欧·亨利", "<0.1"),
         (2_500, 1, "短篇初逢", "《麦琪的礼物》", "欧·亨利", "1"),
         (29_999, 1, "短篇初逢", "《麦琪的礼物》", "欧·亨利", "12"),
         (30_000, 2, "星际童话", "《小王子》", "圣埃克苏佩里", "1.2"),

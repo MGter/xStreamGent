@@ -31,13 +31,14 @@ let switchingSession = false; // 切会话期间抑制 onPanelChange / applyShel
 let lastSidebarSessionId = "";
 let lastSidebarClickAt = 0;
 
-// 三栏折叠/展开与宽度状态（记住用户偏好）
+// 三栏折叠/展开与宽度状态（默认启动及关闭后重开均恢复左右等宽 380px）
+const DEFAULT_SIDE_WIDTH = 380;
 const ui = {
   leftOpen: store("left-open") ?? !narrow.matches,
   rightOpen: store("right-open") ?? !narrow.matches,
   rightMax: false,
-  leftWidth: store("left-width") ?? 268,
-  rightWidth: store("right-width") ?? 380,
+  leftWidth: DEFAULT_SIDE_WIDTH,
+  rightWidth: DEFAULT_SIDE_WIDTH,
 };
 
 const leftSidebar = $("#left-sidebar");
@@ -368,7 +369,11 @@ function applyShellState() {
 }
 
 function setLeftOpen(open) {
+  const wasOpen = ui.leftOpen;
   ui.leftOpen = store("left-open", Boolean(open));
+  if (!wasOpen && ui.leftOpen) {
+    ui.leftWidth = DEFAULT_SIDE_WIDTH;
+  }
   if (narrow.matches && ui.leftOpen) ui.rightOpen = false;
   applyShellState();
 }
@@ -384,6 +389,7 @@ function setRightOpen(open) {
   const wasOpen = ui.rightOpen;
   ui.rightOpen = store("right-open", Boolean(open));
   if (!ui.rightOpen) ui.rightMax = false;
+  else if (!wasOpen) ui.rightWidth = DEFAULT_SIDE_WIDTH;
   if (narrow.matches && ui.rightOpen) ui.leftOpen = false;
   if (ready && state.meta?.id) inspector.recordOpenState(ui.rightOpen);
   applyShellState();

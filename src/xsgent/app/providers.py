@@ -58,6 +58,13 @@ _FORM_KEYS = {
 
 PROVIDER_PRESETS: tuple[dict[str, str], ...] = (
     {
+        "id": "google-ai-studio",
+        "label": "Google AI Studio",
+        "api": "gemini",
+        "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+        "proxyMode": "inherit",
+    },
+    {
         "id": "deepseek",
         "label": "DeepSeek",
         "api": "openai-chat",
