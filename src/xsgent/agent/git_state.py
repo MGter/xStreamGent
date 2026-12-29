@@ -280,7 +280,13 @@ def internal_git_argv(
         and args[0] in {"fetch", "pull", "push", "clone", "ls-remote", "submodule"}
     ):
         raise subprocess.SubprocessError("内部 Git 控制面不允许传输操作")
-    if disable_filters and purpose in ("internal_query", "internal_mutation"):
+    # 纯引用/索引枚举不执行 clean/smudge 或合并驱动，避免重复配置进程拖慢分支启动。
+    metadata_only = bool(
+        args
+        and args[0]
+        in {"rev-parse", "ls-files", "merge-base", "show-ref", "symbolic-ref", "for-each-ref"}
+    )
+    if disable_filters and not metadata_only and purpose in ("internal_query", "internal_mutation"):
         cmd.extend(
             collect_repo_override_flags(
                 cwd,
