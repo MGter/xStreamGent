@@ -1,8 +1,14 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-29（UTC+8）。代码基准：[03c4a79](https://github.com/MGter/xStreamGent/commit/03c4a79546c34c3d85fe820bbdd9e3446d6352ba)（v0.23.1）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0038](designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)。
+> 复核日期：2026-12-29（UTC+8）。最新已验证代码基准：[e6b2545](https://github.com/MGter/xStreamGent/commit/e6b2545de7a55f0d390481a0d4f834bed70f68a6)（v0.23.1）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
 
-## 验证基准
+## 最新验证基准
+
+[e6b2545 / GitHub Actions 52502613455](https://github.com/MGter/xStreamGent/actions/runs/52502613455) 五项全绿：Linux 2869 passed / 25 skipped（4 collection warnings），Windows 322 passed / 16 skipped，Linux 原生严格 bwrap 1 passed，真实 Chromium 14 passed；Ruff、Pyright（0 errors）、JS 55 项、局部 checkJs、协议生成及 eval fake/dry-run 均通过。实际 wheel 安装态验证见 41-E/F 记录。**不代表真实模型评测或 Windows Desktop 实机安装已完成。**
+
+下一阶段以 [0042 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md) 为执行索引：真实模型 E1（待作者授权）、W2 剩余竞态和跨客户端设置 CAS、Core 写者/崩溃/交付恢复、七套皮肤视觉基线和性能实测。以下旧记录保留各自历史证据，不将当时待实施项误作当前缺口。
+
+## 历史基准（0038 首批，03c4a79）
 
 [GitHub Actions 52449201846](https://github.com/MGter/xStreamGent/actions/runs/52449201846) 五项通过：
 
@@ -147,7 +153,8 @@ token 与 comic 迁移、41-D/E/F 导入导出删除、分发与安全事务仍�
 - 架构与长期约束：[架构总览](architecture/00-总览.md)、[内核契约](architecture/kernel-contract.md)。
 - 近期实现/审核：0033 [平台适配](designs/0033-cross-platform-implementation-review.md)、0034 [交付与运行时](designs/0034-delivery-verification-runtime-audit.md)（看 §15 整改记录，不把早期探针当现状）；0035 [核心职责重构](designs/0035-core-responsibility-refactor-plan.md)、0036 [安全边界](designs/0036-process-environment-and-sandbox-hardening.md)（看当前实施补记）。
 - 阶段记录：[0037 PLAN](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md)，首批网络/Git、PR2/PR3 已实施，其余边界保留。
-- 当前实施计划：[0038 PLAN](designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)，核心构造与事务收敛、Web 状态和真实 E2E、真实模型证据，关键安全边界持续保持。其他平台 strict 暂缓专项。
+- 当前收尾执行计划：[0042 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，集中列出当前尚未闭环项目、PR 顺序及验收。
+- 历史实施计划：[0038 PLAN](designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)，核心构造与事务收敛、Web 状态和真实 E2E、真实模型证据，关键安全边界持续保持。其他平台 strict 暂缓专项。
 - 历史脉络：[需求台账](requirements.md)、`decisions/`、`research/`、较早设计稿。历史完成状态指该时点的实现，不自动证明当前全部系统组合均通过，也不应照搬已退役的命令。
 
 维护约定：功能与权限改变须同时更新使用手册和本页；新报告使用可复核 SHA、测试范围和能力证据，尚未实现的工作放 PLAN，不混入当前能力说明。不得为了清理历史而改写原审核事实、删除决策背景或擅自指定许可证。
