@@ -37,6 +37,7 @@ from xsgent.config import xsgent_home
 from xsgent.logs import get_logger
 from xsgent.remote.protocol import (
     MAX_LINE_BYTES,
+    PROTOCOL_POLICY_VERSION,
     PROTOCOL_VERSION,
     RemoteError,
     backend_from_json,
@@ -158,8 +159,17 @@ class RemoteWorkspace:
         return Path(str(self.hello.get("root") or self.target.path))
 
     @property
+    def policy_version(self) -> int:
+        raw = self.hello.get("policy_version")
+        return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1 else 1
+
+    @property
     def backend(self) -> SandboxBackend | None:
-        return backend_from_json(self.hello.get("backend"))
+        backend = backend_from_json(self.hello.get("backend"))
+        if backend is not None and self.policy_version < PROTOCOL_POLICY_VERSION:
+            # 旧协议的能力不能证明 strict 会被目标侧消费，展示与执行均保持保守。
+            return replace(backend, capabilities=None)
+        return backend
 
     @property
     def tool_names(self) -> list[str]:
@@ -233,7 +243,7 @@ class RemoteWorkspace:
                 validate_remote_strict_capability,
             )
 
-            peer_ver = int(self.hello.get("policy_version") or 1)
+            peer_ver = self.policy_version
             try:
                 validate_remote_strict_capability(
                     policy_from_json(policy),
@@ -343,10 +353,7 @@ class RemoteWorkspace:
                 f"& $ed {name_q}"
             )
             encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
-            script = (
-                "powershell -NoProfile -ExecutionPolicy Bypass "
-                f"-EncodedCommand {encoded}"
-            )
+            script = f"powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}"
         else:
             script = (
                 f"cd {shlex.quote(self.format_remote_path(path.parent))} && "
@@ -466,7 +473,8 @@ class RemoteWorkspace:
                     # 先切 UTF-8 代码页避免中文路径乱码
                     cmd_script.write_text(
                         f'@echo off\r\nchcp 65001 >nul\r\n"{sys.executable}" --ssh-askpass\r\n',
-                        "utf-8", newline="",
+                        "utf-8",
+                        newline="",
                     )
                 else:
                     py_script = base / "askpass.py"
@@ -479,7 +487,8 @@ class RemoteWorkspace:
                     )
                     cmd_script.write_text(
                         f'@echo off\r\nchcp 65001 >nul\r\n"{sys.executable}" "%~dp0askpass.py"\r\n',
-                        "utf-8", newline="",
+                        "utf-8",
+                        newline="",
                     )
                 self._askpass_path = cmd_script
             else:

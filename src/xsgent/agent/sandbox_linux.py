@@ -24,7 +24,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
-from xsgent.agent.permissions import SandboxMode
+from xsgent.agent.permissions import SandboxMode, missing_strict_capabilities
 from xsgent.agent.sandbox_landlock_exec import (
     HELPER_ERROR_PREFIX,
     HELPER_FAILURE_EXIT,
@@ -415,11 +415,7 @@ def require_strict_capabilities(
         return
     if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
         raise SandboxUnavailable("POLICY_UNAVAILABLE：严格隔离不能跳过沙箱")
-    caps = backend.capabilities if backend is not None else None
-    required = ["fs_write", "fs_read", "ipc", "env_profile", "process_scope"]
-    if policy.network_mode == "deny":
-        required.append("network")
-    missing = [name for name in required if caps is None or getattr(caps, name) != "verified"]
+    missing = missing_strict_capabilities(policy.network_mode, backend)
     if missing:
         raise SandboxUnavailable("POLICY_UNAVAILABLE：严格隔离能力未验证：" + ", ".join(missing))
 

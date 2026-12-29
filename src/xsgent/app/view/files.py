@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -350,16 +351,23 @@ async def git_bytes(root: Path, *command: str) -> bytes:
         return data
     if shutil.which("git") is None:
         raise ValueError("未在 PATH 中找到 git 可执行文件")
+    from xsgent.agent.git_state import build_internal_git_env, internal_git_argv
+
     try:
+        safe_args = await asyncio.to_thread(internal_git_argv, root, *command, timeout=10)
+        safe_args.insert(1, "--literal-pathspecs")
         process = await asyncio.create_subprocess_exec(
-            *args,
+            *safe_args,
             cwd=root,
+            env=build_internal_git_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             **hidden_window_kwargs(),
         )
     except FileNotFoundError as exc:
         raise ValueError("未在 PATH 中找到 git 可执行文件") from exc
+    except subprocess.SubprocessError as exc:
+        raise ValueError("Git 配置安全校验失败，读取已拒绝") from exc
     assert process.stdout is not None
     try:
         async with asyncio.timeout(10):

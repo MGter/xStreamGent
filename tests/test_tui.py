@@ -298,8 +298,12 @@ async def test_file_view_and_editor_stay_inside_panel(monkeypatch: Any, tmp_path
 
         # v：挂起 TUI，调用外部编辑器（$VISUAL/$EDITOR，默认 vim）编辑文件
         calls: list[list[str]] = []
+        real_run = subprocess.run
 
-        def fake_run(command: list[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+        def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+            # 此夹具仅替代用户编辑器；共享的 subprocess 模块仍须执行真实 Git 安全探测。
+            if not command or command[0] != "vim":
+                return real_run(command, **kwargs)
             calls.append(command)
             Path(command[-1]).write_text("x = 2\n", encoding="utf8")
             return subprocess.CompletedProcess(command, 0)

@@ -270,43 +270,46 @@ class NetworkEnforcementView:
     summary: str
 
 
+def missing_strict_capabilities(mode: NetworkMode, backend: SandboxBackend | None) -> list[str]:
+    """实际执行门禁与权限展示共用同一组必需维度。"""
+    caps = backend.capabilities if backend is not None else None
+    required = ["fs_write", "fs_read", "ipc", "env_profile", "process_scope"]
+    if mode == "deny":
+        required.append("network")
+    return [name for name in required if caps is None or getattr(caps, name) != "verified"]
+
+
 def describe_network_enforcement(
     state: PermissionState,
     backend: SandboxBackend | None = None,
 ) -> NetworkEnforcementView:
     """纯派生网络状态：严格区分请求意图、后端能力与实际强制执行状态，不冒充默认禁网。"""
     req: NetworkMode = state.network_mode
-    if state.sandbox is SandboxMode.DANGER_FULL_ACCESS:
-        return NetworkEnforcementView(
-            requested_network=req,
-            effective_network="not-enforced",
-            summary="已跳过沙箱，网络隔离未启用",
-        )
-
     if state.strict_isolation:
+        missing = missing_strict_capabilities(req, backend)
+        if state.sandbox is SandboxMode.DANGER_FULL_ACCESS or missing:
+            return NetworkEnforcementView(
+                requested_network=req,
+                effective_network="unavailable",
+                summary="严格隔离所需能力不可用或未验证（失败拒绝执行）",
+            )
         if req == "allow":
             return NetworkEnforcementView(
                 requested_network=req,
                 effective_network="user-allowed",
                 summary="严格策略下用户已放行整条网络轴（非限定域名）",
             )
-        if backend is None:
-            return NetworkEnforcementView(
-                requested_network=req,
-                effective_network="unavailable",
-                summary="严格策略要求禁网，但无可用沙箱后端（失败拒绝执行）",
-            )
-        caps = getattr(backend, "capabilities", None)
-        if caps is not None and getattr(caps, "network", None) == "verified":
-            return NetworkEnforcementView(
-                requested_network=req,
-                effective_network="enforced-deny",
-                summary="严格策略要求禁网（失败拒绝执行）",
-            )
         return NetworkEnforcementView(
             requested_network=req,
-            effective_network="unavailable",
-            summary="严格策略要求禁网，但当前后端网络隔离未验证或不可用（失败拒绝执行）",
+            effective_network="enforced-deny",
+            summary="严格策略要求禁网（失败拒绝执行）",
+        )
+
+    if state.sandbox is SandboxMode.DANGER_FULL_ACCESS:
+        return NetworkEnforcementView(
+            requested_network=req,
+            effective_network="not-enforced",
+            summary="已跳过沙箱，网络隔离未启用",
         )
 
     # 非 strict 兼容模式
@@ -323,7 +326,7 @@ def describe_network_enforcement(
             summary="沙箱后端不可用，网络状态未知",
         )
     bname = getattr(backend, "name", "")
-    if bname == "macos-seatbelt":
+    if bname in ("macos-seatbelt", "seatbelt-experimental"):
         return NetworkEnforcementView(
             requested_network=req,
             effective_network="unknown",

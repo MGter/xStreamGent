@@ -2,7 +2,7 @@
 ## 下一阶段安全闭环、核心职责收敛与前端治理实施计划
 
 - 日期：2026-12-29（UTC+8）
-- 状态：实施计划，非已完成修复清单；本轮已先更新 README、usage 与当前状态索引（仅文档），PR0B 有效网络状态展示的代码仍待修改。
+- 状态：实施计划与阶段记录，非全部完成清单；PR0B 网络状态展示及文档已实施，PR1G 首批内部 Git 边界收口已实施，其他平台与后续重构尚待实施。历史复核基准不变，见文末补记。
 - 复核基准：master [d0eea18f484fea1c1ae035730f6a1a516bd37de4](https://github.com/MGter/xStreamGent/commit/d0eea18f484fea1c1ae035730f6a1a516bd37de4)
 - 关联：0033 跨平台审核、0034 交付正确性、0035 核心重构、0036 执行环境与沙箱加固
 - 适用范围：现有 Harness 的可靠性、安全与维护成本，不新增产品端、不新增 Agent 编排框架、不扩大工具能力。
@@ -105,7 +105,7 @@
 
 本地 targeted + 全量（环境失败独立记录），CI Linux/Windows/类型/JS/eval 全绿；单独报告原生测试通过数与 skip 理由。Linux CI 上真实 profile 通过才称该 runner 上已验证。将 synthetic canary、路径代码和测试夹具收敛进既有 tests/test_strict_isolation_closure.py、test_p0_strict_sandbox_and_env.py、test_p1_isolation_and_refactor.py，不复制另一套测试框架。
 
-### 4.4 PR0B：修复网络状态语义与仓库卫生（文档已先落，代码仍待实施）
+### 4.4 PR0B：修复网络状态语义与仓库卫生（文档、网络展示已实施，许可待作者决策）
 
 **网络策略不等同于网络隔离能力。** 不建议直接把 PermissionState.network_mode 默认改成 allow，也不建议为补一个开关把 Windows/Landlock 兼容路径强制切成 strict。保留旧序列化语义，新增统一纯派生的状态展示：
 
@@ -279,3 +279,11 @@
 5. 达到上述门槛立即停止为了减行数或“完美架构”继续重构。下一轮如要加新能力，应依据真实使用数据和评测，而非结构洁癖。
 
 **我的建议：PR0 已建立可信基线，接下来先 PR0B（语义与 README 小修）和 PR1G（Git/执行边界），再推进 PR2/3；PR1M 独立进行，不阻塞 Linux 与 Git 安全修复。** 既有 0035/0036 已解决主要接线和部分巨型函数，当前最值得投入的不是继续把文件拆得更碎，而是把 Git 内部执行和可信隔离边界做到实际可证明，再用小步单测把大类的事务职责收敛下来。
+
+
+## 实施补记（2026-12-29，PR0B / PR1G 首批）
+
+- requested_network 与 effective_network 区分已接入 /permission、prompt、Web meta 和权限徽标；严格执行门禁与展示共享必需维度，不能因仅 network=verified 或请求 allow 便判后端可执行。兼容模式不将默认 deny 显示为已禁网；旧 Web meta 缺字段显示未知。
+- 内部 Git 文本、字节、异步净改动统计、文件预览和远端辅助只读命令共用净化环境及配置保护；禁用默认提交/标签签名、hook、fsmonitor、外部 diff/textconv 与已识别的 clean/smudge/process filter。配置查询失败拒绝执行，仅明确无匹配的结果可继续；内部传输命令与自定义合并驱动触发路径拒绝，不改变用户仓库配置。用户显式 Git 不等于内部查询/变更。
+- 合成仓库验证实际签名 marker、异步 diff/预览/RPC filter marker 均不执行，并覆盖配置查询异常、不完整网络能力及真实 Web payload；独立其他 Git 配置、竞态、受信用户操作和非 Git 调用仍需按执行入口台账继续审计。
+- macOS 实验性真机兼容专项、README 许可决策、核心事务/审计与前端进一步收敛仍属后续。

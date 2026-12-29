@@ -265,3 +265,48 @@ def test_pr0b_docs_updated_and_license_untouched() -> None:
     usage = (repo_root / "docs" / "usage.md").read_text(encoding="utf-8")
     assert "strict-on" in usage
     assert "effective_network" in usage
+
+
+@pytest.mark.parametrize("network", ["allow", "deny"])
+def test_pr0b_incomplete_strict_backend_never_claims_effective_network(network: str) -> None:
+    from typing import Literal, cast
+
+    state = PermissionState(
+        strict_isolation=True, network_mode=cast(Literal["allow", "deny"], network)
+    )
+    incomplete = SandboxBackend(
+        "fixture",
+        "partial",
+        capabilities=SandboxCapabilities(network="verified", ipc="unavailable"),
+    )
+    assert describe_network_enforcement(state, incomplete).effective_network == "unavailable"
+    assert describe_network_enforcement(state, None).effective_network == "unavailable"
+
+
+def test_pr0b_real_seatbelt_backend_name_is_reported_as_experimental() -> None:
+    from xsgent.agent.sandbox_darwin import DarwinSeatbeltProvider
+
+    view = describe_network_enforcement(PermissionState(), DarwinSeatbeltProvider().describe())
+    assert view.effective_network == "unknown"
+    assert "实验性" in view.summary
+
+
+def test_pr0b_old_remote_capability_claim_is_not_a_strict_proof() -> None:
+    from xsgent.remote.client import RemoteWorkspace
+    from xsgent.remote.protocol import backend_to_json
+
+    remote = object.__new__(RemoteWorkspace)
+    remote.hello = {"policy_version": 1, "backend": backend_to_json(_verified_bwrap())}
+    assert (
+        describe_network_enforcement(
+            PermissionState(strict_isolation=True), remote.backend
+        ).effective_network
+        == "unavailable"
+    )
+    remote.hello["policy_version"] = 2
+    assert (
+        describe_network_enforcement(
+            PermissionState(strict_isolation=True), remote.backend
+        ).effective_network
+        == "enforced-deny"
+    )

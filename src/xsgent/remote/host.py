@@ -313,10 +313,13 @@ class Host:
         timeout = max(0.1, min(MAX_AUX_TIMEOUT_SECONDS, float(params.get("timeout") or 15)))
         from xsgent.agent.process_environment import build_launcher_env
 
-        env = build_launcher_env(
-            profile="host_readonly",
-            overrides={"GIT_OPTIONAL_LOCKS": "0"},
-        )
+        env = build_launcher_env(profile="host_readonly", overrides={"GIT_OPTIONAL_LOCKS": "0"})
+        if argv and argv[0] == "git":
+            from xsgent.agent.git_state import build_internal_git_env, collect_repo_override_flags
+
+            flags = await asyncio.to_thread(collect_repo_override_flags, self.root, timeout=timeout)
+            argv = [argv[0], *flags, *argv[1:]]
+            env = build_internal_git_env()
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=self.root,

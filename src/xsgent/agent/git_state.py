@@ -79,6 +79,22 @@ INTERNAL_GIT_SAFE_CONFIG_FLAGS: tuple[str, ...] = (
     "credential.helper=",
     "-c",
     "protocol.ext.allow=never",
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "fetch.recurseSubmodules=false",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "tag.gpgsign=false",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "merge.verifySignatures=false",
+    "-c",
+    "core.editor=false",
 )
 
 _ALLOWED_INTERNAL_GIT_ENV_OVERRIDES: frozenset[str] = frozenset(
@@ -124,6 +140,7 @@ def build_internal_git_env(
         env.pop(key, None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_NO_LAZY_FETCH"] = "1"
     if include_author:
         env.update(_AUTHOR)
     if extra_env:
@@ -142,8 +159,10 @@ def collect_repo_override_flags(
     *,
     git_dir: Path | None = None,
     work_tree: Path | None = None,
+    timeout: float = 10,
+    reject_merge_drivers: bool = False,
 ) -> list[str]:
-    """安全查询 filter.<name>.* 与 diff.<name>.* 配置，返回覆盖为空的 -c 参数。"""
+    """查询主动执行配置，返回安全覆盖参数；不可安全解释的合并驱动拒绝。"""
     env = build_internal_git_env(git_dir=git_dir, work_tree=work_tree)
     try:
         proc = subprocess.run(
@@ -153,8 +172,9 @@ def collect_repo_override_flags(
                 *INTERNAL_GIT_SAFE_CONFIG_FLAGS,
                 "config",
                 "--name-only",
+                "--null",
                 "--get-regexp",
-                r"^(filter|diff)\.",
+                r"^(filter|diff|merge|protocol)\.",
             ],
             cwd=cwd,
             env=env,
@@ -162,22 +182,41 @@ def collect_repo_override_flags(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=timeout,
             **hidden_window_kwargs(),
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except FileNotFoundError:
+        raise  # 保留 Git 缺失的既有结构化反馈；同样不继续执行。
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise subprocess.SubprocessError("无法验证 Git filter/diff 配置，内部执行已拒绝") from exc
+    if not isinstance(proc.stdout, str) or not isinstance(proc.stderr, str):
+        raise subprocess.SubprocessError("Git 配置查询输出不完整，内部执行已拒绝")
+    if proc.returncode == 1 and not proc.stderr.strip():
+        # git config --get-regexp: 1 明确表示未找到匹配的配置项。
         return []
     if proc.returncode != 0:
-        return []
+        raise subprocess.SubprocessError("无法验证 Git filter/diff 配置，内部执行已拒绝")
     filter_names: set[str] = set()
     diff_drivers: set[str] = set()
-    for line in proc.stdout.splitlines():
-        parts = line.strip().split(".")
+    protocol_names: set[str] = set()
+    for line in proc.stdout.split("\0"):
+        parts = line.split(".")
         if len(parts) >= 3 and parts[0] == "filter":
             filter_names.add(".".join(parts[1:-1]))
         elif len(parts) >= 3 and parts[0] == "diff":
             diff_drivers.add(".".join(parts[1:-1]))
+        elif (
+            len(parts) >= 3
+            and parts[0] == "merge"
+            and parts[-1] == "driver"
+            and reject_merge_drivers
+        ):
+            raise subprocess.SubprocessError("仓库配置了自定义合并驱动，内部合并操作已拒绝")
+        elif len(parts) >= 3 and parts[0] == "protocol" and parts[-1] == "allow":
+            protocol_names.add(".".join(parts[1:-1]))
     flags: list[str] = []
+    for protocol in sorted(protocol_names):
+        flags.extend(["-c", f"protocol.{protocol}.allow=never"])
     for name in sorted(filter_names):
         flags.extend(
             [
@@ -224,6 +263,43 @@ def _harden_git_subcommand_args(args: tuple[str, ...]) -> list[str]:
     return [sub, *extra, *rest]
 
 
+def internal_git_argv(
+    cwd: Path,
+    *args: str,
+    purpose: GitCallPurpose = "internal_query",
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
+    disable_filters: bool = True,
+    timeout: float = 10,
+) -> list[str]:
+    """同一命令构造器服务同步与异步内部 Git 入口；配置不可读取时拒绝执行。"""
+    cmd = ["git", *INTERNAL_GIT_SAFE_CONFIG_FLAGS]
+    if (
+        purpose in ("internal_query", "internal_mutation")
+        and args
+        and args[0] in {"fetch", "pull", "push", "clone", "ls-remote", "submodule"}
+    ):
+        raise subprocess.SubprocessError("内部 Git 控制面不允许传输操作")
+    if disable_filters and purpose in ("internal_query", "internal_mutation"):
+        cmd.extend(
+            collect_repo_override_flags(
+                cwd,
+                git_dir=git_dir,
+                work_tree=work_tree,
+                timeout=min(10, timeout),
+                reject_merge_drivers=bool(
+                    args
+                    and (
+                        args[0] in {"merge", "cherry-pick", "rebase", "revert"}
+                        or (args[0] == "apply" and "--3way" in args)
+                    )
+                ),
+            )
+        )
+    cmd.extend(_harden_git_subcommand_args(args))
+    return cmd
+
+
 def run_internal_git(
     cwd: Path,
     *args: str,
@@ -243,10 +319,15 @@ def run_internal_git(
         git_dir=git_dir,
         work_tree=work_tree,
     )
-    cmd = ["git", *INTERNAL_GIT_SAFE_CONFIG_FLAGS]
-    if disable_filters and purpose in ("internal_query", "internal_mutation"):
-        cmd.extend(collect_repo_override_flags(cwd, git_dir=git_dir, work_tree=work_tree))
-    cmd.extend(_harden_git_subcommand_args(args))
+    cmd = internal_git_argv(
+        cwd,
+        *args,
+        purpose=purpose,
+        git_dir=git_dir,
+        work_tree=work_tree,
+        disable_filters=disable_filters,
+        timeout=timeout,
+    )
     return subprocess.run(
         cmd,
         cwd=cwd,
@@ -278,10 +359,15 @@ def run_internal_git_bytes(
         git_dir=git_dir,
         work_tree=work_tree,
     )
-    cmd = ["git", *INTERNAL_GIT_SAFE_CONFIG_FLAGS]
-    if disable_filters and purpose in ("internal_query", "internal_mutation"):
-        cmd.extend(collect_repo_override_flags(cwd, git_dir=git_dir, work_tree=work_tree))
-    cmd.extend(_harden_git_subcommand_args(args))
+    cmd = internal_git_argv(
+        cwd,
+        *args,
+        purpose=purpose,
+        git_dir=git_dir,
+        work_tree=work_tree,
+        disable_filters=disable_filters,
+        timeout=timeout,
+    )
     return subprocess.run(
         cmd,
         cwd=cwd,
@@ -337,7 +423,7 @@ class Repo:
             )
         except FileNotFoundError as exc:
             raise GitStateError("未在 PATH 中找到 git 可执行文件") from exc
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             raise GitStateError(f"git {args[0]} 执行失败：{exc}") from exc
         if check and proc.returncode != 0:
             raise GitStateError(f"git {' '.join(args[:3])} 失败：{proc.stderr.strip()[:300]}")

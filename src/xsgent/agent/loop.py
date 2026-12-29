@@ -2921,19 +2921,16 @@ class Agent:
         if self._registry.remote is not None or not commit:
             return None
         from xsgent.agent.git_state import (
-            INTERNAL_GIT_SAFE_CONFIG_FLAGS,
             build_internal_git_env,
+            internal_git_argv,
         )
 
         try:
+            argv = await asyncio.to_thread(
+                internal_git_argv, self._registry.root, "diff", "--numstat", commit, timeout=2
+            )
             proc = await asyncio.create_subprocess_exec(
-                "git",
-                *INTERNAL_GIT_SAFE_CONFIG_FLAGS,
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--numstat",
-                commit,
+                *argv,
                 cwd=self._registry.root,
                 env=build_internal_git_env(),
                 stdin=asyncio.subprocess.DEVNULL,

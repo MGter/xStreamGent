@@ -8,6 +8,8 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -15,13 +17,17 @@ from xsgent.agent.git_state import (
     INTERNAL_GIT_SAFE_CONFIG_FLAGS,
     Repo,
     build_internal_git_env,
+    collect_repo_override_flags,
     open_repo,
     run_internal_git,
 )
+from xsgent.agent.loop import Agent
 from xsgent.agent.toolchain.facade import git_changed_files
+from xsgent.agent.tools import ToolRegistry
 from xsgent.agent.worktrees import WorktreeRecord, WorktreeStore
 from xsgent.app.commands import _git_output
 from xsgent.app.verification import collect_changed_files, collect_git_state
+from xsgent.app.view.files import git_bytes
 from xsgent.project_context import _git as project_context_git
 from xsgent.remote.host import Host
 
@@ -30,9 +36,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX 合成脚
 
 def _make_marker_script(path: Path, marker_file: Path, tag: str) -> Path:
     path.write_text(
-        "#!/bin/sh\n"
-        f'printf "{tag}:%s\\n" "$OPENAI_API_KEY" >> "{marker_file}"\n'
-        "cat\n",
+        f'#!/bin/sh\nprintf "{tag}:%s\\n" "$OPENAI_API_KEY" >> "{marker_file}"\ncat\n',
         encoding="utf-8",
     )
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -67,7 +71,10 @@ def _init_hostile_repo(repo_dir: Path, marker_file: Path) -> None:
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_dir, env=base_env, check=True)
 
     # 写入恶意但无害（仅写 marker）的仓库本地配置
+    signer = _make_marker_script(repo_dir / ".synthetic_signer.sh", marker_file, "signer")
     configs = [
+        ("commit.gpgsign", "true"),
+        ("gpg.program", str(signer)),
         ("core.hooksPath", str(hooks_dir)),
         ("core.fsmonitor", str(fsmon)),
         ("filter.canary.clean", str(filt)),
@@ -139,7 +146,7 @@ def test_pr1g_internal_git_blocks_hooks_fsmonitor_filters_extdiff_and_env_leak(
         path=str(repo_dir),
         branch="wt-branch",
         base_commit=base_sha,
-        owner="test",
+        owner={"session_id": "test"},
         write_scopes=[],
         state="committed",
         changed_files=["hello.txt"],
@@ -210,3 +217,66 @@ def test_pr1g_ast_ledger_no_unclassified_raw_git_subprocess_calls() -> None:
             ):
                 violations.append(f"{rel}:{node.lineno}")
     assert violations == [], f"发现未收口到 git_state 边界的直接 git 子进程调用：{violations}"
+
+
+async def test_pr1g_async_diff_preview_and_rpc_suppress_clean_filter(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    (root / ".gitattributes").write_text("*.txt filter=fixture\n", encoding="utf-8")
+    (root / "fixture.txt").write_text("old\n", encoding="utf-8")
+    repo = Repo(root)
+    repo.run("add", ".")
+    repo.run("commit", "-m", "fixture")
+    marker = tmp_path / "marker"
+    helper = _make_marker_script(root / "fixture-clean.sh", marker, "clean")
+    subprocess.run(["git", "config", "filter.fixture.clean", str(helper)], cwd=root, check=True)
+    (root / "fixture.txt").write_text("new\n", encoding="utf-8")
+    agent = cast(Agent, SimpleNamespace(_registry=ToolRegistry(root)))
+    assert await Agent._compute_git_net_diff(agent, "HEAD") is not None
+    assert b"new" in await git_bytes(root, "diff", "--no-ext-diff", "--no-textconv")
+    result = await Host(root)._exec({"argv": ["git", "diff", "--no-color"], "timeout": 5})
+    assert result["code"] == 0
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("returncode,stderr", [(2, "fixture error"), (1, "fixture error")])
+def test_pr1g_filter_config_query_error_blocks_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int, stderr: str
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, returncode, "", stderr)
+
+    monkeypatch.setattr("xsgent.agent.git_state.subprocess.run", fake_run)
+    with pytest.raises(subprocess.SubprocessError, match="拒绝"):
+        run_internal_git(tmp_path, "diff")
+    assert len(calls) == 1
+    assert "config" in calls[0]
+
+
+def test_pr1g_empty_filter_config_is_not_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    monkeypatch.setattr("xsgent.agent.git_state.subprocess.run", fake_run)
+    assert collect_repo_override_flags(tmp_path) == []
+
+
+def test_pr1g_internal_transport_and_custom_merge_driver_are_blocked(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    marker = tmp_path / "marker"
+    helper = _make_marker_script(root / "fixture-merge.sh", marker, "merge")
+    subprocess.run(["git", "config", "merge.fixture.driver", str(helper)], cwd=root, check=True)
+    assert run_internal_git(root, "status").returncode == 0
+    with pytest.raises(subprocess.SubprocessError, match="合并驱动"):
+        run_internal_git(root, "cherry-pick", "HEAD")
+    with pytest.raises(subprocess.SubprocessError, match="传输操作"):
+        run_internal_git(root, "fetch")
+    assert not marker.exists()

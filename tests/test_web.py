@@ -1062,6 +1062,32 @@ async def test_provider_models_uses_unsaved_form_values(
         assert "API 地址" in bad_default["error"]
 
 
+async def test_meta_network_status_matches_strict_execution_gate(site: Site) -> None:
+    from xsgent.agent.sandbox_linux import BwrapProvider, SandboxCapabilities
+
+    site.hub._provider = BwrapProvider(
+        capabilities=SandboxCapabilities(
+            fs_write="verified",
+            fs_read="unavailable",
+            network="verified",
+        )
+    )
+    async with site.browser() as browser:
+        opened = await browser.call("session.open", session="")
+        session_id = opened["meta"]["id"]
+        compat = opened["meta"]["permission"]
+        assert compat["requestedNetwork"] == "deny"
+        assert compat["effectiveNetwork"] == "not-enforced"
+        view = site.hub.views[session_id]
+        view.session.set_permission("strict-on")
+        strict = site.hub._meta(view)["permission"]
+        assert strict["strict"] is True
+        assert strict["requestedNetwork"] == "deny"
+        assert strict["effectiveNetwork"] == "unavailable"
+        view.session.set_permission("network-allow")
+        assert site.hub._meta(view)["permission"]["effectiveNetwork"] == "unavailable"
+
+
 async def test_meta_model_includes_effective_reasoning_effort(site: Site) -> None:
     """Web 模型按钮显示的模型名带当前生效的思考强度档位；auto 不带后缀，且 /effort 补全带说明。"""
     site.hub.settings = site.hub.settings.model_copy(update={"reasoning_effort": "high"})

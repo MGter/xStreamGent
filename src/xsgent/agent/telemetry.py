@@ -105,7 +105,7 @@ def _cached_harness_fingerprint() -> tuple[str, str | None, bool, str | None]:
                 "src/",
                 purpose="internal_query",
                 timeout=3,
-                disable_filters=False,
+                disable_filters=True,
             )
             if st.returncode == 0 and st.stdout.strip():
                 dirty = True
@@ -119,7 +119,7 @@ def _cached_harness_fingerprint() -> tuple[str, str | None, bool, str | None]:
                     "src/",
                     purpose="internal_query",
                     timeout=5,
-                    disable_filters=False,
+                    disable_filters=True,
                 )
                 if diff.returncode == 0:
                     h = hashlib.sha256()
@@ -942,8 +942,9 @@ class TurnAccumulator:
             total_tokens=max(0, current.total_tokens - self.usage_start.total_tokens),
             cached_tokens=max(0, current.cached_tokens - self.usage_start.cached_tokens),
             cache_observed_prompt_tokens=max(
-                0, current.observed_cache_prompt_tokens
-                - self.usage_start.observed_cache_prompt_tokens
+                0,
+                current.observed_cache_prompt_tokens
+                - self.usage_start.observed_cache_prompt_tokens,
             ),
             reasoning_tokens=max(0, current.reasoning_tokens - self.usage_start.reasoning_tokens),
         )

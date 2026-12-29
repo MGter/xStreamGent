@@ -5,6 +5,7 @@ import { api, state } from "./api.js";
 import { getAvatarVersion, renderAvatarButton, syncAvatarsIn } from "./avatars.js";
 import { confirmBox } from "./dialogs.js";
 import { downloadPath } from "./download.js";
+import { permissionNetworkLabel } from "./permission_view.js";
 import { $, attempt, codeView, copyText, diffView, formatElapsed, formatSize, h, icon, iconButton, keyLabel, localLinkCandidate, markdown, openMenu, saveFile, store, toast } from "./util.js";
 import { bindLocalMarkdownImages, markFileRef, openImageLightbox } from "./viewer.js";
 import { renderWelcome, unmountWelcome } from "./welcome.js";
@@ -2221,11 +2222,12 @@ export class ChatPane {
       h("span.chip-chevron", { ariaHidden: "true" }, icon("chevron")),
     );
     this.permission.className = `chip perm ${permission.level}`;
-    this.permission.title = `读写权限：${permission.label}（${keyLabel(state.keys.permission)} 快速切换）`;
-    this.permission.setAttribute("aria-label", `读写权限：${permission.label}`);
+    const networkLabel = permissionNetworkLabel(permission);
+    this.permission.title = `读写权限：${permission.label}；${permission.networkSummary ?? networkLabel}（${keyLabel(state.keys.permission)} 快速切换）`;
+    this.permission.setAttribute("aria-label", `读写权限：${permission.label}；${networkLabel}`);
     this.permission.replaceChildren(
       icon("shield"),
-      h("span.chip-label", {}, permission.label),
+      h("span.chip-label", {}, `${permission.label} · ${networkLabel}`),
       h("span.chip-chevron", { ariaHidden: "true" }, icon("chevron")),
     );
     this.drawAttachments();
