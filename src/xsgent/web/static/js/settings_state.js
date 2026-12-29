@@ -354,10 +354,14 @@ export function sourceTestTarget(kind, row, savedProviders, currentProviders) {
   const draft = normalizeSourceRow(kind, row);
   let endpoint = draft.endpoint;
   if (kind === "searchSources" && draft.providerRef) {
+    if (!["deepseek", "deepseek-official"].includes(draft.protocol)) {
+      throw new Error("当前搜索协议不支持引用模型来源");
+    }
     const id = draft.providerRef;
     const saved = savedProviders.find(provider => provider.id === id);
     const current = currentProviders.find(provider => provider.id === id);
-    if (!saved || !current || saved.enabled === false || current.enabled === false) {
+    if (!saved || !current || saved.enabled === false || current.enabled === false ||
+      !["openai", "openai-chat", "openai-responses", "anthropic"].includes(saved.api)) {
       throw new Error("引用的模型来源尚未保存或已停用，请先保存合法的模型来源");
     }
     const shape = (/** @type {Record<string, any>} */ provider) => canonicalStringify({

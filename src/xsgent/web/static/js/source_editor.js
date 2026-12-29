@@ -58,7 +58,11 @@ export function sourceEditor(kind, store, presets, {
     row[key] = value;
     invalidate(row);
   };
-  const hasUsableKey = row => Boolean(row.providerRef || (!row.clearApiKey && (row.apiKey || row.hasKey)));
+  const hasUsableKey = row => {
+    if (!row.providerRef) return Boolean(!row.clearApiKey && (row.apiKey || row.hasKey));
+    const provider = providerRows().find(item => item.id === row.providerRef);
+    return Boolean(provider && (provider.apiKey || provider.hasKey || provider.apiKeyEnv));
+  };
   const requiresKey = row => speech || presetFor(row)?.requiresKey !== false;
   const validDefault = () => {
     const row = rows.find(row => row.id === store.defaultSourceId);
@@ -262,6 +266,8 @@ export function sourceEditor(kind, store, presets, {
             : !matches ? "返回的目标与确认目标不一致或未建立连接"
             : reply?.ok ? "" : "测试未通过（" + (["auth", "network", "protocol", "rate_limit", "http", "timeout", "response"].includes(reply?.errorKind) ? reply.errorKind : "服务端拒绝") + "）",
           origin: target.origin,
+          generation,
+          revision,
           billed: reply?.billed === true,
           mode,
           empty: reply?.emptyResult === true,
@@ -388,7 +394,15 @@ export function sourceEditor(kind, store, presets, {
     const active = store.defaultSourceId === row.id;
     const testing = testState.inflight?.id === row.id && testState.inflight?.kind === kind;
     const testDisabled = !available() || Boolean(testState.inflight);
-    const result = results.get(row.id);
+    let result = results.get(row.id);
+    if (result) {
+      let validTest = currentRevision() === result.revision
+        && (generations.get(row.id) ?? 0) === result.generation;
+      try {
+        if (validTest) validTest = sourceTestTarget(kind, row, savedProviders(), currentProviders()).origin === result.origin;
+      } catch { validTest = false; }
+      if (!validTest) { results.delete(row.id); result = null; }
+    }
     const resultsContent = testing ? h("div.provider-result", {}, "测试中（不会保存草稿）") :
       result ? h("div.provider-result" + (result.ok ? ".ok" : ".fail"), {},
         h("b", {}, result.ok ? (result.empty ? "连通，合法空结果" : "草稿测试通过") : result.error),
@@ -397,7 +411,8 @@ export function sourceEditor(kind, store, presets, {
       ) : null;
     return h("section.provider-card", { "data-source-id": row.id },
       h("div.provider-head", {}, h("b", {}, row.name || "未命名"),
-        active ? h("span.badge", {}, store.enabled && !readonly ? "当前默认" : "已选默认（未生效）") : null,
+        active ? h("span.badge", {}, store.enabled && !readonly && row.enabled
+          && (!requiresKey(row) || hasUsableKey(row)) ? "默认项（保存后生效）" : "已选默认（未启用或不可用）") : null,
         h("span.badge", {}, row.enabled ? "启用" : "停用"),
         h("span.provider-actions", {},
           button(active ? "已设默认" : "设为默认", () => chooseDefault(row), "", { disabled: !available() || active || !row.enabled }),
