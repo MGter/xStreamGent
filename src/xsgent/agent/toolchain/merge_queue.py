@@ -915,6 +915,11 @@ class MergeQueue:
                 )
             return self._enqueue_unlocked(contract, candidate_commit, worktree_id=worktree_id)
 
+    def _pending_worktrees(self) -> set[str]:
+        from xsgent.agent.worktrees import WorktreeStore
+
+        return WorktreeStore(self.root).pending_settlement_ids()
+
     def _enqueue_unlocked(
         self,
         contract: TaskContract,
@@ -922,6 +927,11 @@ class MergeQueue:
         *,
         worktree_id: str | None = None,
     ) -> QueueCandidate:
+        if worktree_id and worktree_id in self._pending_worktrees():
+            raise MergeQueueError(
+                ERR_QUEUE_DELIVERY_BLOCKED, "候选工作树尚未结算，禁止入队",
+                next_action="人工核对后台写者及工作树状态",
+            )
         repo = self._repo()
         try:
             resolved = repo.run("rev-parse", "--verify", f"{candidate_commit}^{{commit}}").strip()
@@ -1046,6 +1056,13 @@ class MergeQueue:
     ) -> tuple[list[str], list[dict[str, Any]]]:
         """刷新 waiting/queued 状态，返回就绪候选与等待摘要。"""
         candidates = self.state.candidates
+        pending_worktrees = (
+            self._pending_worktrees() if any(c.worktree_id for c in candidates.values()) else set()
+        )
+        for candidate in candidates.values():
+            if candidate.worktree_id in pending_worktrees and candidate.state != "delivered":
+                candidate.state = "blocked"
+                candidate.blocking_reason = "候选工作树尚有待结算写者"
         memo: dict[str, tuple[bool, list[str], list[str]]] = {}
         ready: list[str] = []
         for tid in sorted(candidates):
@@ -1846,6 +1863,19 @@ class MergeQueue:
             )
 
         cands = [candidates[tid] for tid in selected]
+        pending_worktrees = (
+            self._pending_worktrees() if any(c.worktree_id for c in cands) else set()
+        )
+        pending_tasks = [
+            c.contract.task_id for c in cands if c.worktree_id in pending_worktrees
+        ]
+        if pending_tasks:
+            return DeliveryReport(
+                ready=False, consistent=False, mode="blocked", target_ref=self.target_ref,
+                actual_target_head=actual_head, tasks=selected, merge_permission=merge_permission,
+                remaining_risks=["候选工作树尚有待结算写者"],
+                message="禁止交付未结算工作树：" + "、".join(pending_tasks),
+            )
         non_passed = [tid for tid in selected if candidates[tid].state != "passed"]
         if non_passed:
             risks = [_DYNAMIC_DEPENDENCY_RISK]

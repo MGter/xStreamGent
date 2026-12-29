@@ -319,3 +319,24 @@ _run_round 从 643 行拆为外层 91 行与循环体 564 行，不等于总复�
 验收新增：同根双会话读取 ID 冲突、按 scope 压缩/共享磁盘写失效、实际请求视图与历史不一致、重复 ID/裁剪占位、失败与取消前已提交修改、回调异常并发结算、批次元数据不跨批、后置钩子失败仍保留写事实、旧终态不覆盖、继承 contextvar 身份与被替换的内置工具分类。第一轮全量 2809 passed / 16 skipped / 9 failed，均为前批已确认的环境限制（4 IPC、5 Git 祖先）；最终专项 42 passed，扩展的 Agent/goal/gate 专项 109 passed，Ruff / 定向 Pyright 通过，真实跨平台 CI 待推送。
 
 量化：round_phases 对 Agent 私有成员直接引用种类 31 → 28；Agent 删除 _pending_discovery、_spawn_batches、_file_hints，生产源码净增 141 行用于状态范围、确定性证据与结算防护，不宣称 LOC 减重。剩余请求装配/压缩编排仍耦合 Agent；已有文件记录表未替换，未知 shell/外部进程写入仍由版本/摘要检查发现，不宣称所有外部副作用可精确枚举。嵌套运行/重复取消/远端及后台进程写者的完整持久化结算与恢复仍属于 S3。下一步优先收敛 BranchHandle 生命周期、信箱、评审、pending_settlement 的写入口，不增加通用控制器。
+
+
+## 17. 状态所有权专项 S3：分支生命周期 / 信箱 / 评审 / 结算恢复
+
+基准 f38037a。目标是控制真实的状态转移及交付前提，不新增调度框架。
+
+| 边界 | 本批实际落地 |
+|---|---|
+| 分支运行回调与信箱 | Engine 按注册句柄、run_id、活跃/取消/停止状态准入 drain、action、injected、预算/超时提醒，子 Agent 不再直接 append 或跨 run 修改记录；内部提示走 Engine 的信箱持久化，关闭期间拒绝新分支及投递 |
+| 停止及恢复 | BranchSnapshot 持有 stopping、pending_settlement、handoff_id；停止偏序先持久化再等待旧任务清理；禁止暂停清理期间提前唤醒、拒绝停止事务重入，等待稳态不忽略 stopping。旧 runner 即使吞掉取消，也不覆盖暂停/终态；崩溃留下 stopping 标记则恢复为待结算而非自动续跑 |
+| 评审身份与终态 | 生产 branch_review 通过 submit_run_review 验证真实 verifier 当前 run 与目标的指定 verifier 关系；旧评审回调不复活目标，暂停/终止后不再启动孤儿 verifier。先提交通过但 verifier 随后失败/超时，不能自动放行 |
+| 评审恢复 | SavedBranch 保留结构化条目结论与事实摘要；未完整结算的 verifier 在恢复后旧 verdict 失效，须重新逐项举证；目标与 verifier 关系失效则阻塞，不伪造通过 |
+| 后台写者与 Git 结算 | 正常完成、超时、取消均核对子会话/后代的后台进程状态（不把兄弟任务算入）；worktree 分支还检查未结算后代。待结算则不 finish、不交付；二次取消期间已知未结算亦先登记。Git finish 线程取消/异常不得报告成功，已知 pending worktree 由 Engine 统一登记并持久化 |
+| Handoff 与工作树 | 原子预留 handoff ID，避免同根并发争夺同一编号；工作树新增 pending_settlement 状态，阻断 reopen/finish/apply/rm（含 force），prune 保留现场；只读状态/diff 可用于核对。reopen/finish/rm/prune 和待结算标记共用现有仓库级排他锁 |
+| 合并队列 | 当候选明确关联的已登记 worktree 处于 pending_settlement 时，拒绝入队、将已有未交付候选阻塞，并在实际交付前复核；此前通过的候选同样不能绕过待结算标记 |
+
+验收新增：暂停旧任务吞掉取消和并发唤醒、陈旧 run 的提示/阶段回调、停止中断恢复、handoff ID 并发预留、待结算工作树拒绝各类破坏性操作及已通过合并候选、verifier 通过后失败、重启时未结算通过必须重新提交、正常结束/取消/重复取消及后代写者清理。全量首次 2819 passed / 16 skipped / 9 failed（已知 4 IPC 与 5 Git 祖先环境问题）；最终分支、恢复、审查、工作树与合并队列联合专项 80 passed，Ruff/Pyright 通过。官方原生 CI 仍待推送。
+
+真实边界：本批只阻断本进程可见的已知 writer 或已持久化待结算状态；未建立全仓跨进程运行租约，进程崩溃发生在持久化标记之前、远端/脱离进程写者、损坏元数据、同一仓库未关联 worktree ID 的手工提交，以及 drain 与子会话落盘之间的 exactly-once 消费仍需独立证据。待结算状态不提供盲目自动清除；人工必须核验写者退出、候选版本及未提交工作后再重验，不应直接改状态文件绕过门禁。工作树变更锁粒度为仓库级，尚未测性能影响。
+
+本批生产源码净增约 419 行，branch_turn_phases 对 Agent 私有成员引用 19 → 18；所有权收益主要体现在旧回调不能修改新运行、结算事实有可恢复的写入口，而非 LOC 下降。不是完整的分支状态机再造，也不宣称所有生命周期耦合已消除。下一步应停止非证据驱动的拆分，先验证整批提交的官方 CI，再按 E1-preflight 做真实模型配对评测（待作者批准模型与预算），据此决定 S4 减法、W2 前端及剩余风险专项。

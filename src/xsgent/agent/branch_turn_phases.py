@@ -22,7 +22,6 @@ from xsgent.agent.branch import (
     BranchEngine,
     BranchHandle,
     BranchTurnResult,
-    InboxEnvelope,
     RoleKind,
 )
 from xsgent.agent.branch.budget import BUDGET_THRESHOLDS, BudgetAction, BudgetSupervisor
@@ -184,10 +183,14 @@ async def prepare_branch_turn(
         on_status=on_child_status,
         branch_role_kind=child_role_kind,
         context_soft_limit=spec.context_soft_limit if spec is not None else None,
-        take_interjections=handle.drain_inbox,
+        take_interjections=lambda: engine.drain_run_inbox(handle, run_id),
         hard_steer_event=handle.hard_steer_event,
-        on_envelope_injected=handle.record_envelope_injected,
-        on_step_action=handle.record_action,
+        on_envelope_injected=lambda env, step: engine.record_run_injected(
+            handle, run_id, env, step
+        ),
+        on_step_action=lambda step, name, args, result: engine.record_run_action(
+            handle, run_id, step, name, args, result
+        ),
     )
     run_trace = engine.trace_for(run_id) if run_id else None
     child_agent._branch_run_id = run_id
@@ -232,6 +235,7 @@ class BranchHandoffRecorder:
     def __init__(
         self,
         *,
+        engine: BranchEngine,
         parent_session: Session,
         handle: BranchHandle,
         child: Session,
@@ -240,6 +244,7 @@ class BranchHandoffRecorder:
         run_trace: RunTrace | None,
         policy_version: int,
     ) -> None:
+        self._engine = engine
         self._parent_session = parent_session
         self._handle = handle
         self._child = child
@@ -248,7 +253,6 @@ class BranchHandoffRecorder:
         self._run_trace = run_trace
         self._policy_version = policy_version
         self._store = HandoffStore(handoff_root)
-        self.handoff_id: str | None = handle.handoff_id
         self.pending_settlement: bool = False
         self.cleanup_ms: int = 0
 
@@ -291,17 +295,17 @@ class BranchHandoffRecorder:
         elapsed_ms: int,
         remaining_ms: int,
     ) -> None:
-        if self.handoff_id is None:
-            self.handoff_id = self._store.next_handoff_id()
-            self._handle.handoff_id = self.handoff_id
-        revision = self._store.next_revision(self.handoff_id)
+        handoff_id = self._handle.handoff_id or self._store.reserve_handoff_id()
+        if not self._engine.bind_run_handoff(self._handle, self._run_id, handoff_id):
+            return
+        revision = self._store.next_revision(handoff_id)
         pending_ids = [
             str(getattr(item, "id", ""))
             for item in self._handle.acceptance_items
             if getattr(item, "id", "")
         ]
         manifest, untracked = build_manifest(
-            handoff_id=self.handoff_id,
+            handoff_id=handoff_id,
             run_id=self._run_id or "",
             revision=revision,
             root=self._handoff_root,
@@ -325,7 +329,7 @@ class BranchHandoffRecorder:
                 "branch/handoff",
                 {
                     "run_id": self._run_id,
-                    "handoff_id": self.handoff_id,
+                    "handoff_id": handoff_id,
                     "state": "save_failed",
                     "manifest_ref": None,
                     "epoch": manifest.lease_epoch,
@@ -338,7 +342,7 @@ class BranchHandoffRecorder:
             "branch/handoff",
             {
                 "run_id": self._run_id,
-                "handoff_id": self.handoff_id,
+                "handoff_id": handoff_id,
                 "state": "saved",
                 "manifest_ref": ref,
                 "epoch": manifest.lease_epoch,
@@ -383,6 +387,7 @@ def build_budget_supervisor(
 def start_branch_monitors(
     agent: Agent,
     parent_session: Session,
+    engine: BranchEngine,
     handle: BranchHandle,
     ctx: BranchTurnContext,
     *,
@@ -431,16 +436,10 @@ def start_branch_monitors(
                 if action.decision == "wrap_up":
                     agent._on_notice(f"[{snap.branch_id}] 预算进入收尾阶段，停止接收额外工作")
                     with contextlib.suppress(Exception):
-                        handle.inbox.append(
-                            InboxEnvelope(
-                                id=agent._next_web_envelope_id(),
-                                kind="branch_steer",
-                                sender=snap.parent_branch_id,
-                                text=(
-                                    "[预算收尾提醒] 剩余时间预算即将耗尽，请立即停止新探索，"
-                                    "汇总当前已验证结论、已修改文件与剩余未完成项并结束回合。"
-                                ),
-                            )
+                        engine.enqueue_run_notice(
+                            handle, ctx.run_id,
+                            "[预算收尾提醒] 剩余时间预算即将耗尽，请立即停止新探索，"
+                            "汇总当前已验证结论、已修改文件与剩余未完成项并结束回合。",
                         )
                 if action.decision == "expire":
                     if policy_mode == "enforce":
@@ -455,16 +454,10 @@ def start_branch_monitors(
         if child_task.done():
             return
         with contextlib.suppress(Exception):
-            handle.inbox.append(
-                InboxEnvelope(
-                    id=agent._next_web_envelope_id(),
-                    kind="branch_steer",
-                    sender=snap.parent_branch_id,
-                    text=(
-                        "[软超时收口提醒] 已消耗 80% 时间预算，请立即停止新探索，"
-                        "用当前已获取的证据给出阶段性结论、已读/已改文件清单并结束回合。"
-                    ),
-                )
+            engine.enqueue_run_notice(
+                handle, ctx.run_id,
+                "[软超时收口提醒] 已消耗 80% 时间预算，请立即停止新探索，"
+                "用当前已获取的证据给出阶段性结论、已读/已改文件清单并结束回合。",
             )
 
     monitor_task: asyncio.Task[None] | None = None
@@ -593,15 +586,32 @@ async def finalize_branch_turn(
     # A branch may have owned jobs from an earlier turn; do not count unrelated
     # sibling or parent jobs merely because they started during this turn.
     cleanup_started = time.monotonic()
-    if outcome.status in ("timeout", "cancelled"):
-        try:
-            owned_job_ids = [
-                jid for jid, job in _background_mod.JOBS.jobs.items()
-                if job.session_id == ctx.child.id
-            ]
+    cleanup_cancelled = False
+    try:
+        owner_ids = engine.writer_session_ids(handle)
+        owned_job_ids = [
+            jid for jid, job in _background_mod.JOBS.jobs.items()
+            if job.session_id in owner_ids and job.returncode is None
+        ]
+        if owned_job_ids:
             handoff.pending_settlement = await settle_branch_writers(job_ids=owned_job_ids)
-        except Exception:
-            handoff.pending_settlement = True
+        if handle.worktree_id or outcome.status in ("timeout", "cancelled"):
+            handoff.pending_settlement |= engine.has_unsettled_descendants(handle)
+    except asyncio.CancelledError:
+        cleanup_cancelled = True
+        handoff.pending_settlement = True
+    except Exception:
+        handoff.pending_settlement = True
+    async def persist_pending() -> None:
+        handoff.pending_settlement = True
+        if not current_run:
+            return
+        await engine.persist_pending_settlement(handle, ctx.run_id)
+        if outcome.status == "completed":
+            outcome.status = "failed"
+            outcome.error = "后台写者或子分支尚未结算，禁止通过或交付"
+    if handoff.pending_settlement:
+        await persist_pending()
     handoff.cleanup_ms = ms_since(cleanup_started)
     try:
         if (
@@ -611,18 +621,29 @@ async def finalize_branch_turn(
             and agent._registry.remote is None
             and not handoff.pending_settlement
         ):
-            with contextlib.suppress(Exception):
-                rec = await asyncio.to_thread(
-                    agent._worktree_store.finish,
-                    handle.worktree_id,
-                    f"branch {snap.branch_id}: {snap.description}",
-                    auto_discard_empty=(
-                        outcome.completed_run
-                        and outcome.status == "completed"
-                        and not snap.keep_alive
-                    ),
-                )
+            finish_task = asyncio.create_task(asyncio.to_thread(
+                agent._worktree_store.finish,
+                handle.worktree_id,
+                f"branch {snap.branch_id}: {snap.description}",
+                auto_discard_empty=(
+                    outcome.completed_run and outcome.status == "completed" and not snap.keep_alive
+                ),
+            ))
+            try:
+                rec = await asyncio.shield(finish_task)
                 engine.record_worktree_state(handle, ctx.run_id, rec.state)
+            except asyncio.CancelledError:
+                cleanup_cancelled = True
+                # A cancelled await does not stop the Git worker thread. Give it
+                # a chance to settle before allowing the branch to finish.
+                try:
+                    rec = await asyncio.shield(finish_task)
+                    engine.record_worktree_state(handle, ctx.run_id, rec.state)
+                except (asyncio.CancelledError, Exception):
+                    await persist_pending()
+            except Exception:
+                # Unknown partial Git effects are not a successful branch result.
+                await persist_pending()
     finally:
         DEFAULT_FREEZE_REGISTRY.unlink_child(parent_session.id, ctx.child.id)
         with contextlib.suppress(Exception):
@@ -638,6 +659,9 @@ async def finalize_branch_turn(
                 ),
                 remaining_ms=supervisor.remaining_ms() if supervisor is not None else 0,
             )
+
+    if cleanup_cancelled:
+        raise asyncio.CancelledError
 
 
 def build_branch_turn_result(

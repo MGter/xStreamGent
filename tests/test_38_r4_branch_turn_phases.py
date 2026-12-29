@@ -39,12 +39,17 @@ async def test_parent_cancel_updates_outcome_before_cleanup() -> None:
     assert events == ["cancel"]
 
 
+@pytest.mark.parametrize("status,repeat_cancel", [
+    ("cancelled", False), ("completed", False), ("cancelled", True),
+])
 async def test_pending_owned_writer_blocks_finish_and_saves_manifest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, repeat_cancel: bool,
 ) -> None:
     calls: list[Any] = []
     async def settle(*, job_ids: list[str]) -> bool:
         calls.append(("settle", job_ids))
+        if repeat_cancel:
+            raise asyncio.CancelledError
         return True
 
     async def close() -> None:
@@ -53,13 +58,17 @@ async def test_pending_owned_writer_blocks_finish_and_saves_manifest(
     monkeypatch.setattr(loop, "settle_branch_writers", settle)
     monkeypatch.setattr(DEFAULT_FREEZE_REGISTRY, "unlink_child", lambda *a: calls.append("unlink"))
     monkeypatch.setattr(background.JOBS, "jobs", {
-        "owned": SimpleNamespace(session_id="child"),
-        "sibling": SimpleNamespace(session_id="sibling"),
+        "owned": SimpleNamespace(session_id="child", returncode=None),
+        "sibling": SimpleNamespace(session_id="sibling", returncode=None),
+        "nested": SimpleNamespace(session_id="nested-child", returncode=None),
     })
     agent = SimpleNamespace(
         _shared_reads=SimpleNamespace(ingest_tracker=lambda *a, **kw: None),
         _registry=SimpleNamespace(remote=None),
-        _worktree_store=SimpleNamespace(finish=lambda *a, **kw: calls.append("finish")),
+        _worktree_store=SimpleNamespace(
+            finish=lambda *a, **kw: calls.append("finish"),
+            mark_pending_settlement=lambda *_: SimpleNamespace(state="pending_settlement"),
+        ),
     )
     child = SimpleNamespace(id="child", on_branch_usage=object(), usage=TokenUsage())
     ctx = SimpleNamespace(
@@ -78,15 +87,31 @@ async def test_pending_owned_writer_blocks_finish_and_saves_manifest(
         calls.append("usage")
         return True
 
-    engine = SimpleNamespace(reconcile_usage=reconcile)
-    await finalize_branch_turn(
+    async def persist_pending(*_args: Any) -> None:
+        calls.extend(["pending", "worktree-marker"])
+
+    engine = SimpleNamespace(
+        reconcile_usage=reconcile, writer_session_ids=lambda *_: {"child", "nested-child"},
+        has_unsettled_descendants=lambda *_: False,
+        persist_pending_settlement=persist_pending,
+    )
+    outcome = BranchExecutionOutcome(status=cast(Any, status))
+    cleanup = finalize_branch_turn(
         cast(Any, agent), cast(Any, SimpleNamespace(id="parent")), cast(Any, engine),
         cast(Any, handle), cast(Any, ctx),
-        outcome=BranchExecutionOutcome(status="cancelled"),
+        outcome=outcome,
         helper_tasks=(None, None, None), handoff=cast(Any, handoff), supervisor=None,
     )
+    if repeat_cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await cleanup
+    else:
+        await cleanup
+    if status == "completed":
+        assert outcome.status == "failed"
     assert calls == [
-        "usage", ("settle", ["owned"]), "unlink", "close", ("pending_settlement", False)
+        "usage", ("settle", ["owned", "nested"]), "pending", "worktree-marker",
+        "unlink", "close", ("pending_settlement", False)
     ]
     assert handoff.pending_settlement
     assert child.on_branch_usage is None

@@ -63,6 +63,7 @@ WorktreeState = Literal[
     "merged",
     "verify_failed",
     "recovery_required",
+    "pending_settlement",
     "conflict",
     "discarded",
     "broken",
@@ -697,8 +698,25 @@ class WorktreeStore:
         self._save(record)
         return record
 
+    def mark_pending_settlement(self, wt_id: str) -> WorktreeRecord:
+        """Persist a fail-closed marker when a branch writer has not settled."""
+        repo = self._require_repo()
+        with self._workspace_apply_lock(repo):
+            record = self.resolve(wt_id)
+            record.state = "pending_settlement"
+            record.last_error = "branch writers may still be active; manual reconciliation required"
+            self._save(record)
+            return record
+
+    def pending_settlement_ids(self) -> set[str]:
+        return {record.id for record in self._all_records() if record.state == "pending_settlement"}
+
     def reopen(self, wt_id: str) -> WorktreeRecord:
         """把 committed/conflict 的 worktree 重新置为 active，保留 base_commit 继续追改。"""
+        with self._workspace_apply_lock(self._require_repo()):
+            return self._reopen_locked(wt_id)
+
+    def _reopen_locked(self, wt_id: str) -> WorktreeRecord:
         record = self.resolve(wt_id)
         if record.state == "active":
             return record
@@ -728,7 +746,18 @@ class WorktreeStore:
         self, wt_id: str, message: str, *, auto_discard_empty: bool = True
     ) -> WorktreeRecord:
         """提交 worktree 改动并算出统计/越界文件；无改动时按需自动回收为 discarded。"""
+        with self._workspace_apply_lock(self._require_repo()):
+            return self._finish_locked(wt_id, message, auto_discard_empty=auto_discard_empty)
+
+    def _finish_locked(
+        self, wt_id: str, message: str, *, auto_discard_empty: bool,
+    ) -> WorktreeRecord:
         record = self.resolve(wt_id)
+        if record.state == "pending_settlement":
+            raise WorktreeError(
+                ERR_BAD_STATE, "worktree 尚有待结算写者，禁止 finish",
+                next_action="先人工核对后台写者及工作树事实，不自动清除标记",
+            )
         wt_path = Path(record.path)
         if not wt_path.is_dir():
             record.state = "broken"
@@ -827,7 +856,7 @@ class WorktreeStore:
     def status(self, ref: str, *, check_applicable: bool = True) -> dict[str, Any]:
         record = self.resolve(ref)
         repo = self._find_repo_optional()
-        if record.state == "active":
+        if record.state in ("active", "pending_settlement"):
             files, stat, added, deleted = self._refresh_active_stats(record)
             record.changed_files = files
             record.out_of_scope_files = _compute_out_of_scope(files, record.write_scopes)
@@ -836,7 +865,7 @@ class WorktreeStore:
             record.lines_deleted = deleted
         all_records = self._all_records()
         dirty_overlaps, sibling_overlaps = self._compute_overlaps(record, repo, all_records)
-        applicable: bool | None = None
+        applicable: bool | None = False if record.state == "pending_settlement" else None
         conflicts: list[str] = []
         if check_applicable and repo is not None and record.state in ("committed", "conflict"):
             if self._branch_exists(repo, record.branch):
@@ -862,6 +891,8 @@ class WorktreeStore:
         sibling_overlaps: dict[str, list[str]],
         applicable: bool | None,
     ) -> str | None:
+        if record.state == "pending_settlement":
+            return "待结算：先人工确认后台写者和工作区状态，禁止继续修改、合并或删除"
         if record.state == "active":
             return "等待任务完成或先 finish 后再审阅/合并"
         if record.state == "committed":
@@ -897,7 +928,7 @@ class WorktreeStore:
         dirty_set = set(self._dirty_files(repo)) if repo is not None else set()
         rows: list[dict[str, Any]] = []
         for rec in records:
-            if rec.state == "active":
+            if rec.state in ("active", "pending_settlement"):
                 files, stat, added, deleted = self._refresh_active_stats(rec)
                 rec.changed_files = files
                 rec.out_of_scope_files = _compute_out_of_scope(files, rec.write_scopes)
@@ -942,7 +973,7 @@ class WorktreeStore:
         record = self.resolve(ref)
         repo = self._require_repo()
         wt_path = Path(record.path)
-        if record.state == "active" and wt_path.is_dir():
+        if record.state in ("active", "pending_settlement") and wt_path.is_dir():
             wt_repo = Repo(wt_path)
             stat = wt_repo.run("diff", "--stat", record.base_commit, check=False).strip()
             raw_diff = "" if stat_only else wt_repo.run("diff", record.base_commit, check=False)
@@ -1370,7 +1401,16 @@ class WorktreeStore:
             repo.run("branch", "-D", record.branch, check=False)
 
     def rm(self, ref: str, *, force: bool = False, keep_branch: bool = False) -> dict[str, Any]:
+        with self._workspace_apply_lock(self._require_repo()):
+            return self._rm_locked(ref, force=force, keep_branch=keep_branch)
+
+    def _rm_locked(self, ref: str, *, force: bool, keep_branch: bool) -> dict[str, Any]:
         record = self.resolve(ref)
+        if record.state == "pending_settlement":
+            raise WorktreeError(
+                ERR_BAD_STATE, "存在待结算写者，禁止删除 worktree（包括 force）",
+                next_action="人工核对现场后执行恢复",
+            )
         if record.state in ("committed", "conflict") and not force:
             raise WorktreeError(
                 ERR_HAS_CHANGES,
@@ -1396,6 +1436,10 @@ class WorktreeStore:
     def prune(self, *, dry_run: bool = False) -> dict[str, Any]:
         """对账 ``git worktree list --porcelain`` 与 ``.xsgent/worktrees/*.json``。"""
         repo = self._require_repo()
+        with self._workspace_apply_lock(repo):
+            return self._prune_locked(repo, dry_run=dry_run)
+
+    def _prune_locked(self, repo: Repo, *, dry_run: bool) -> dict[str, Any]:
         entries = list_git_worktrees(repo)
         registered_paths: set[str] = set()
         for entry in entries:
@@ -1408,6 +1452,8 @@ class WorktreeStore:
         for rec in records:
             wt_path = Path(rec.path).resolve()
             known_dirs.add(str(wt_path))
+            if rec.state == "pending_settlement":
+                continue
             dir_exists = wt_path.is_dir()
             branch_exists = self._branch_exists(repo, rec.branch)
             in_git = str(wt_path) in registered_paths

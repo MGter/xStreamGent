@@ -193,6 +193,18 @@ class HandoffStore:
                     max_index = max(max_index, int(match.group(1)))
         return f"h-{max_index + 1}"
 
+    def reserve_handoff_id(self) -> str:
+        """Atomically reserve a unique ID even when branches share a root."""
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self._ensure_excluded()
+        while True:
+            handoff_id = self.next_handoff_id()
+            try:
+                self._handoff_dir(handoff_id).mkdir()
+                return handoff_id
+            except FileExistsError:
+                continue
+
     def _handoff_dir(self, handoff_id: str) -> Path:
         if not re.fullmatch(r"h-\d+", handoff_id):
             raise HandoffError("HANDOFF_INVALID_ID", f"非法 handoff_id：{handoff_id!r}")

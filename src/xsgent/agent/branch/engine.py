@@ -465,7 +465,13 @@ class BranchHandle:
     current_run_id: str = ""
     cancel_reason: str = ""
     cancel_source: str = ""
-    handoff_id: str | None = None
+    @property
+    def stopping(self) -> bool:
+        return self.snapshot.stopping
+
+    @property
+    def handoff_id(self) -> str | None:
+        return self.snapshot.handoff_id
 
     @property
     def worktree_id(self) -> str | None:
@@ -762,11 +768,26 @@ class BranchEngine:
         active = {"starting", "running", "awaiting_approval"}
         for saved in state.branches:
             snap = saved.snapshot
+            if snap.stopping:
+                # A crashed stop has no trustworthy writer-exit acknowledgement.
+                snap.stopping = False
+                snap.pending_settlement = True
+                snap.auto_resume = False
+                snap.detail = "上次停止事务中断，需人工核对写者后恢复"
+                if snap.worktree_id and self._worktree_store is not None:
+                    try:
+                        record = self._worktree_store.mark_pending_settlement(snap.worktree_id)
+                        snap.worktree_state = record.state
+                    except Exception as exc:
+                        self._on_notice(
+                            f"[{snap.branch_id}] 恢复时无法隔离待结算工作树：{type(exc).__name__}"
+                        )
             if snap.state in active:
                 snap.state = "paused"
                 snap.phase = "paused"
-                snap.detail = "回合中断，等待恢复"
-                snap.auto_resume = True
+                if not snap.pending_settlement:
+                    snap.detail = "回合中断，等待恢复"
+                snap.auto_resume = not snap.pending_settlement
             handle = BranchHandle(
                 snapshot=snap,
                 snapshot_path=path.parent / f"{snap.child_id}.json",
@@ -781,16 +802,49 @@ class BranchEngine:
                 last_review_approved=saved.last_review_approved,
                 last_review_reason_class=saved.last_review_reason_class,
                 last_review_reran_checks=saved.last_review_reran_checks,
+                last_review_items=saved.last_review_items,
+                last_review_diff_lines=saved.last_review_diff_lines,
+                review_facts=saved.review_facts,
                 last_review_feedback=saved.last_review_feedback,
                 review_retry_count=saved.review_retry_count,
                 acceptance_items=saved.spec.acceptance_items,
                 _engine=self,
             )
+            if handle.reviewer_of is not None and snap.state not in TERMINAL_STATES:
+                # A verdict recorded before a restart was not a completed review
+                # transaction. The new run must inspect and submit afresh.
+                handle.review_submitted = False
+                handle.last_review_approved = None
+                handle.last_review_reason_class = None
+                handle.last_review_reran_checks = None
+                handle.last_review_items = ()
+                handle.last_review_diff_lines = None
+                handle.last_review_feedback = ""
+                handle.review_retry_count = 0
+                if snap.auto_resume:
+                    handle.pending_resume_prompt = (
+                        "上次验收执行未完整结算；请重新核对当前候选与结构化验收条目，"
+                        "重新调用 branch_review，不使用旧运行的通过结论。"
+                    )
             self._handles[snap.child_id] = handle
             self._by_branch_id[snap.branch_id] = handle
             self._order.append(snap.branch_id)
             if snap.branch_id.startswith("branch-") and snap.branch_id[7:].isdigit():
                 self._auto_seq = max(self._auto_seq, int(snap.branch_id[7:]))
+        for handle in self._handles.values():
+            if handle.snapshot.state != "awaiting_review":
+                continue
+            verifier = self._by_branch_id.get(handle.verifier_branch_id or "")
+            if (
+                verifier is None or verifier.snapshot.state in TERMINAL_STATES
+                or verifier.snapshot.pending_settlement
+                or verifier.reviewer_of != handle.snapshot.branch_id
+            ):
+                handle.snapshot.state = "blocked"
+                handle.snapshot.phase = "blocked"
+                handle.snapshot.detail = "恢复时验收事务不完整或已失效，需重新验收"
+                handle.snapshot.last_error = handle.snapshot.detail
+                handle.persist()
         return True
 
     def resume_after_restore(self) -> None:
@@ -798,7 +852,7 @@ class BranchEngine:
         changed = False
         for handle in self._handles.values():
             snap = handle.snapshot
-            if snap.state != "paused" or not snap.auto_resume:
+            if snap.state != "paused" or not snap.auto_resume or snap.pending_settlement:
                 continue
             snap.state = "queued"
             snap.phase = "queued"
@@ -828,16 +882,104 @@ class BranchEngine:
             and handle.current_run_id == run_id
         )
 
+    def _can_accept_run_callback(self, handle: BranchHandle, run_id: str | None) -> bool:
+        return (
+            self._is_current_run(handle, run_id)
+            and handle.snapshot.state in ACTIVE_STATES
+            and not handle.cancel_reason
+            and not handle.stopping
+            and not self._closing
+            and not handle.snapshot.pending_settlement
+        )
+
+    def drain_run_inbox(self, handle: BranchHandle, run_id: str | None) -> list[InboxEnvelope]:
+        if not self._can_accept_run_callback(handle, run_id):
+            return []
+        return handle.drain_inbox()
+
+    def record_run_action(
+        self, handle: BranchHandle, run_id: str | None, step: int,
+        tool_name: str, arguments: str, result: str,
+    ) -> None:
+        if self._can_accept_run_callback(handle, run_id):
+            handle.record_action(step, tool_name, arguments, result)
+
+    def record_run_injected(
+        self, handle: BranchHandle, run_id: str | None, env: InboxEnvelope, step: int
+    ) -> None:
+        if self._can_accept_run_callback(handle, run_id):
+            handle.record_envelope_injected(env, step)
+
+    def enqueue_run_notice(
+        self, handle: BranchHandle, run_id: str | None, text: str
+    ) -> bool:
+        if not self._can_accept_run_callback(handle, run_id):
+            return False
+        self.deliver_envelope(handle.snapshot.branch_id, InboxEnvelope(
+            id=self._next_env_id(), kind="branch_steer",
+            sender=handle.snapshot.parent_branch_id, text=text, wake=False,
+        ))
+        return True
+
+    def bind_run_handoff(
+        self, handle: BranchHandle, run_id: str | None, handoff_id: str
+    ) -> bool:
+        if not self._is_current_run(handle, run_id):
+            return False
+        if handle.handoff_id not in (None, handoff_id):
+            return False
+        handle.snapshot.handoff_id = handoff_id
+        handle.persist()
+        return True
+
+    def writer_session_ids(self, handle: BranchHandle) -> set[str]:
+        """The branch and descendants, never unrelated parent/sibling sessions."""
+        return {handle.snapshot.child_id} | {
+            other.snapshot.child_id for other in self._handles.values()
+            if self._is_descendant_of(other, handle.snapshot.branch_id)
+        }
+
+    def has_unsettled_descendants(self, handle: BranchHandle) -> bool:
+        return any(
+            self._is_descendant_of(other, handle.snapshot.branch_id)
+            and (other.snapshot.pending_settlement or other.stopping
+                 or other.snapshot.state in ACTIVE_STATES | {"queued", "awaiting_review"})
+            for other in self._handles.values()
+        )
+
+    def mark_pending_settlement(self, handle: BranchHandle, run_id: str | None) -> bool:
+        if not self._is_current_run(handle, run_id):
+            return False
+        handle.snapshot.pending_settlement = True
+        handle.snapshot.auto_resume = False
+        handle.snapshot.detail = "后台写者或清理尚未结算，禁止自动续跑或交付"
+        handle.persist()
+        self._notify()
+        return True
+
+    async def persist_pending_settlement(
+        self, handle: BranchHandle, run_id: str | None
+    ) -> None:
+        """Mark the branch first, then quarantine the known local worktree."""
+        if not self.mark_pending_settlement(handle, run_id):
+            return
+        if handle.worktree_id and self._worktree_store is not None:
+            try:
+                record = await asyncio.shield(asyncio.to_thread(
+                    self._worktree_store.mark_pending_settlement, handle.worktree_id,
+                ))
+                self.record_worktree_state(handle, run_id, record.state, persist=True)
+            except Exception as exc:
+                self._on_notice(
+                    f"[{handle.snapshot.branch_id}] 无法写入工作树待结算标记：{type(exc).__name__}"
+                )
+
     def record_phase(
         self, handle: BranchHandle, run_id: str | None, phase: StatusPhase, detail: str
     ) -> bool:
         """Only the active run may advance its UI phase and approval state."""
         snap = handle.snapshot
-        if (
-            not self._is_current_run(handle, run_id)
-            or snap.state not in ACTIVE_STATES
-            or handle.cancel_reason
-        ):
+        if not self._can_accept_run_callback(handle, run_id):
             return False
         snap.phase = str(phase)
         snap.detail = detail
@@ -1556,15 +1698,23 @@ class BranchEngine:
         def parts(path: str) -> tuple[str, ...]:
             return Path(os.path.normcase(os.path.normpath(path.strip().replace("\\", "/")))).parts
 
-        if not spec.write_scopes and not spec.worktree_id:
-            return None
         wanted = [parts(scope) for scope in spec.write_scopes]
         for other in self._handles.values():
             snap = other.snapshot
-            if snap.state not in ACTIVE_STATES and snap.state != "awaiting_review":
+            if (
+                snap.state not in ACTIVE_STATES and snap.state != "awaiting_review"
+                and not other.stopping and not snap.pending_settlement and not other._slot_held
+            ):
                 continue
             if spec.worktree_id and spec.worktree_id == snap.worktree_id:
                 return f"与 @{snap.branch_id} 共用 {spec.worktree_id}"
+            if (
+                (snap.pending_settlement or other.stopping)
+                and not spec.worktree_id and not snap.worktree_id
+                and (not spec.write_scopes or not snap.write_scopes)
+            ):
+                return f"共享工作区 @{snap.branch_id} 存在未结算写者且范围不明"
+
             for scope in snap.write_scopes:
                 current = parts(scope)
                 for path in wanted:
@@ -1575,6 +1725,8 @@ class BranchEngine:
 
     def spawn_handle(self, spec: BranchSpec) -> BranchHandle:
         """同步注册并启动（或排队）一个分支句柄。"""
+        if self._closing or self._closed:
+            raise BranchControlError(BRANCH_NOT_RESUMABLE, "引擎正在关闭，禁止创建新分支")
         self._require_budget()
         self._require_acceptance_when_verify(spec)
         parent_depth = max(0, spec.depth - 1)
@@ -1744,6 +1896,8 @@ class BranchEngine:
                 handle = self._by_branch_id.get(bid)
                 if handle is None or handle.snapshot.state != "queued":
                     continue
+                if handle.stopping or handle.snapshot.pending_settlement:
+                    continue
                 # 检查依赖失败/阻塞
                 failed_dep: tuple[str, str] | None = None
                 all_ready = True
@@ -1753,6 +1907,9 @@ class BranchEngine:
                         failed_dep = (dep_id, "missing")
                         break
                     dstate = dep.snapshot.state
+                    if dep.snapshot.pending_settlement:
+                        failed_dep = (dep_id, "pending_settlement")
+                        break
                     if dstate in DEP_FAILED_STATES:
                         failed_dep = (dep_id, dstate)
                         break
@@ -1833,6 +1990,14 @@ class BranchEngine:
         handle.last_active_mono = handle.started_mono
 
         async def _run() -> None:
+            if (
+                handle.stopping or self._closing or handle.snapshot.pending_settlement
+                or handle.snapshot.state != "starting"
+            ):
+                self._release_slot(handle)
+                handle.persist()
+                self._notify()
+                return
             handle.snapshot.state = "running"
             handle.snapshot.phase = "running"
             handle.snapshot.turns += 1
@@ -1855,9 +2020,8 @@ class BranchEngine:
                     branch_id=handle.snapshot.branch_id,
                     turn=handle.snapshot.turns,
                 )
-            await self._notify_async()
-
             try:
+                await self._notify_async()
                 result = await runner(handle, prompt, initial_messages)
             except asyncio.CancelledError:
                 self.mark_cancel(handle, "parent_cancelled", "parent")
@@ -1910,6 +2074,21 @@ class BranchEngine:
                     answer="",
                     error=f"{type(exc).__name__}: {exc}",
                 )
+
+            if handle.stopping or handle.snapshot.state not in ACTIVE_STATES:
+                handle.snapshot.usage = _merge_usage(handle.snapshot.usage, result.usage)
+                self._release_slot(handle)
+                handle.persist()
+                self._schedule_queued_branches()
+                await self._notify_async()
+                return
+            if handle.snapshot.pending_settlement and result.status == "completed":
+                result = replace(
+                    result, status="failed",
+                    error="后台写者尚未结算，禁止通过或交付",
+                )
+            elif handle.cancel_reason and result.status == "completed":
+                result = replace(result, status="cancelled", error="已请求取消，禁止完成回写")
 
             handle.snapshot.usage = _merge_usage(handle.snapshot.usage, result.usage)
             handle.snapshot.last_error = result.error
@@ -2059,13 +2238,17 @@ class BranchEngine:
         wt_id = handle.worktree_id
         if wt_id and self._worktree_store is not None:
             try:
-                rec = await asyncio.to_thread(
+                rec = await asyncio.shield(asyncio.to_thread(
                     self._worktree_store.finish,
                     wt_id,
                     f"branch {handle.snapshot.branch_id}: {handle.snapshot.description}",
-                )
+                ))
                 handle.snapshot.worktree_state = rec.state
+            except asyncio.CancelledError:
+                await self.persist_pending_settlement(handle, handle.current_run_id)
+                raise
             except Exception as exc:
+                await self.persist_pending_settlement(handle, handle.current_run_id)
                 handle.review_facts = {
                     "errors": [f"worktree finish 失败：{exc}"],
                     "diff_lines_total": 0,
@@ -2079,7 +2262,12 @@ class BranchEngine:
 
     async def _enter_awaiting_review(self, handle: BranchHandle, result: BranchTurnResult) -> None:
         wt_facts = await self._collect_worktree_facts(handle)
-        if handle.snapshot.state in TERMINAL_STATES:
+        if handle.snapshot.pending_settlement and handle.snapshot.state in ACTIVE_STATES:
+            self._transition_blocked(handle, "工作树 finish 未可靠结算，禁止启动验收")
+            self._schedule_queued_branches()
+            await self._notify_async()
+            return
+        if handle.snapshot.state not in ACTIVE_STATES or handle.stopping:
             # 采集 worktree 状态期间分支可能已被 stop/prune：严禁再拉起孤儿 verifier
             self._release_slot(handle)
             handle.persist()
@@ -2096,6 +2284,8 @@ class BranchEngine:
         self.graph.append("branch/awaiting_review", branch_id=handle.snapshot.branch_id)
         await self._notify_async()
 
+        if handle.snapshot.state != "awaiting_review" or handle.stopping:
+            return
         if self._check_budget():
             used = self.total_tokens_used()
             self._transition_blocked(
@@ -2181,6 +2371,28 @@ class BranchEngine:
             verifier.add_event("queued", "等待空闲执行槽位以启动 verifier")
             verifier.persist()
         await self._notify_async()
+
+    def submit_run_review(
+        self, branch_id: str, *, reviewer: str, run_id: str | None,
+        approve: bool, feedback: str = "", reason_class: ReviewReasonClass | None = None,
+        reran_checks: bool | None = None, items: Sequence[ReviewItemVerdict] | None = None,
+    ) -> dict[str, Any]:
+        target = self.resolve(branch_id)
+        verifier = self._by_branch_id.get(reviewer)
+        if (
+            verifier is None or not self._can_accept_run_callback(verifier, run_id)
+            or verifier.reviewer_of != target.snapshot.branch_id
+            or target.verifier_branch_id != reviewer
+            or target.snapshot.state != "awaiting_review"
+            or target.stopping or target.snapshot.pending_settlement
+        ):
+            raise BranchControlError(
+                SIGNAL_INVALID, "验收请求不属于目标当前有效 verifier run",
+            )
+        return self.submit_review(
+            branch_id, reviewer=reviewer, approve=approve, feedback=feedback,
+            reason_class=reason_class, reran_checks=reran_checks, items=items,
+        )
 
     def submit_review(
         self,
@@ -2291,7 +2503,13 @@ class BranchEngine:
         target = self._by_branch_id.get(target_id)
 
         # 目标已非 awaiting_review（例如被 stop/prune/close）：立即释放 verifier 槽位退出，严禁复活
-        if target is None or target.snapshot.state != "awaiting_review":
+        if (
+            target is None or target.snapshot.state != "awaiting_review"
+            or target.verifier_branch_id != verifier.snapshot.branch_id
+            or target.stopping or target.snapshot.pending_settlement
+        ):
+            if verifier.snapshot.state in TERMINAL_STATES:
+                return
             v_final_orphan: BranchState = (
                 "completed" if result.status == "completed" else result.status
             )
@@ -2300,6 +2518,18 @@ class BranchEngine:
             self._release_slot(verifier)
             verifier.persist()
             self._record_verifier_end(verifier, reason="target_not_awaiting_review")
+            self._schedule_queued_branches()
+            await self._notify_async()
+            return
+
+        if verifier.snapshot.pending_settlement:
+            verifier.snapshot.state = "failed"
+            verifier.snapshot.phase = "failed"
+            self._release_slot(verifier)
+            verifier.persist()
+            self._record_verifier_end(verifier, reason="pending_settlement")
+            target.verifier_branch_id = None
+            self._transition_blocked(target, "验收分支存在待结算写者，禁止自动放行或续修")
             self._schedule_queued_branches()
             await self._notify_async()
             return
@@ -2361,8 +2591,8 @@ class BranchEngine:
             verifier.last_review_diff_lines = None
             verifier.last_review_feedback = reject_feedback
 
-        elif not verifier.review_submitted:
-            # verifier 执行异常/超时：同样安全退回而非放行
+        elif result.status != "completed":
+            # 即使先前提交了通过，verifier 异常/超时也不能作为有效验收。
             self._review_seq += 1
             reject_feedback = (
                 f"验收分支异常结束（{result.status}: {result.error or ''}），安全拒绝自动放行。"
@@ -2398,7 +2628,11 @@ class BranchEngine:
         verifier.persist()
         self._record_verifier_end(verifier)
 
-        if target is None or target.snapshot.state != "awaiting_review":
+        if (
+            target is None or target.snapshot.state != "awaiting_review"
+            or target.verifier_branch_id != verifier.snapshot.branch_id
+            or target.stopping or target.snapshot.pending_settlement
+        ):
             self._schedule_queued_branches()
             await self._notify_async()
             return
@@ -2539,7 +2773,10 @@ class BranchEngine:
                     rec = await asyncio.to_thread(self._worktree_store.reopen, target.worktree_id)
                     target.snapshot.worktree_state = rec.state
             # reopen await 期间若 target 被 stop/prune，绝不复活
-            if target.snapshot.state in TERMINAL_STATES:
+            if (
+                target.snapshot.state not in ("starting", "awaiting_review")
+                or target.stopping or target.snapshot.pending_settlement
+            ):
                 if slot_reserved:
                     self._release_slot(target)
                 self._schedule_queued_branches()
@@ -2659,6 +2896,8 @@ class BranchEngine:
         caller_branch_id: str = "trunk",
     ) -> dict[str, Any]:
         """向目标分支投递统一信封（供 branch_send 与 Phase 2 SignalRouter 共用）。"""
+        if self._closing or self._closed:
+            raise BranchControlError(BRANCH_NOT_RESUMABLE, "引擎正在关闭，请恢复后重试投递")
         h = self.resolve(ref, caller_branch_id=caller_branch_id)
         if h.snapshot.state in TERMINAL_STATES:
             wt_hint = (
@@ -2677,8 +2916,29 @@ class BranchEngine:
                 },
             )
 
+        if env.wake and (
+            h.stopping or h.snapshot.pending_settlement or self._closing
+            or (
+                h.snapshot.state in ("idle", "paused")
+                and h.current_task is not None and not h.current_task.done()
+            )
+        ):
+            raise BranchControlError(
+                BRANCH_NOT_RESUMABLE, "分支仍在停止、关闭或结算中，禁止唤醒",
+                next_action="等待当前执行结算；pending_settlement 需人工核对写者",
+            )
         woken = False
         if h.snapshot.state in ("idle", "paused") and env.wake:
+            if h.reviewer_of is not None:
+                target = self._by_branch_id.get(h.reviewer_of)
+                if (target is None or target.snapshot.state != "awaiting_review"
+                        or target.verifier_branch_id != h.snapshot.branch_id or target.stopping):
+                    raise BranchControlError(BRANCH_NOT_RESUMABLE, "验收目标已失效，禁止唤醒")
+            if h.spawn_spec is not None and self._write_conflict(h.spawn_spec):
+                raise BranchControlError(
+                    BRANCH_NOT_RESUMABLE, "另一分支仍持有写入范围，禁止唤醒",
+                    next_action="等待相关分支完成结算",
+                )
             self._require_budget()
             if self.active_count >= self.max_active_branches:
                 raise BranchControlError(
@@ -2774,7 +3034,7 @@ class BranchEngine:
         start_rev_seq = self._review_seq
 
         def _is_steady(h: BranchHandle) -> bool:
-            return h.snapshot.state in STEADY_STATES
+            return h.snapshot.state in STEADY_STATES and not h.stopping
 
         def _interrupt_reason() -> str | None:
             if interruptible and caller_branch_id == "trunk":
@@ -2838,6 +3098,31 @@ class BranchEngine:
     ) -> dict[str, Any]:
         """`branch_stop` 实现：暂停/停止/关闭分支，绝不自动删除 worktree。"""
         h = self.resolve(ref, caller_branch_id=caller_branch_id)
+        if h.stopping:
+            raise BranchControlError(
+                BRANCH_NOT_RESUMABLE, "该分支已有停止事务正在结算",
+                next_action="等待停止完成后再操作",
+            )
+        h.snapshot.stopping = True
+        h.persist()
+        try:
+            return await self._stop_handle(
+                h, reason=reason, close=close, pause=pause, target_state=target_state
+            )
+        except asyncio.CancelledError:
+            h.snapshot.pending_settlement = True
+            h.snapshot.auto_resume = False
+            raise
+        finally:
+            h.snapshot.stopping = False
+            h.persist()
+            self._schedule_queued_branches()
+            self._notify()
+
+    async def _stop_handle(
+        self, h: BranchHandle, *, reason: str, close: bool,
+        pause: bool, target_state: BranchState | None,
+    ) -> dict[str, Any]:
         if pause:
             if h.snapshot.state in TERMINAL_STATES:
                 raise BranchControlError(
@@ -3219,6 +3504,9 @@ class BranchEngine:
     async def aclose(self, *, pause: bool = False) -> None:
         """取消活跃任务并保留现场；pause=True 时转为可跨回合恢复的暂停态。"""
         self._closing = True
+        for h in self._handles.values():
+            if h.current_task is not None and not h.current_task.done():
+                h.snapshot.stopping = True
         if pause:
             for h in self._handles.values():
                 if h.snapshot.state in ACTIVE_STATES:
@@ -3252,18 +3540,18 @@ class BranchEngine:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
         for h in self._handles.values():
+            h.snapshot.stopping = False
             self._release_slot(h)
             if pause and h.snapshot.state in ACTIVE_STATES:
                 h.snapshot.state = "paused"
                 h.snapshot.phase = "paused"
                 h.snapshot.auto_resume = True
                 h.snapshot.detail = "回合结束，等待下一回合恢复"
-                h.persist()
+            h.persist()
             if h.on_close is not None:
                 with contextlib.suppress(Exception):
                     await h.on_close()
-        if pause:
-            self.save_state()
+        self.save_state()
         self._closed = True
 
 

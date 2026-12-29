@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -14,6 +14,7 @@ from xsgent.agent.branch.models import (
     BranchSpec,
     ContextMode,
     InboxEnvelope,
+    ReviewItemVerdict,
     ReviewReasonClass,
     Signal,
 )
@@ -38,6 +39,9 @@ class SavedBranch(BaseModel):
     review_retry_count: int
     last_review_reason_class: ReviewReasonClass | None = None
     last_review_reran_checks: bool | None = None
+    last_review_items: tuple[ReviewItemVerdict, ...] = ()
+    last_review_diff_lines: int | None = None
+    review_facts: dict[str, Any] = Field(default_factory=dict)
 
     @classmethod
     def capture(cls, handle: BranchHandle) -> SavedBranch:
@@ -55,6 +59,9 @@ class SavedBranch(BaseModel):
             review_retry_count=handle.review_retry_count,
             last_review_reason_class=handle.last_review_reason_class,
             last_review_reran_checks=handle.last_review_reran_checks,
+            last_review_items=handle.last_review_items,
+            last_review_diff_lines=handle.last_review_diff_lines,
+            review_facts=handle.review_facts,
         )
 
 

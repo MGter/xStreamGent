@@ -2241,6 +2241,7 @@ class Agent:
             return prepared
 
         handoff = BranchHandoffRecorder(
+            engine=engine,
             parent_session=parent_session,
             handle=handle,
             child=prepared.child,
@@ -2258,6 +2259,7 @@ class Agent:
         helper_tasks = start_branch_monitors(
             self,
             parent_session,
+            engine,
             handle,
             prepared,
             child_task=child_task,
@@ -5668,8 +5670,9 @@ class Agent:
                     else None
                 )
                 return json.dumps(
-                    engine.submit_review(
+                    engine.submit_run_review(
                         args.branch_id,
+                        run_id=self._branch_run_id,
                         approve=args.approve,
                         feedback=args.feedback,
                         reviewer=caller,

@@ -664,6 +664,9 @@ class BranchSnapshot:
     isolation: Literal["none", "worktree"] = "none"
     worktree_id: str | None = None
     worktree_state: str | None = None
+    pending_settlement: bool = False
+    stopping: bool = False
+    handoff_id: str | None = None
     verify: bool = False
     review_rounds: int = 0
     last_review_approved: bool | None = None
@@ -748,6 +751,9 @@ class BranchSnapshot:
             isolation=isolation,
             worktree_id=data.get("worktree_id"),
             worktree_state=data.get("worktree_state"),
+            pending_settlement=bool(data.get("pending_settlement", False)),
+            stopping=bool(data.get("stopping", False)),
+            handoff_id=data.get("handoff_id"),
             verify=bool(data.get("verify", False)),
             review_rounds=int(data.get("review_rounds") or 0),
             last_review_approved=last_review_approved,
@@ -809,6 +815,9 @@ class BranchSnapshot:
             "last_review_summary": self.last_review_summary[:MAX_REVIEW_SUMMARY_CHARS],
             "worktree_id": self.worktree_id,
             "worktree_state": self.worktree_state,
+            "pending_settlement": self.pending_settlement,
+            "stopping": self.stopping,
+            "handoff_id": self.handoff_id,
             "keep_alive": self.keep_alive,
             "verify": self.verify,
             "elapsed": elapsed,
