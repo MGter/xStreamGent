@@ -6,7 +6,7 @@
 
 [e6b2545 / GitHub Actions 52502613455](https://github.com/MGter/xStreamGent/actions/runs/52502613455) 五项全绿：Linux 2869 passed / 25 skipped（4 collection warnings），Windows 322 passed / 16 skipped，Linux 原生严格 bwrap 1 passed，真实 Chromium 14 passed；Ruff、Pyright（0 errors）、JS 55 项、局部 checkJs、协议生成及 eval fake/dry-run 均通过。实际 wheel 安装态验证见 41-E/F 记录。**不代表真实模型评测或 Windows Desktop 实机安装已完成。**
 
-下一阶段以 [0042 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md) 为执行索引：真实模型 E1（待作者授权）、W2 剩余竞态和跨客户端设置 CAS、Core 写者/崩溃/交付恢复、七套皮肤视觉基线和性能实测。以下旧记录保留各自历史证据，不将当时待实施项误作当前缺口。
+下一阶段以 [0042 合并版 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md) 为执行索引：真实模型 E1（12 次试点 + 48 次续跑；待作者授权及评测器暂停/恢复门禁）、W2 剩余竞态和跨客户端设置 CAS、Core 写者/崩溃/交付恢复、七套皮肤视觉基线和性能实测。以下旧记录保留各自历史证据，不将当时待实施项误作当前缺口。
 
 ## 历史基准（0038 首批，03c4a79）
 
