@@ -293,7 +293,7 @@ async def _source_probe(hub: Any, req: SpeechTestRequest | SearchTestRequest) ->
                 result = await source_service.test_search_source(
                     req.draft, store, model_providers=providers
                 )
-            return result.payload()
+            return SourceTestResponse.model_validate(result.payload())
         except (SettingsConflictError, SettingsRecoveryRequired) as exc:
             raise _settings_error(exc) from None
         except (ValueError, ConfigError, OSError):
