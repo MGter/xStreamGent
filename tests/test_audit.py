@@ -234,7 +234,7 @@ async def test_agent_emits_structured_telemetry_and_skill_channels(tmp_path: Pat
             with tarfile.open(out_file, "r:gz") as tf:
                 names = set(tf.getnames())
                 assert {"manifest.json", "audit.json", "audit.md", "audit.html"} <= names
-                assert f"sessions/{session.id}.jsonl" in names
+                assert not any(name.startswith("sessions/") for name in names)
 
 
 def test_redaction_and_dry_run_never_echo_secrets(tmp_path: Path) -> None:

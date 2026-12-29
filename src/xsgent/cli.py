@@ -1944,13 +1944,8 @@ def audit_export(
 ) -> None:
     """导出单会话审计包或跨会话趋势报告。"""
     from xsgent.app.audit import (
-        build_multi_session_audit,
-        dry_run_scan,
         export_session_audit,
-        format_multi_text,
         parse_since_days,
-        redact_audit_payload,
-        render_multi_html,
     )
 
     store = SessionStore()
@@ -1959,33 +1954,39 @@ def audit_export(
     if multi or since is not None:
         since_days = None if (since is None or since.lower() == "all") else parse_since_days(since)
         since_tag = since or "all"
-        raw_multi = build_multi_session_audit(
-            store,
-            since_days=since_days,
-            cwd=cwd,
-            archetype=archetype,
-            correlate_runtime_log=correlate_runtime_log,
+        if unsafe_no_redact:
+            raise click.ClickException("旧导出已禁用不脱敏模式")
+        from datetime import UTC, datetime, timedelta
+
+        from xsgent.app.audit.exporter import (
+            project_multi_stats_only,
+            render_multi_stats_html,
+            render_multi_stats_text,
+            write_private_audit_text,
         )
+        from xsgent.app.audit.scoped_export import ExportSelection, _build_scoped_artifacts
+
+        now = datetime.now(UTC)
+        selection = ExportSelection(
+            time_from=(now - timedelta(days=since_days)).isoformat()
+            if since_days is not None
+            else None,
+            time_to=now.isoformat() if since_days is not None else None,
+            workspaces=[str(cwd)] if cwd else None,
+            archetypes=[archetype] if archetype else None,
+            redact_profile=profile,  # type: ignore[arg-type]
+        )
+        _, artifacts, _, red, _ = _build_scoped_artifacts(store, selection)
+        multi_doc = project_multi_stats_only(json.loads(artifacts["summary/audit-multi.json"]))
         if dry_run:
-            scan = dry_run_scan(
-                raw_multi,
-                profile=effective_profile,  # type: ignore[arg-type]
-                workspace=str(cwd or ""),
-            )
             click.echo(
                 json.dumps(
-                    {"dry_run": True, "scope": raw_multi["scope"], "redaction": scan.to_dict()},
+                    {"dry_run": True, "scope": multi_doc["scope"], "redaction": red.to_dict()},
                     ensure_ascii=False,
                     indent=2,
                 )
             )
             return
-        multi_doc, red = redact_audit_payload(
-            raw_multi,
-            profile=effective_profile,  # type: ignore[arg-type]
-            workspace=str(cwd or ""),
-            allow_unredacted=unsafe_no_redact,
-        )
         if fmt == "bundle":
             from xsgent.app.audit.exporter import export_multi_bundle
 
@@ -1997,16 +1998,15 @@ def audit_export(
             )
             return
         if fmt == "html":
-            content = render_multi_html(multi_doc)
+            content = render_multi_stats_html(multi_doc)
             target = out_path or Path(f"audit-multi-{since_tag}.html")
         elif fmt == "md":
-            content = format_multi_text(multi_doc, by_model=True) + "\n"
+            content = render_multi_stats_text(multi_doc)
             target = out_path or Path(f"audit-multi-{since_tag}.md")
         else:
             content = json.dumps(multi_doc, ensure_ascii=False, indent=2) + "\n"
             target = out_path or Path(f"audit-multi-{since_tag}.json")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        write_private_audit_text(target, content)
         click.echo(
             f"已导出跨会话审计报告：{target}（{multi_doc['scope']['session_count']} 个会话） · "
             f"脱敏档位 {red.profile}（命中 {red.hits} 处）"
@@ -2110,7 +2110,11 @@ def audit_bundle(
     )
 
     store = SessionStore()
-    effective_profile = "none" if unsafe_no_redact else redact_profile
+    if unsafe_no_redact:
+        raise click.ClickException("安全 ZIP 不支持关闭脱敏")
+    if not preview and not session_ids:
+        raise click.ClickException("请先预览，再使用 --session 明确选择导出会话")
+    effective_profile = redact_profile
     selection = ExportSelection(
         time_from=time_from,
         time_to=time_to,

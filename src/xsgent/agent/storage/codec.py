@@ -91,8 +91,10 @@ def _zstd_decompress(data: bytes, expected_size: int | None) -> bytes:
         # python-zstandard：流式解压无需预知明文大小
         dctx = mod.ZstdDecompressor()
         with dctx.stream_reader(io.BytesIO(data)) as reader:
-            return bytes(reader.read())
-    del expected_size
+            return bytes(reader.read(expected_size + 1 if expected_size is not None else -1))
+    if expected_size is not None:
+        with mod.ZstdFile(io.BytesIO(data), "rb") as reader:
+            return bytes(reader.read(expected_size + 1))
     return bytes(mod.decompress(data))
 
 
@@ -101,8 +103,10 @@ def _gzip_compress(data: bytes) -> bytes:
 
 
 def _gzip_decompress(data: bytes, expected_size: int | None) -> bytes:
-    del expected_size
-    return gzip.decompress(data)
+    if expected_size is None:
+        return gzip.decompress(data)
+    with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as reader:
+        return reader.read(expected_size + 1)
 
 
 def compress_bytes(data: bytes, codec: str) -> bytes:

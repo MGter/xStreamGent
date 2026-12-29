@@ -1,5 +1,6 @@
 // Web 端会话审计与统计图表模块（设计 0010 §7.1–§7.3）。
 import { isCurrentComicVariant } from "./appearance.js";
+import { openAuditExport } from "./audit_export_ui.js";
 // 外部 ES 模块加载，严格遵守 _CSP（无内联脚本、零外部依赖）。
 import { api } from "./api.js";
 import {
@@ -714,7 +715,12 @@ function appendContextRoiCard(root, audit) {
     makeMiniKpis([
       ["压缩后重读", fmtPct(pcr.reread_rate)],
       ["未消费读取", fmtPct(reD.wasted_read_rate)],
-      ["静默裁剪", `${ct.calls_trimmed || 0} 次`],
+      ["上下文裁剪/折叠", `${ct.calls_trimmed || 0} 次`],
+      ...(ct.hard_trim_calls != null ? [
+        ["硬裁剪", `${ct.hard_trim_calls} 次`],
+        ["滚动折叠", `${ct.rolling_fold_calls ?? "—"} 次`],
+        ["类别未知", `${ct.unknown_trim_calls ?? "—"} 次`],
+      ] : []),
       ["冷启动(异/TTL)", `${unexpN}/${ttlN}`],
       ["估算均偏", bias],
       ["P50 / P95", `${fmtRatioX(cal.ratio_p50)} / ${fmtRatioX(cal.ratio_p95)}`],
@@ -1286,7 +1292,7 @@ function renderSingle(audit, state) {
   const downloads = h(
     "div.audit-downloads",
     {},
-    ...[["html", "HTML 图表"], ["json", "JSON"], ["md", "Markdown"], ["bundle", "证据包"]].map(([fmt, label]) =>
+    ...[["html", "HTML 图表"], ["json", "JSON"], ["md", "Markdown"], ["bundle", "统计包"]].map(([fmt, label]) =>
       h("a.button.audit-dl", { href: auditExportUrl(audit.session.id, fmt, state.redact), download: "" }, icon("download"), label)
     )
   );
@@ -2718,6 +2724,7 @@ export function createAuditPanel(getSessionId) {
       ...(archSelect ? [archSelect] : []),
       ...(redactSelect ? [redactSelect] : []),
       scopeSelect,
+      h("button", { type: "button", onclick: openAuditExport }, "作用域导出"),
       iconButton("refresh", "刷新审计统计", () => refresh())
     );
   }

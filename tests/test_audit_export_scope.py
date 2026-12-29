@@ -116,9 +116,7 @@ def test_preview_and_hierarchical_zip_stats_only_vs_full_text(tmp_path: Path) ->
         assert "summary/audit-multi.json" in names
         assert not any(n.endswith("transcript.md") for n in names)
         assert not any(n.endswith("events.jsonl") for n in names)
-        assert any(
-            n.startswith("hierarchy/2026-12-29/WS_001/SESSION_001/metrics.json") for n in names
-        )
+        assert any(n.startswith("hierarchy/DAY_001/WS_001/SESSION_001/metrics.json") for n in names)
         for name in names:
             body = zf.read(name).decode("utf-8")
             assert "SecretClientAlpha" not in body
@@ -267,3 +265,34 @@ def test_export_blocks_snapshot_drift(tmp_path: Path, monkeypatch: pytest.Monkey
             rules_config=RedactRulesConfig(),
         )
     assert not target.exists()
+
+
+def test_selected_text_does_not_include_other_sessions_or_raw_event_fields(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    at = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
+    a = _seed_session(store, tmp_path, title="A", ts_utc=at, user_text="A-visible")
+    b = _seed_session(store, tmp_path, title="B", ts_utc=at, user_text="B-NOTEXT-CANARY")
+    store.append_event(
+        a,
+        {
+            "type": "tool/executed",
+            "at": at.isoformat(),
+            "tool": "synthetic",
+            "arguments": "RAW-ARGS-CANARY",
+            "unknown": "RAW-EVENT-CANARY",
+        },
+    )
+    result = build_scoped_export_bundle(
+        store,
+        ExportSelection(session_ids=[a, b], content_mode="full_text", text_session_ids=[a]),
+        rules_config=RedactRulesConfig(),
+        return_bytes=True,
+    )
+    import io
+
+    with zipfile.ZipFile(io.BytesIO(result.zip_bytes or b"")) as package:
+        all_data = b"".join(package.read(name) for name in package.namelist())
+        assert b"A-visible" in all_data
+        for marker in (b"B-NOTEXT-CANARY", b"RAW-ARGS-CANARY", b"RAW-EVENT-CANARY"):
+            assert marker not in all_data
+        assert sum(name.endswith("/transcript.md") for name in package.namelist()) == 1

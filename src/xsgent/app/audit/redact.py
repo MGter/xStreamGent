@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import math
 import os
 import re
+import secrets
+import stat
 import tempfile
 import tomllib
 from collections import Counter
@@ -58,15 +61,12 @@ class RedactRevisionConflictError(ValueError):
     def __init__(self, *, expected_revision: str, current_revision: str) -> None:
         self.expected_revision = expected_revision
         self.current_revision = current_revision
-        super().__init__(
-            f"脱敏规则已被其他客户端更新（expected={expected_revision}, "
-            f"current={current_revision}）"
-        )
+        super().__init__("脱敏规则已被其他客户端更新")
 
 
 # ---------- L1: 密钥与凭据（绝不使用等价递增编号） ----------
 _RE_PRIVATE_KEY = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
     re.S,
 )
 _RE_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
@@ -295,20 +295,95 @@ def validate_safe_regex(pattern: str) -> re.Pattern[str]:
         raise RedactConfigError("自定义正则不能为空")
     if len(pattern) > MAX_REGEX_LENGTH:
         raise RedactConfigError(f"自定义正则长度超过上限（{MAX_REGEX_LENGTH} 字符）")
-    if _RE_NESTED_QUANTIFIER.search(pattern) or _RE_CONSECUTIVE_QUANTIFIER.search(pattern):
-        raise RedactConfigError("拒绝存在嵌套量词/ReDoS 风险的正则")
-    if _RE_BACKREF.search(pattern):
-        raise RedactConfigError("拒绝含反向引用的正则")
-    if _RE_LOOKBEHIND.search(pattern):
-        raise RedactConfigError("拒绝含 lookbehind 的正则")
+    # A deliberately small grammar, not a blacklist: fixed literal/class
+    # atoms, optionally a single terminal repetition of one atom. There are
+    # no branches, recursive groups, backrefs, lookarounds or repeated suffixes
+    # to cause combinatorial retries. Unsupported legacy expressions fail closed.
+    from importlib import import_module
+
+    rc = import_module("re._constants")
+    _parser = import_module("re._parser")
+
+    atom_ops = (rc.LITERAL, rc.NOT_LITERAL, rc.IN, rc.ANY, rc.CATEGORY)
     try:
+        parsed = list(_parser.parse(pattern, 0))
+        if not parsed:
+            raise RedactConfigError("空正则不受支持")
+        for idx, (op, arg) in enumerate(parsed):
+            if op in atom_ops:
+                if op == rc.IN and any(
+                    inner not in (rc.LITERAL, rc.RANGE, rc.NEGATE, rc.CATEGORY) for inner, _ in arg
+                ):
+                    raise RedactConfigError("不支持的字符类")
+                continue
+            if op in (rc.MAX_REPEAT, rc.MIN_REPEAT) and idx == len(parsed) - 1:
+                minimum, maximum, body = arg
+                if (
+                    len(body) == 1
+                    and body[0][0] in atom_ops
+                    and (idx > 0 or minimum > 0)
+                    and (maximum == rc.MAXREPEAT or maximum <= 1024)
+                ):
+                    continue
+            raise RedactConfigError("遗留正则超出安全子集，请改用字面词")
         return re.compile(pattern)
-    except re.error as exc:
+    except (re.error, OverflowError, RecursionError) as exc:
         raise RedactConfigError("非法自定义正则") from exc
 
 
-def _compute_revision(raw_text: str) -> str:
-    return hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:16]
+def _safe_regular_file(target: Path) -> None:
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or getattr(info, "st_file_attributes", 0) & 0x400
+    ):
+        raise RedactConfigError("脱敏规则文件不是可信的普通文件")
+
+
+def _read_private(target: Path, limit: int) -> bytes:
+    _safe_regular_file(target)
+    fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RedactConfigError("不可信的脱敏规则文件")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > limit:
+        raise RedactConfigError("脱敏规则文件超限")
+    return data
+
+
+def _compute_revision(raw_text: str, target: Path) -> str:
+    """Opaque cross-process revision, keyed by a private per-directory secret."""
+    key = target.with_name(".audit-redact-revision-key")
+    lock = target.with_name(".audit-redact-revision-key.lock")
+    _safe_regular_file(lock)
+    with hold_io_lock(lock, exclusive=True, blocking=True) as acquired:
+        if not acquired:
+            raise RedactConfigError("无法读取规则版本密钥")
+        try:
+            material = _read_private(key, 32)
+        except FileNotFoundError:
+            material = secrets.token_bytes(32)
+            fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(material)
+                handle.flush()
+                os.fsync(handle.fileno())
+        if len(material) != 32:
+            raise RedactConfigError("规则版本密钥损坏")
+        if os.name == "posix" and stat.S_IMODE(key.stat().st_mode) & 0o077:
+            raise RedactConfigError("规则版本密钥权限不安全")
+    return hmac.new(material, raw_text.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def load_redact_rules_config(
@@ -321,10 +396,11 @@ def load_redact_rules_config(
     默认 ``strict_fail=True``（Fail-closed）：非法 TOML/字段/正则抛 ``RedactConfigError``。
     """
     target = path if path is not None else custom_redact_config_path()
-    if not target.is_file():
+    _safe_regular_file(target)
+    if not target.exists():
         return RedactRulesConfig(revision="empty")
     try:
-        raw_text = target.read_text(encoding="utf-8")
+        raw_text = _read_private(target, 256 * 1024).decode("utf-8")
         data = tomllib.loads(raw_text)
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         if strict_fail:
@@ -334,7 +410,7 @@ def load_redact_rules_config(
     if not isinstance(data, dict):
         raise RedactConfigError("脱敏规则文件根节点必须是 TOML table")
 
-    revision = _compute_revision(raw_text)
+    revision = _compute_revision(raw_text, target)
     raw_version = data.get("schema_version", 1)
     if type(raw_version) is not int or raw_version not in (1, 2):
         raise RedactConfigError("不支持的脱敏规则版本")
@@ -408,6 +484,7 @@ def load_redact_rules_config(
             else:
                 raise RedactConfigError(f"keywords[{idx - 1}] 必须是字符串或 table")
 
+    _validate_keywords(keywords)
     if len(keywords) > MAX_CUSTOM_KEYWORDS:
         raise RedactConfigError(f"自定义关键词数量超过上限（{MAX_CUSTOM_KEYWORDS}）")
 
@@ -501,9 +578,12 @@ def save_redact_rules_config(
         validate_safe_regex(pat)
 
     target = path if path is not None else custom_redact_config_path()
+    _validate_keywords(config.keywords)
     target.parent.mkdir(parents=True, exist_ok=True)
+    _safe_regular_file(target)
     lock_path = target.with_name(f".{target.name}.lock")
 
+    _safe_regular_file(lock_path)
     with hold_io_lock(lock_path, exclusive=True, blocking=True) as locked:
         if not locked:
             raise RedactConfigError("无法获取脱敏规则协调锁")
@@ -525,7 +605,9 @@ def save_redact_rules_config(
             ),
         )
         toml_text = serialize_redact_rules_toml(to_write)
-        new_rev = _compute_revision(toml_text)
+        if len(toml_text.encode("utf-8")) > 256 * 1024:
+            raise RedactConfigError("脱敏规则文件超限")
+        new_rev = _compute_revision(toml_text, target)
 
         fd, tmp_name = tempfile.mkstemp(prefix=".audit_redact.", dir=str(target.parent))
         try:
@@ -535,6 +617,7 @@ def save_redact_rules_config(
                 os.fsync(fh.fileno())
             with contextlib.suppress(OSError):
                 os.chmod(tmp_name, 0o600)
+            _safe_regular_file(target)
             os.replace(tmp_name, target)
             with contextlib.suppress(OSError):
                 os.chmod(target, 0o600)
@@ -569,12 +652,35 @@ def _compile_keyword_pattern(rule: KeywordRule) -> re.Pattern[str]:
     return re.compile(expr, flags)
 
 
+def _validate_keywords(keywords: Sequence[KeywordRule]) -> None:
+    if len(keywords) > MAX_CUSTOM_KEYWORDS + 100:
+        raise RedactConfigError("脱敏关键词数量超限")
+    total = 0
+    for kw in keywords:
+        if kw.replacement:
+            raise RedactConfigError("不允许自定义替换文本，请使用默认占位符")
+        if (
+            not isinstance(kw.term, str)
+            or not kw.term.strip()
+            or len(kw.term) > MAX_KEYWORD_LENGTH
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in kw.term)
+        ):
+            raise RedactConfigError("关键词为空、含控制字符或过长")
+        total += len(kw.term.encode("utf-8"))
+    if total > 256 * 1024:
+        raise RedactConfigError("脱敏关键词总量超限")
+
+
 def compile_custom_rules(
     config: RedactRulesConfig | None = None,
     *,
     adhoc_keywords: Sequence[str | KeywordRule] = (),
 ) -> list[CompiledCustomRule]:
     """将配置文件规则与本次导出临时关键词编译为最长词优先规则列表。"""
+    if len(adhoc_keywords) > 100:
+        raise RedactConfigError("临时关键词数量超限")
+    if config is not None:
+        _validate_keywords(config.keywords)
     kw_rules: list[KeywordRule] = []
     if config is not None:
         kw_rules.extend(k for k in config.keywords if k.enabled and k.term.strip())
@@ -588,6 +694,7 @@ def compile_custom_rules(
                 raise RedactConfigError(f"临时关键词长度超过上限（{MAX_KEYWORD_LENGTH}）")
             kw_rules.append(KeywordRule(id=f"adhoc_{idx}", term=term))
 
+    _validate_keywords(kw_rules)
     # 最长词优先，避免短词抢先截断长词导致残留泄露
     kw_rules.sort(key=lambda r: len(r.term), reverse=True)
 
@@ -673,6 +780,8 @@ class RedactionSession:
         key = raw_value.strip()
         bucket = self._maps.setdefault(cat, {})
         if key not in bucket:
+            if sum(self._counters.values()) >= 100_000:
+                raise RedactConfigError("脱敏别名数量超限")
             nxt = self._counters.get(cat, 0) + 1
             self._counters[cat] = nxt
             bucket[key] = f"{cat}_{nxt:03d}"
@@ -842,6 +951,13 @@ def redact_text(
         if report is not None and matches:
             report.add(kind, matches, safe_loc)
     out = base_redact(out)
+    out = re.sub(
+        r"""(?i)\b(password|passwd|passphrase|secret|api[_-]?key|token|credential)
+                    ["']?\s*[:=]\s*["']?\d+\b""",
+        "<REDACTED:secret>",
+        out,
+        flags=re.X,
+    )
 
     # ---------- L2/L3: strict 档位（路径、用户名、IP、主机名、域名、邮箱） ----------
     if profile == "strict":
@@ -1022,6 +1138,23 @@ def redact_text(
         if report is not None and n_custom:
             report.add(rule.kind, n_custom, safe_loc)
 
+    # Overlapping built-in redactions can split a business term such that a
+    # second search no longer sees it. If one disappears without producing a
+    # custom hit, omit the original string rather than leave its suffix.
+    if rules and any(rule.pattern.search(text) and not rule.pattern.search(out) for rule in rules):
+        # The normal replacement above handled visible matches. Conservatively
+        # replace a string only where an original rule overlaps a built-in
+        # secret or a workspace path, which would otherwise leak fragments.
+        spans = [(m.start(), m.end()) for _, p in _COUNT_PATTERNS for m in p.finditer(text)]
+        for ws in session.workspaces if session is not None else []:
+            spans.extend((m.start(), m.end()) for m in re.finditer(re.escape(ws), text))
+        if any(
+            m.start() < end and start < m.end()
+            for rule in rules
+            for m in rule.pattern.finditer(text)
+            for start, end in spans
+        ):
+            return "<REDACTED:overlap>"
     return out
 
 

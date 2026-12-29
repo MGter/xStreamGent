@@ -25,6 +25,7 @@ export function createInitialAuditExportState(defaultTz = 'UTC') {
     adhocKeywords: [],
     preview: null, // ExportPreviewResult
     selectedSessionIds: [],
+    textSessionIds: [],
     dryRun: null, // ExportDryRunResult
     loading: false,
     error: null,
@@ -60,6 +61,11 @@ export function auditExportReducer(state, action) {
       return {
         ...state,
         filters: nextFilters,
+        preview: null,
+        selectedSessionIds: [],
+        textSessionIds: [],
+        activeRequestId: state.activeRequestId + 1,
+        loading: false,
         dryRun: null,
         error: null,
       };
@@ -67,13 +73,15 @@ export function auditExportReducer(state, action) {
 
     case 'SET_CONTENT_MODE': {
       const mode = action.mode === 'full_text' ? 'full_text' : 'stats_only';
-      return { ...state, contentMode: mode, dryRun: null, error: null };
+      return { ...state, contentMode: mode, textSessionIds: [], dryRun: null, error: null,
+        activeRequestId: state.activeRequestId + 1, loading: false };
     }
 
     case 'SET_REDACT_PROFILE': {
       // Web 端永不允许 'none'
       const profile = action.profile === 'standard' ? 'standard' : 'strict';
-      return { ...state, redactProfile: profile, dryRun: null, error: null };
+      return { ...state, redactProfile: profile, dryRun: null, error: null,
+        activeRequestId: state.activeRequestId + 1, loading: false };
     }
 
     case 'ADD_ADHOC_KEYWORD': {
@@ -83,6 +91,7 @@ export function auditExportReducer(state, action) {
       return {
         ...state,
         adhocKeywords: [...state.adhocKeywords, term],
+        activeRequestId: state.activeRequestId + 1, loading: false,
         dryRun: null,
       };
     }
@@ -92,10 +101,12 @@ export function auditExportReducer(state, action) {
       return {
         ...state,
         adhocKeywords: state.adhocKeywords.filter((k) => k !== term),
+        activeRequestId: state.activeRequestId + 1, loading: false,
         dryRun: null,
       };
     }
 
+    case 'DRY_RUN_START':
     case 'PREVIEW_START': {
       return {
         ...state,
@@ -110,18 +121,19 @@ export function auditExportReducer(state, action) {
       if (action.requestId !== undefined && action.requestId !== state.activeRequestId) {
         return state;
       }
-      const sessions = Array.isArray(action.preview?.sessions) ? action.preview.sessions : [];
       return {
         ...state,
         step: 'select',
         loading: false,
         error: null,
         preview: action.preview,
-        selectedSessionIds: sessions.map((s) => s.session_id),
+        selectedSessionIds: [],
+        textSessionIds: [],
         dryRun: null,
       };
     }
 
+    case 'DRY_RUN_ERROR':
     case 'PREVIEW_ERROR': {
       if (action.requestId !== undefined && action.requestId !== state.activeRequestId) {
         return state;
@@ -135,12 +147,23 @@ export function auditExportReducer(state, action) {
 
     case 'TOGGLE_SESSION': {
       const sid = String(action.sessionId || '');
-      if (!sid) return state;
+      if (!sid || !state.preview?.sessions?.some((s) => s.session_id === sid)) return state;
       const exists = state.selectedSessionIds.includes(sid);
       const next = exists
         ? state.selectedSessionIds.filter((id) => id !== sid)
         : [...state.selectedSessionIds, sid];
-      return { ...state, selectedSessionIds: next, dryRun: null };
+      return { ...state, selectedSessionIds: next,
+        textSessionIds: state.textSessionIds.filter((id) => next.includes(id)),
+        activeRequestId: state.activeRequestId + 1, loading: false, dryRun: null };
+    }
+
+    case 'TOGGLE_TEXT_SESSION': {
+      const sid = String(action.sessionId || '');
+      if (!state.selectedSessionIds.includes(sid) || state.contentMode !== 'full_text') return state;
+      const next = state.textSessionIds.includes(sid)
+        ? state.textSessionIds.filter((id) => id !== sid) : [...state.textSessionIds, sid];
+      return { ...state, textSessionIds: next, dryRun: null,
+        activeRequestId: state.activeRequestId + 1, loading: false };
     }
 
     case 'SELECT_ALL_SESSIONS': {
@@ -148,7 +171,8 @@ export function auditExportReducer(state, action) {
       return {
         ...state,
         selectedSessionIds: action.selected ? sessions.map((s) => s.session_id) : [],
-        dryRun: null,
+        textSessionIds: action.selected ? state.textSessionIds : [],
+        activeRequestId: state.activeRequestId + 1, loading: false, dryRun: null,
       };
     }
 
@@ -169,6 +193,7 @@ export function auditExportReducer(state, action) {
       const doc = action.rules || {};
       return {
         ...state,
+        dryRun: null,
         rules: {
           ...state.rules,
           revision: String(doc.revision || 'empty'),
@@ -284,6 +309,8 @@ export function buildExportPayload(state) {
   }
   if (state.preview !== null) {
     payload.session_ids = [...state.selectedSessionIds];
+    payload.previewId = state.preview.previewId;
+    if (state.contentMode === "full_text") payload.text_session_ids = [...state.textSessionIds];
   }
   return payload;
 }

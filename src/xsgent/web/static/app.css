@@ -5322,3 +5322,14 @@ dialog.preset-manager-dialog { width: min(600px, 94vw); }
   .preset-mgr-item { flex-wrap: wrap; }
   .preset-mgr-actions { width: 100%; justify-content: flex-end; }
 }
+
+/* Scoped audit export uses native dialog and fieldsets. No remote content. */
+dialog.audit-export-dialog { max-height: 90dvh; overflow: auto; }
+.audit-export-dialog > header { display: flex; align-items: center; justify-content: space-between; }
+.audit-export-body { display: grid; gap: 12px; padding: 12px; }
+.audit-export-group { min-width: 0; display: grid; gap: 8px; border: 1px solid var(--line); padding: 10px; }
+.audit-export-field { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; overflow-wrap: anywhere; }
+.audit-export-field input:not([type=checkbox]), .audit-export-field textarea { min-width: 0; max-width: 100%; }
+.audit-export-list { max-height: 280px; overflow: auto; }
+.audit-export-row { display: grid; gap: 4px; padding: 6px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.audit-export-actions { display: flex; gap: 8px; flex-wrap: wrap; }

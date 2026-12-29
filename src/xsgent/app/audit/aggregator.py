@@ -491,12 +491,15 @@ def build_session_audit(
     log_dir: Path | None = None,
     window: tuple[float, float] | None = None,
     include_children: bool = True,
+    source_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """构建单会话完整审计文档（v1.2 + 增量 ``tasks`` / ``waste_leaderboard``）。"""
     path = store.path_for(session_id)
     if not store.exists(session_id):
         raise SessionError(f"会话不存在：{session_id}")
-    events = window_events(store.read_events(session_id), window)
+    events = window_events(
+        source_events if source_events is not None else store.read_events(session_id), window
+    )
     if window is not None and not any(
         ev["type"] != "meta" and not ev["type"].startswith(("identity/", "session/"))
         for ev in events
@@ -560,7 +563,8 @@ def build_session_audit(
     )
     call_args_by_id = extract_call_args_map(events)
 
-    mtime = path.stat().st_mtime
+    active_fp = store.fingerprint(session_id)
+    mtime = path.stat().st_mtime if path.exists() else (active_fp.mtime if active_fp else 0.0)
     updated_at = datetime.fromtimestamp(mtime).astimezone().isoformat(timespec="milliseconds")
     created_at = str(meta.get("created_at") or "")
     dt_start = parse_iso(created_at)
@@ -588,7 +592,9 @@ def build_session_audit(
         sub_cum_active_ms=econ["sub_cum_active_ms"],
     )
     behavior = collect_behavior(
-        session_id, events, lambda cid: window_events(store.read_events(cid), window)
+        session_id,
+        events,
+        lambda cid: window_events(store.read_events(cid), window) if include_children else [],
     )
 
     tc_bundle = aggregate_tools_and_commands(
@@ -664,7 +670,9 @@ def build_session_audit(
     step_curve = build_step_curve(llm_events)
     timeline = _build_timeline(llm_events, tool_events, dt_start)
 
-    board_stats, board_tasks = load_swarm_board_data(store, session_id)
+    board_stats, board_tasks = (
+        load_swarm_board_data(store, session_id) if source_events is None else ({}, [])
+    )
     swarm_info = (
         {k: v for k, v in swarm_events[-1].items() if k not in ("type", "schema_v", "by", "w")}
         if swarm_events
@@ -795,7 +803,9 @@ def build_session_audit(
             "mcp_external_calls": sum(tc_meta["mcp_server_calls"].values()),
             "rewinds": rewinds,
         },
-        "review": load_review(store, session_id),
+        "review": load_review(store, session_id)
+        if source_events is None
+        else {"status": "unknown"},
         "harness_metrics": aggregate_harness_metrics(events),
         "timeline": timeline,
         "model_behavior": behavior,

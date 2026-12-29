@@ -69,7 +69,6 @@ term = "Project Phoenix"
 [[keywords]]
 id = "k2"
 term = "Project Phoenix Core"
-replacement = "<CORE_REDACTED>"
 """,
         encoding="utf-8",
     )
@@ -80,7 +79,8 @@ replacement = "<CORE_REDACTED>"
         sess = RedactionSession(profile=prof, config=cfg)  # type: ignore[arg-type]
         out = redact_text(text, profile=prof, session=sess)  # type: ignore[arg-type]
         assert "Project Phoenix" not in out
-        assert "<CORE_REDACTED>" in out
+        assert "<KW_" in out
+        assert " Core" not in out
 
 
 def test_fail_closed_on_invalid_toml_or_redos_regex(tmp_path: Path) -> None:
@@ -173,3 +173,40 @@ def test_dry_run_scan_never_mutates_input_or_leaks_plaintext() -> None:
     assert "sk-1234567890abcdef1234567890" not in rep_str
     assert "dev@secret.org" not in rep_str
     assert rep.hits >= 2
+
+
+def test_redaction_rules_reject_ambiguous_regex_and_arbitrary_replacement(tmp_path: Path) -> None:
+    for pattern in (r"(a|aa)+$", r"(?:aa?)+b", r"a*a*a*b", r"\w+\w+!"):
+        with pytest.raises(RedactConfigError):
+            validate_safe_regex(pattern)
+    assert validate_safe_regex(r"legacy-[0-9]+").fullmatch("legacy-123")
+    path = tmp_path / "rules.toml"
+    path.write_text(
+        'schema_version = 2\n[[keywords]]\nterm = "sensitive"\nreplacement = "INJECTED-CANARY"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RedactConfigError, match="替换"):
+        load_redact_rules_config(path)
+
+
+def test_rule_revision_not_plain_hash(tmp_path: Path) -> None:
+    import hashlib
+
+    first = tmp_path / "a"
+    second = tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    text = 'terms = ["SYNTHETIC-TEST"]\n'
+    a, b = first / "rules.toml", second / "rules.toml"
+    a.write_text(text)
+    b.write_text(text)
+    rev = load_redact_rules_config(a).revision
+    assert rev == load_redact_rules_config(a).revision
+    assert rev != load_redact_rules_config(b).revision
+    assert not hashlib.sha256(text.encode()).hexdigest().startswith(rev)
+
+
+def test_l1_masks_unterminated_key_and_numeric_password() -> None:
+    text = "password=87654321\n-----BEGIN PRIVATE KEY-----\nsecret-tail"
+    result = redact_text(text)
+    assert "87654321" not in result and "secret-tail" not in result

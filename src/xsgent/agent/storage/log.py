@@ -275,9 +275,7 @@ class LocalSessionLog:
         path = self.active_path(session_id)
         data = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
         st_after: os.stat_result | None = None
-        with hold_io_lock(
-            self._io_lock_path(session_id), exclusive=False, blocking=True
-        ) as locked:
+        with hold_io_lock(self._io_lock_path(session_id), exclusive=False, blocking=True) as locked:
             _ = locked  # 阻塞共享锁总会拿到（除非底层异常，那会直接抛出）
             path.parent.mkdir(parents=True, exist_ok=True)  # 目录不存在就创建
             fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -323,10 +321,17 @@ class LocalSessionLog:
             raise StorageError(f"会话 {session_id} 的封存段缺失：{path}") from exc
         key = (str(path), st.st_mtime_ns, st.st_size)
         cached = segment_cache.get(key)
-        if cached is not None and len(cached) == seg.plain_bytes:
+        if (
+            cached is not None
+            and len(cached) == seg.plain_bytes
+            and hashlib.sha256(cached).hexdigest() == seg.plain_sha256
+        ):
             return cached
         try:
-            raw = path.read_bytes()
+            with path.open("rb") as fh:
+                raw = fh.read(seg.plain_bytes + 1024 * 1024 + 1)
+            if len(raw) > seg.plain_bytes + 1024 * 1024:
+                raise StorageError("封存段压缩体积异常")
         except OSError as exc:
             raise StorageError(f"无法读取封存段 {path}：{exc}") from exc
         plain = codec_mod.decompress_bytes(raw, seg.codec, expected_size=seg.plain_bytes)
@@ -334,6 +339,8 @@ class LocalSessionLog:
             raise StorageError(
                 f"封存段 {path} 解压长度 {len(plain)} 与清单记录 {seg.plain_bytes} 不一致"
             )
+        if hashlib.sha256(plain).hexdigest() != seg.plain_sha256:
+            raise StorageError("封存段校验失败")
         segment_cache.put(key, plain)
         return plain
 
@@ -492,9 +499,7 @@ class LocalSessionLog:
             return None
         if version is not None and item_version != version:
             return None
-        return StoredSummary(
-            key=key, version=item_version, covered_bytes=covered, data=data
-        )
+        return StoredSummary(key=key, version=item_version, covered_bytes=covered, data=data)
 
     def export_plaintext(self, session_id: str) -> str:
         chunk, _ = self.read_all(session_id)
@@ -652,9 +657,7 @@ class LocalSessionLog:
 
     def decompress(self, session_id: str) -> int:
         """把整个会话日志回写为单一明文 ``<id>.jsonl`` 并删除封存段（回退旧版用）。"""
-        with hold_io_lock(
-            self._io_lock_path(session_id), exclusive=True, blocking=True
-        ) as _locked:
+        with hold_io_lock(self._io_lock_path(session_id), exclusive=True, blocking=True) as _locked:
             manifest = self._manifest(session_id)
             if manifest is None:
                 try:
@@ -691,7 +694,11 @@ class LocalSessionLog:
         for seg in manifest.segments:
             path = arch / seg.file
             try:
-                raw = path.read_bytes()
+                with path.open("rb") as fh:
+                    raw = fh.read(seg.plain_bytes + 1024 * 1024 + 1)
+                if len(raw) > seg.plain_bytes + 1024 * 1024:
+                    problems.append("封存段压缩体积异常")
+                    continue
             except OSError as exc:
                 problems.append(f"封存段缺失或不可读：{seg.file}（{exc}）")
                 continue

@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import secrets
 import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
 from xsgent.web.hub import Hub, HubError, View
@@ -20,6 +23,19 @@ from xsgent.web.read_cache import (
     sessions_dir_fingerprint,
     single_session_fingerprint,
 )
+
+
+class _PrivateDownload(FileResponse):
+    def __init__(self, *args: Any, cleanup: Callable[[], None], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._cleanup = cleanup
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._cleanup()
+
 
 ALLOWED_REVIEW_VERDICTS = frozenset({"approved", "flagged", "actionable", "resolved", "reopened"})
 
@@ -61,6 +77,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             profile = request.query_params.get("redact", "standard")
             if profile not in ("standard", "strict"):
                 profile = "standard"
+            cfg = await asyncio.to_thread(load_redact_rules_config)
             force_refresh = request.query_params.get("refresh") in ("1", "true")
             fp = single_session_fingerprint(hub.store.directory, sid)
 
@@ -70,6 +87,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                         hub.store,
                         sid,
                         profile=profile,  # type: ignore[arg-type]
+                        session=RedactionSession(profile=profile, config=cfg),  # type: ignore[arg-type]
                     )
                     doc["view_model"] = build_audit_view_model(doc)
                     return doc
@@ -77,12 +95,14 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 return await asyncio.to_thread(_work)
 
             audit_doc = await audit_cache.get_or_compute(
-                f"audit:single:{sid}:{profile}",
+                f"audit:single:{sid}:{profile}:{cfg.revision}",
                 fp,
                 _compute_single,
                 force_refresh=force_refresh,
             )
-            return JSONResponse(audit_doc)
+            if (await asyncio.to_thread(load_redact_rules_config)).revision != cfg.revision:
+                return _stale()
+            return JSONResponse(audit_doc, headers=common_headers)
         except FileNotFoundError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         except user_errors as exc:
@@ -108,6 +128,8 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 profile = "standard"
             include_benign = request.query_params.get("include_benign") in ("1", "true")
 
+            cfg = await asyncio.to_thread(load_redact_rules_config)
+
             def _build() -> dict[str, Any]:
                 raw = build_multi_session_audit(
                     hub.store,
@@ -118,6 +140,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 cleaned, _ = redact_audit_payload(
                     raw,
                     profile=profile,  # type: ignore[arg-type]
+                    session=RedactionSession(profile=profile, config=cfg),  # type: ignore[arg-type]
                 )
                 rows = cleaned.get("sessions")
                 if isinstance(rows, list):
@@ -132,14 +155,19 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
 
             force_refresh = request.query_params.get("refresh") in ("1", "true")
             fp = sessions_dir_fingerprint(hub.store.directory)
-            cache_key = f"audit:multi:{since}:{archetype or ''}:{profile}:{int(include_benign)}"
+            cache_key = (
+                f"audit:multi:{since}:{archetype or ''}:{profile}:"
+                f"{int(include_benign)}:{cfg.revision}"
+            )
             multi = await audit_cache.get_or_compute(
                 cache_key,
                 fp,
                 lambda: asyncio.to_thread(_build),
                 force_refresh=force_refresh,
             )
-            return JSONResponse(multi)
+            if (await asyncio.to_thread(load_redact_rules_config)).revision != cfg.revision:
+                return _stale()
+            return JSONResponse(multi, headers=common_headers)
         except user_errors as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -372,7 +400,11 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
 
     async def audit_export_route(request: Request) -> Response:
         """导出并下载会话审计包（json / html / md / bundle，支持任意历史会话）。"""
-        if not bindings.is_allowed(request):
+        if (
+            not bindings.is_allowed(request)
+            or request.headers.get("sec-fetch-site") == "cross-site"
+            or ("origin" in request.headers and not bindings.same_origin(request))
+        ):
             return PlainTextResponse("未登录", status_code=401)
         try:
             raw_sid = (
@@ -390,10 +422,11 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 raise HubError(f"不支持的格式：{fmt}")
             profile = request.query_params.get("redact", "standard")
             if profile not in ("standard", "strict"):
-                profile = "standard"
-            filename = default_audit_filename(sid, fmt)  # type: ignore[arg-type]
-            with tempfile.TemporaryDirectory(prefix="xsgent-audit-") as tmp:
-                out_file = Path(tmp) / filename
+                raise HubError("非法脱敏档位")
+            filename = default_audit_filename("SESSION", fmt)  # type: ignore[arg-type]
+            temp = tempfile.TemporaryDirectory(prefix="xsgent-audit-")
+            try:
+                out_file = Path(temp.name) / filename
                 await asyncio.to_thread(
                     export_session_audit,
                     hub.store,
@@ -401,20 +434,28 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                     fmt=fmt,  # type: ignore[arg-type]
                     out_path=out_file,
                     profile=profile,  # type: ignore[arg-type]
+                    stats_only=True,
                 )
-                data = out_file.read_bytes()
-            media = {
-                "json": "application/json; charset=utf-8",
-                "html": "text/html; charset=utf-8",
-                "md": "text/markdown; charset=utf-8",
-                "bundle": "application/gzip",
-            }[fmt]
-            disposition = f"attachment; filename*=utf-8''{quote(filename, safe='')}"
-            return Response(data, media_type=media, headers={"content-disposition": disposition})
-        except FileNotFoundError as exc:
-            return PlainTextResponse(str(exc), status_code=404)
-        except user_errors as exc:
-            return PlainTextResponse(str(exc), status_code=400)
+                media = {
+                    "json": "application/json",
+                    "html": "text/html",
+                    "md": "text/markdown",
+                    "bundle": "application/gzip",
+                }[fmt]
+                return _PrivateDownload(
+                    out_file,
+                    media_type=media,
+                    filename=filename,
+                    headers={"cache-control": "no-store", "x-content-type-options": "nosniff"},
+                    cleanup=temp.cleanup,
+                )
+            except BaseException:
+                temp.cleanup()
+                raise
+        except FileNotFoundError:
+            return PlainTextResponse("会话不存在", status_code=404)
+        except (ExportSelectionError, ExportLimitError, RedactConfigError, *user_errors):
+            return PlainTextResponse("无法安全导出", status_code=400)
 
     from xsgent.app.audit.redact import (
         KeywordRule,
@@ -432,126 +473,303 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         ExportSelection,
         ExportSelectionError,
         build_scoped_export_bundle,
-        dry_run_scoped_export,
         preview_export_selection,
     )
 
-    # 44-C: 脱敏规则保存幂等缓存（按 operationId 去重，最多保留 128 条）
-    redact_op_cache: dict[str, dict[str, Any]] = {}
+    redact_op_cache: dict[str, tuple[str, dict[str, Any]]] = {}
+    # A single per-instance approved file; no raw temporary data, bounded disk
+    # and no regeneration on download. Even another HTTP client must possess
+    # the high-entropy handle and still pass current auth/same-origin checks.
+    preview_cache: dict[str, tuple[float, dict[str, Any], str, dict[str, str]]] = {}
+    pending: dict[str, Any] | None = None
+    export_busy = False
+    plan_ttl = 120.0
+    common_headers = {"cache-control": "no-store", "x-content-type-options": "nosniff"}
 
-    def _parse_export_selection(payload: dict[str, Any]) -> Any:
-        raw_profile = (
-            str(payload.get("redact_profile") or payload.get("profile") or "strict").strip().lower()
+    def _stale() -> JSONResponse:
+        return JSONResponse(
+            {"error": "范围或规则已变化，请重新预审", "code": "EXPORT_STALE"},
+            status_code=409,
+            headers=common_headers,
         )
-        if raw_profile not in ("standard", "strict"):
-            raise ExportSelectionError(
-                f"Web 导出仅允许 standard 或 strict 脱敏档位，拒绝：{raw_profile}"
-            )
-        raw_mode = str(payload.get("content_mode") or "stats_only").strip().lower()
-        if raw_mode not in ("stats_only", "full_text"):
-            raise ExportSelectionError(f"非法的 content_mode：{raw_mode}")
 
-        def _str_list(key: str) -> list[str] | None:
+    def _busy() -> JSONResponse:
+        return JSONResponse(
+            {"error": "已有导出正在进行", "code": "EXPORT_BUSY"},
+            status_code=429,
+            headers=common_headers,
+        )
+
+    def _clear_pending() -> None:
+        nonlocal pending
+        if pending is not None:
+            pending["temp"].cleanup()
+            pending = None
+
+    def _expire_plan(plan_id: str) -> None:
+        if pending is not None and pending["planId"] == plan_id:
+            _clear_pending()
+
+    def _parse_export_selection(payload: dict[str, Any]) -> ExportSelection:
+        supported = {
+            "from",
+            "to",
+            "time_from",
+            "time_to",
+            "timezone",
+            "tz",
+            "session_ids",
+            "workspaces",
+            "models",
+            "archetypes",
+            "include_archived",
+            "include_subagents",
+            "content_mode",
+            "redact_profile",
+            "profile",
+            "adhoc_keywords",
+            "text_session_ids",
+            "previewId",
+        }
+        if set(payload) - supported:
+            raise ExportSelectionError("未知导出字段")
+        profile = payload.get("redact_profile") or payload.get("profile") or "strict"
+        mode = payload.get("content_mode") or "stats_only"
+        if profile not in ("standard", "strict") or mode not in ("stats_only", "full_text"):
+            raise ExportSelectionError("不支持的脱敏档位或内容模式")
+
+        def strings(key: str, limit: int = 200) -> list[str] | None:
             val = payload.get(key)
             if val is None:
                 return None
-            if not isinstance(val, list):
-                raise ExportSelectionError(f"{key} 必须是字符串数组")
-            return [str(x).strip() for x in val if str(x).strip()]
+            if (
+                not isinstance(val, list)
+                or len(val) > limit
+                or any(not isinstance(x, str) or not x.strip() for x in val)
+            ):
+                raise ExportSelectionError("非法的导出筛选集合")
+            return val
 
-        adhoc_raw = payload.get("adhoc_keywords") or []
-        if not isinstance(adhoc_raw, list):
-            raise ExportSelectionError("adhoc_keywords 必须是字符串数组")
-        adhoc = [str(x).strip() for x in adhoc_raw if str(x).strip()]
+        def flag(key: str, default: bool) -> bool:
+            value = payload.get(key, default)
+            if type(value) is not bool:
+                raise ExportSelectionError("非法的导出筛选标志")
+            return value
 
         return ExportSelection(
             time_from=payload.get("from") or payload.get("time_from"),
             time_to=payload.get("to") or payload.get("time_to"),
             timezone_name=str(payload.get("timezone") or payload.get("tz") or "UTC"),
-            session_ids=_str_list("session_ids"),
-            workspaces=_str_list("workspaces"),
-            models=_str_list("models"),
-            archetypes=_str_list("archetypes"),
-            include_archived=bool(payload.get("include_archived", True)),
-            include_subagents=bool(payload.get("include_subagents", False)),
-            content_mode=raw_mode,  # type: ignore[arg-type]
-            redact_profile=raw_profile,  # type: ignore[arg-type]
-            adhoc_keywords=adhoc,
-            allow_unredacted=False,
+            session_ids=strings("session_ids"),
+            workspaces=strings("workspaces"),
+            models=strings("models"),
+            archetypes=strings("archetypes"),
+            include_archived=flag("include_archived", True),
+            include_subagents=flag("include_subagents", False),
+            content_mode=mode,
+            redact_profile=profile,
+            adhoc_keywords=strings("adhoc_keywords", 100) or [],
+            text_session_ids=strings("text_session_ids"),
         )
 
+    def _filters(payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            k: v
+            for k, v in payload.items()
+            if k
+            not in {
+                "previewId",
+                "session_ids",
+                "text_session_ids",
+                "content_mode",
+                "adhoc_keywords",
+                "redact_profile",
+                "profile",
+            }
+        }
+
     async def audit_export_preview_route(request: Request) -> Response:
-        """阶段一：按时间窗与多维筛选预览待导出会话列表与层级统计（44-B）。"""
+        nonlocal export_busy
         if not bindings.is_allowed(request) or not bindings.same_origin(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
+        if export_busy:
+            return _busy()
+        export_busy = True
         try:
             payload = await bindings.read_json_body(request)
             selection = _parse_export_selection(payload)
+            # Preview is candidate discovery only, content authorization comes later.
+            selection.content_mode = "stats_only"
+            selection.text_session_ids = None
+            cfg = await asyncio.to_thread(load_redact_rules_config)
             result = await asyncio.to_thread(preview_export_selection, hub.store, selection)
-            return JSONResponse(result.to_dict(), headers={"cache-control": "no-store"})
+            if (await asyncio.to_thread(load_redact_rules_config)).revision != cfg.revision:
+                return _stale()
+            now = time.monotonic()
+            for key, val in list(preview_cache.items()):
+                if val[0] <= now:
+                    preview_cache.pop(key, None)
+            while len(preview_cache) >= 8:
+                preview_cache.pop(next(iter(preview_cache)))
+            preview_id = secrets.token_urlsafe(32)
+            preview_cache[preview_id] = (
+                now + plan_ttl,
+                _filters(payload),
+                cfg.revision,
+                {c.session_id: c.file_fingerprint for c in result.sessions},
+            )
+            data = result.to_dict()
+            data.pop("selection_fingerprint", None)
+            data["previewId"] = preview_id
+            data["rulesRevision"] = cfg.revision
+            return JSONResponse(data, headers=common_headers)
         except ExportLimitError as exc:
-            status = 408 if exc.code == "DEADLINE_EXCEEDED" else 413
-            return JSONResponse({"error": str(exc), "code": exc.code}, status_code=status)
-        except (ExportSelectionError, RedactConfigError, *user_errors) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse(
+                {"error": "导出范围超限", "code": exc.code}, status_code=413, headers=common_headers
+            )
+        except (ExportSelectionError, RedactConfigError, *user_errors):
+            return JSONResponse(
+                {"error": "筛选或脱敏规则无效"}, status_code=400, headers=common_headers
+            )
+        finally:
+            export_busy = False
 
     async def audit_export_dry_run_route(request: Request) -> Response:
-        """阶段二干跑预审：统计脱敏命中与体量估算，不落盘、不输出明文（44-B）。"""
+        nonlocal export_busy, pending
         if not bindings.is_allowed(request) or not bindings.same_origin(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
+        if export_busy:
+            return _busy()
+        export_busy = True
+        temp = None
         try:
             payload = await bindings.read_json_body(request)
             selection = _parse_export_selection(payload)
-            result = await asyncio.to_thread(dry_run_scoped_export, hub.store, selection)
-            return JSONResponse(result.to_dict(), headers={"cache-control": "no-store"})
+            ids = selection.session_ids or []
+            preview_id = payload.get("previewId")
+            frozen = preview_cache.get(preview_id) if isinstance(preview_id, str) else None
+            if not frozen or frozen[0] <= time.monotonic() or frozen[1] != _filters(payload):
+                return _stale()
+            if not ids or len(ids) != len(set(ids)) or not set(ids) <= frozen[3].keys():
+                return JSONResponse(
+                    {"error": "请明确勾选预览中的会话"}, status_code=400, headers=common_headers
+                )
+            cfg = await asyncio.to_thread(load_redact_rules_config)
+            if cfg.revision != frozen[2]:
+                return _stale()
+            # Save only the final redacted ZIP, never source content, then serve
+            # that same file if the owner explicitly confirms download.
+            _clear_pending()
+            temp = tempfile.TemporaryDirectory(prefix="xsgent-audit-plan-")
+            output = Path(temp.name) / "audit.zip"
+            try:
+                result = await asyncio.to_thread(
+                    build_scoped_export_bundle,
+                    hub.store,
+                    selection,
+                    out_path=output,
+                    rules_config=cfg,
+                    expected_sources={sid: frozen[3][sid] for sid in ids},
+                )
+            except ExportSelectionError:
+                return _stale()
+            if (await asyncio.to_thread(load_redact_rules_config)).revision != cfg.revision:
+                return _stale()
+            plan_id = secrets.token_urlsafe(32)
+            pending = {
+                "planId": plan_id,
+                "expires": time.monotonic() + plan_ttl,
+                "revision": cfg.revision,
+                "temp": temp,
+                "path": output,
+                "text": selection.content_mode == "full_text",
+                "count": result.session_count,
+            }
+            temp = None
+            asyncio.get_running_loop().call_later(plan_ttl, _expire_plan, plan_id)
+            return JSONResponse(
+                {
+                    "planId": plan_id,
+                    "expiresIn": int(plan_ttl),
+                    "dry_run": True,
+                    "session_count": result.session_count,
+                    "estimated_bytes": output.stat().st_size,
+                    "content_mode": selection.content_mode,
+                    "redaction": result.redaction,
+                    "warnings": result.warnings,
+                },
+                headers=common_headers,
+            )
         except ExportLimitError as exc:
-            status = 408 if exc.code == "DEADLINE_EXCEEDED" else 413
-            return JSONResponse({"error": str(exc), "code": exc.code}, status_code=status)
-        except (ExportSelectionError, RedactConfigError, *user_errors) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse(
+                {"error": "导出范围超限", "code": exc.code}, status_code=413, headers=common_headers
+            )
+        except (ExportSelectionError, RedactConfigError, *user_errors):
+            return JSONResponse(
+                {"error": "无法安全生成预审包"}, status_code=400, headers=common_headers
+            )
+        finally:
+            if temp is not None:
+                temp.cleanup()
+            export_busy = False
 
     async def audit_export_bundle_route(request: Request) -> Response:
-        """阶段二正式导出：生成分层 ZIP 审计包并下载（44-B）。"""
+        nonlocal pending, export_busy
         if not bindings.is_allowed(request) or not bindings.same_origin(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
+        if export_busy:
+            return _busy()
         try:
             payload = await bindings.read_json_body(request)
-            selection = _parse_export_selection(payload)
-            if not selection.session_ids:
-                raise ExportSelectionError("请明确勾选需要导出的会话")
-            result = await asyncio.to_thread(
-                build_scoped_export_bundle,
-                hub.store,
-                selection,
-                return_bytes=True,
-            )
-            data = result.zip_bytes or b""
-            disposition = f"attachment; filename*=utf-8''{quote(result.filename, safe='')}"
-            return Response(
-                data,
+            if set(payload) - {"planId", "operationId", "confirmText"}:
+                return _stale()
+            if pending is None or pending["expires"] <= time.monotonic():
+                _clear_pending()
+                return _stale()
+            if payload.get("planId") != pending["planId"]:
+                return _stale()
+            if pending["text"] and payload.get("confirmText") is not True:
+                return JSONResponse(
+                    {"error": "请确认全文导出风险"}, status_code=400, headers=common_headers
+                )
+            export_busy = True
+            if (await asyncio.to_thread(load_redact_rules_config)).revision != pending["revision"]:
+                _clear_pending()
+                export_busy = False
+                return _stale()
+            approved = pending
+            pending = None  # consume exactly once; no silent regeneration
+
+            def release() -> None:
+                nonlocal export_busy
+                approved["temp"].cleanup()
+                export_busy = False
+
+            return _PrivateDownload(
+                approved["path"],
                 media_type="application/zip",
-                headers={
-                    "content-disposition": disposition,
-                    "cache-control": "no-store",
-                    "x-export-sessions": str(result.session_count),
-                    "x-redaction-hits": str(result.redaction.get("hits", 0)),
-                },
+                filename="xsgent-audit.zip",
+                headers=common_headers,
+                cleanup=release,
             )
-        except ExportLimitError as exc:
-            status = 408 if exc.code == "DEADLINE_EXCEEDED" else 413
-            return JSONResponse({"error": str(exc), "code": exc.code}, status_code=status)
-        except (ExportSelectionError, RedactConfigError, *user_errors) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RedactConfigError, *user_errors):
+            export_busy = False
+            _clear_pending()
+            return JSONResponse({"error": "无法安全下载"}, status_code=400, headers=common_headers)
 
     async def audit_redact_rules_get_route(request: Request) -> Response:
         """读取当前自定义脱敏规则与版本号（44-C）。"""
-        if not bindings.is_allowed(request):
+        if (
+            not bindings.is_allowed(request)
+            or request.headers.get("sec-fetch-site") == "cross-site"
+            or ("origin" in request.headers and not bindings.same_origin(request))
+        ):
             return JSONResponse({"error": "未登录"}, status_code=401)
         try:
             cfg = await asyncio.to_thread(load_redact_rules_config, strict_fail=True)
             return JSONResponse(cfg.to_api_dict(), headers={"cache-control": "no-store"})
-        except (RedactConfigError, *user_errors) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RedactConfigError, *user_errors):
+            return JSONResponse({"error": "脱敏规则无效"}, status_code=400, headers=common_headers)
 
     async def audit_redact_rules_put_route(request: Request) -> Response:
         """以 CAS + 幂等 operationId 原子保存自定义关键词脱敏规则（44-C）。"""
@@ -560,11 +778,19 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         try:
             payload = await bindings.read_json_body(request)
             op_id = str(payload.get("operationId") or payload.get("operation_id") or "").strip()
+            op_fingerprint = hashlib.sha256(
+                json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
+            ).hexdigest()
             if op_id and op_id in redact_op_cache:
-                return JSONResponse(
-                    redact_op_cache[op_id],
-                    headers={"cache-control": "no-store"},
-                )
+                prior_fingerprint, prior_body = redact_op_cache[op_id]
+                cfg = await asyncio.to_thread(load_redact_rules_config)
+                if prior_fingerprint != op_fingerprint or cfg.revision != prior_body["revision"]:
+                    return JSONResponse(
+                        {"error": "操作版本冲突", "code": "REDACT_RULES_CONFLICT"},
+                        status_code=409,
+                        headers=common_headers,
+                    )
+                return JSONResponse(prior_body, headers=common_headers)
 
             if "legacy_regex_patterns" in payload or "patterns" in payload:
                 return JSONResponse(
@@ -575,7 +801,9 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             expected_rev = payload.get("expectedRevision")
             if expected_rev is None:
                 expected_rev = payload.get("expected_revision")
-            expected_rev_str = str(expected_rev).strip() if expected_rev is not None else None
+            if not isinstance(expected_rev, str) or not expected_rev:
+                raise RedactConfigError("必须提供 expectedRevision")
+            expected_rev_str = expected_rev
 
             raw_profile = str(payload.get("default_profile") or "strict").strip().lower()
             if raw_profile not in ("standard", "strict"):
@@ -634,7 +862,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             if op_id:
                 if len(redact_op_cache) >= 128:
                     redact_op_cache.pop(next(iter(redact_op_cache)))
-                redact_op_cache[op_id] = resp_body
+                redact_op_cache[op_id] = (op_fingerprint, resp_body)
             return JSONResponse(resp_body, headers={"cache-control": "no-store"})
         except RedactRevisionConflictError as exc:
             return JSONResponse(
@@ -647,8 +875,8 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 status_code=409,
                 headers={"cache-control": "no-store"},
             )
-        except (RedactConfigError, *user_errors) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RedactConfigError, *user_errors):
+            return JSONResponse({"error": "脱敏规则无效"}, status_code=400, headers=common_headers)
 
     async def audit_redact_rules_test_route(request: Request) -> Response:
         """在内存中试跑自定义脱敏规则，不修改磁盘配置（44-C）。"""
@@ -657,6 +885,8 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         try:
             payload = await bindings.read_json_body(request)
             sample = str(payload.get("sample") or payload.get("text") or "")
+            if len(sample) > 8192:
+                raise RedactConfigError("试测文本超限")
             raw_profile = str(payload.get("profile") or "strict").strip().lower()
             if raw_profile not in ("standard", "strict"):
                 raise RedactConfigError(f"非法的 profile：{raw_profile}")
@@ -715,8 +945,8 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
 
             out = await asyncio.to_thread(_run_test)
             return JSONResponse(out, headers={"cache-control": "no-store"})
-        except (RedactConfigError, *user_errors) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RedactConfigError, *user_errors):
+            return JSONResponse({"error": "脱敏规则无效"}, status_code=400, headers=common_headers)
 
     return [
         Route("/api/audit/data", audit_data),

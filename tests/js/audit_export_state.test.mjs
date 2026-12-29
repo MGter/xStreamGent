@@ -40,9 +40,9 @@ test('two-stage preview drops stale responses and preserves selected sessions', 
     preview: { sessions: [{ session_id: 's1' }, { session_id: 's2' }] },
   });
   assert.equal(state.step, 'select');
-  assert.deepEqual(state.selectedSessionIds, ['s1', 's2']);
+  assert.deepEqual(state.selectedSessionIds, []);
 
-  state = auditExportReducer(state, { type: 'TOGGLE_SESSION', sessionId: 's1' });
+  state = auditExportReducer(state, { type: 'TOGGLE_SESSION', sessionId: 's2' });
   assert.deepEqual(state.selectedSessionIds, ['s2']);
 
   state = auditExportReducer(state, { type: 'ADD_ADHOC_KEYWORD', term: 'ProjectPhoenix' });
