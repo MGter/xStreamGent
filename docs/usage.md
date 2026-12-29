@@ -353,7 +353,7 @@ fail-closed 拒绝。设计与决策见 [决策 0036](decisions/0036-tool-pipeli
 | API key | `XSGENT_API_KEY`（回退 `OPENAI_API_KEY`） | `api_key` | 必填 |
 | Base URL | `XSGENT_BASE_URL`（回退 `OPENAI_BASE_URL`） | `base_url` | `https://api.openai.com/v1` |
 | 模型 | `XSGENT_MODEL` | `model` | `gpt-4o-mini` |
-| 上下文预算（估算 Token） | `XSGENT_MAX_CONTEXT_TOKENS` | `max_context_tokens` | `128000` |
+| 上下文预算（估算 Token） | `XSGENT_MAX_CONTEXT_TOKENS` | `max_context_tokens` | `256000`（模型已知上限较小时自动收窄） |
 | 压缩后保留的最近原文量 | `XSGENT_COMPACT_KEEP_TOKENS` | `compact_keep_tokens` | `15000` |
 | 单个目标最多自动推进轮数 | `XSGENT_GOAL_MAX_ROUNDS` | `goal_max_rounds` | `10` |
 | `/goal` 评估器模型 | `XSGENT_JUDGE_MODEL` | `judge_model` | 空（用主模型） |
@@ -375,8 +375,8 @@ fail-closed 拒绝。设计与决策见 [决策 0036](decisions/0036-tool-pipeli
 api_key = "..."
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
-max_context_tokens = 128000
-compact_keep_tokens = 15000
+max_context_tokens = 256000
+# compact_keep_tokens = 15000  # 可选：保留旧显式固定额度；不设时按比例计算
 goal_max_rounds = 10
 judge_model = ""   # 留空或删除表示用主模型；例如 "gpt-4o-mini"
 # 可选：AGENTS.md 等超过阈值时先经模型清洗再注入（规则保留、其余章节留带行号的索引）
@@ -394,6 +394,44 @@ model = "gpt-4o-mini"
 label = "默认模型"
 description = "日常任务"
 ```
+
+### 模型窗口与压缩比例（0043）
+
+未显式指定窗口时使用 256000 Tokens（十进制）。实际有效窗口不超过模型目录已知上限；
+目录上限未知时用户配置为暂定预算，而非服务端能力证明。已保存的显式窗口设置继续生效，
+可以在模型支持的情况下向上调整。输出预留及固定前缀会占用输入可用预算。
+
+目前通过 TOML 设定全局比例或按模型路由覆盖，模型编辑弹窗暂不负责写入这些字段。
+不填写比例表时保留既有提前压缩兼容阈值；如需全程按比例运行可显式启用：
+
+```toml
+# 顶层键，默认 full；compact 为内置低频工具按需发现试点
+tool_exposure_profile = "compact"
+
+[context_ratio_profile]
+warning_pct = 70.0
+auto_compact_pct = 80.0
+keep_recent_pct = 15.0
+max_keep_recent_pct = 25.0
+phase_early_pct = 35.0
+ordinary_early_pct = 50.0
+
+[model_context_profiles."provider/model"]
+window_tokens = 512000  # 示例；仍受模型实际已知上限约束
+
+[model_context_profiles."provider/model".ratios]
+warning_pct = 70.0
+auto_compact_pct = 80.0
+keep_recent_pct = 15.0
+max_keep_recent_pct = 25.0
+phase_early_pct = 35.0
+ordinary_early_pct = 50.0
+```
+
+`phase_early_pct` 与 `ordinary_early_pct` 可置为 `false` 禁用对应提前压缩。
+旧的显式 `compact_keep_tokens` 保留兼容语义；模型级窗口与比例表可覆盖全局配置。
+`tool_exposure_profile="compact"` 只改变暴露目录，不改变工具权限和执行审批；
+`defer_builtin_tools=false` 关闭内置工具延迟暴露。真实模型成本收益仍待付费对照实验验证。
 
 MCP 服务器同样只从配置文件读取（设计见
 [docs/decisions/0018-mcp-client.md](decisions/0018-mcp-client.md)）：
