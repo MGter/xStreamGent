@@ -56,6 +56,7 @@
 | AC-020 P0 本地审计与作用域快照边界 | 优化重复读取时普通审计误用作用域快照默认，遗漏本地 review/Swarm sidecar | `test_audit.py::test_rsi_noise_reduction_dynamic_summary_and_review_links`、`test_audit_modular_and_task.py::test_swarm_board_tasks_and_multi_session_aggregation` / `test_rsi_regression_verification_lifecycle`、`test_audit_export_scope.py`：本地入口明确读取授权侧车；作用域导出仍不默认读取侧车，防止数据扩围。|
 | AC-021 P1 TUI 滚动迟到事件 | CI 首轮发现布局刷新时序不稳定；复现旧的嵌套 after-refresh 滚动回调在用户已离开底部后仍将其拖回 | `test_tui_sessions.py::test_scrolled_up_transcript_is_not_dragged_down` 等待真实状态（不放宽断言）；回调执行时检查当前视图及跟随意图，单次立即滚动，丢弃过期 FollowChanged。|
 | AC-022 P1 后台 stdout 读取与进程启动竞态 | CI 测试观察到 child.pid 已写出，但异步 stdout reader 尚未写入 deque；直接索引报错，不表示进程树未清理 | `test_swarm_background.py::test_swarm_auto_background_timeout_marks_job_and_kills_tree` 同时等待有界 PID 文件及 stdout 信号，仍断言 timed_out、退出状态和两个进程已终止；不修改真实超时或跳过测试。|
+| AC-023 P1 主链上下文与缓存标签 | 辅助标题/摘要/建议等短请求覆盖主窗口统计；缓存未上报、零命中或仅辅助命中不得证明主链前缀稳定 | `test_stats_context_window.py`、`tests/js/metrics_state.test.mjs`：主链最近正输入样本与 Web meta/metrics 一致；无主链样本回退估算，主辅请求及采样覆盖分开；真实命中、未上报、零命中、已观测变动分别显示。|
 
 ## 3. 每次遇到新案例如何沉淀
 

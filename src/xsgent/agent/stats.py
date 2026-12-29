@@ -225,6 +225,12 @@ def _context_parts(
     ]
 
 
+def is_main_usage_sample(sample: Any) -> bool:
+    """判断一条用量采样是否属于主对话/子代理主链（排除标题、建议、压缩等辅助小请求）。"""
+    purpose = str(getattr(sample, "purpose", "") or "").strip()
+    return purpose in ("", "main", "subagent")
+
+
 def build_metrics_snapshot(
     session: Session,
     *,
@@ -291,10 +297,15 @@ def build_metrics_snapshot(
     avg_ttft_ms = round(sum(ttfts) / len(ttfts)) if ttfts else None
     p95_ttft_ms = round(_percentile(ttfts, 0.95) or 0) if ttfts else None
 
-    # 上下文构成与窗口占用
+    # 上下文构成与窗口占用（仅采用主链采样，避免标题/建议/压缩等辅助小请求覆盖主会话窗口）
+    main_history = [s for s in history if is_main_usage_sample(s)]
+    aux_history = [s for s in history if not is_main_usage_sample(s)]
     context_parts = _context_parts(session, system_prompt, tool_schemas)
     estimated_context = sum(item["tokens"] for item in context_parts)
-    last_prompt = history[-1].prompt_tokens if history else 0
+    last_prompt = next(
+        (s.prompt_tokens for s in reversed(main_history) if s.prompt_tokens > 0),
+        0,
+    )
     current_context = last_prompt if last_prompt > 0 else estimated_context
     context_ratio = (
         round(current_context / max_context_tokens, 4)
@@ -437,6 +448,11 @@ def build_metrics_snapshot(
             "observedPromptTokens": usage.observed_cache_prompt_tokens,
             "cachedTokens": cached_tokens,
             "uncachedTokens": uncached_tokens,
+            "mainPromptTokens": sum(max(0, s.prompt_tokens) for s in main_history),
+            "mainObservedPromptTokens": sum(s.observed_cache_prompt_tokens for s in main_history),
+            "mainCachedTokens": sum(
+                min(max(0, s.cached_tokens), max(0, s.prompt_tokens)) for s in main_history
+            ),
             "breaks": list(stats.cache_breaks[-8:]),
             "breakCount": len(stats.cache_breaks),
         },
@@ -450,6 +466,8 @@ def build_metrics_snapshot(
             "p95TtftMs": p95_ttft_ms,
             "totalLlmMs": total_llm_ms,
             "requestCount": max(len(history), stats.requests),
+            "mainRequestCount": len(main_history),
+            "auxRequestCount": len(aux_history),
             "processRequests": stats.requests,
             "timedCount": len(rates),
         },

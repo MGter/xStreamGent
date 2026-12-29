@@ -22,6 +22,7 @@
     "src/xsgent/web/static/js/skin_state.js",
     "src/xsgent/web/static/js/preset_pack.js",
     "src/xsgent/web/static/js/speech_state.js",
+    "src/xsgent/web/static/js/metrics_state.js",
     "tests/js/protocol_types.check.js"
   ]
 }

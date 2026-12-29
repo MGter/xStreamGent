@@ -1,6 +1,7 @@
 // 统计可视化面板：用量构成、tok/s 吞吐走势、缓存命中仪表、上下文占用与逐次请求明细。
 // 全部使用零外链原生 SVG（createElementNS）与现有 CSS 变量，兼容深浅色主题与严格 CSP。
 import { callHere, state } from "./api.js";
+import { formatCachePrefixLabel, formatRequestCountLabel } from "./metrics_state.js";
 import { attempt, h, iconButton } from "./util.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -539,7 +540,10 @@ export function buildMetricsKpiGrid(data, liveRate = 0, { compact = false, onOpe
         h("span.metric-label", {}, "缓存命中"),
         h("div.metric-sub", {}, `命中 ${fmtCount(cache.cachedTokens)}`),
         h("div.metric-sub.dim", {}, `新输入 ${fmtCount(cache.uncachedTokens)}`),
-        cache.breakCount > 0 ? h("div.metric-sub.warning", {}, `前缀变动 ${cache.breakCount} 次`) : h("div.metric-sub.dim", {}, "前缀稳定"),
+        (() => {
+          const st = formatCachePrefixLabel(cache, speed);
+          return h(st.warning ? "div.metric-sub.warning" : "div.metric-sub.dim", {}, st.text);
+        })(),
       ),
     ),
     makeCard("", "上下文窗口",
@@ -547,7 +551,7 @@ export function buildMetricsKpiGrid(data, liveRate = 0, { compact = false, onOpe
       h("b.metric-value", {}, ctxPct !== null ? `${(ctxPct * 100).toFixed(1)}%` : fmtCount(context.current)),
       ctxPct !== null ? h("div.bar-track.ctx-track", {}, h("div.bar-fill", { style: `width:${(ctxPct * 100).toFixed(1)}%;background:${ctxColor}` })) : null,
       h("div.metric-sub.dim", {}, context.max ? `${fmtCount(context.current)} / ${fmtCount(context.max)}` : `估算 ${fmtCount(context.estimated)}`),
-      h("div.metric-sub.dim", {}, `${speed.requestCount} 次请求${context.compactions ? ` · 压缩 ${context.compactions} 次` : ""}`),
+      h("div.metric-sub.dim", {}, formatRequestCountLabel(speed, context.compactions)),
     ),
   );
 }

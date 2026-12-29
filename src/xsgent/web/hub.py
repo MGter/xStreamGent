@@ -47,7 +47,7 @@ from xsgent.agent.session import (
     SessionStore,
     is_temp_workspace,
 )
-from xsgent.agent.stats import build_metrics_snapshot
+from xsgent.agent.stats import build_metrics_snapshot, is_main_usage_sample
 from xsgent.app import commands, downloads
 from xsgent.app import providers as provider_service
 from xsgent.app import scheduler as sched
@@ -839,8 +839,7 @@ class Hub:
             (
                 s.prompt_tokens
                 for s in reversed(history)
-                if s.prompt_tokens > 0
-                and getattr(s, "purpose", "") not in ("title", "suggest", "compaction")
+                if s.prompt_tokens > 0 and is_main_usage_sample(s)
             ),
             0,
         )
