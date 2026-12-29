@@ -39,7 +39,9 @@ def test_http_export_plan_is_bound_and_single_use(
             "usage": {"prompt_tokens": 5},
         },
     )
-    hub = Hub(settings=Settings(api_key=SecretStr("fake"), model="fake"), root=tmp_path, store=store)
+    hub = Hub(
+        settings=Settings(api_key=SecretStr("fake"), model="fake"), root=tmp_path, store=store
+    )
     token = "test-token"
     app = create_app(hub, token)
     with TestClient(app, headers={"Origin": "http://testserver"}) as client:
