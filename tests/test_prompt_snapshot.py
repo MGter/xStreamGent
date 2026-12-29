@@ -783,7 +783,7 @@ async def test_in_turn_auto_compaction_refreshes_snapshots_and_preserves_tail(
     )
     # 先用大上下文限制跑第一步？直接让它在第 2 步前自动压缩：
     # 用 monkeypatch 让 needs_auto_compaction 只在第 2 次调用返回 True，同时修改磁盘 AGENTS.md
-    import xsgent.agent.loop as loop_mod
+    import xsgent.agent.round_phases as round_mod
 
     checks = 0
 
@@ -795,7 +795,7 @@ async def test_in_turn_auto_compaction_refreshes_snapshots_and_preserves_tail(
             return True
         return False
 
-    monkeypatch.setattr(loop_mod, "needs_auto_compaction", _compact_on_second)
+    monkeypatch.setattr(round_mod, "needs_auto_compaction", _compact_on_second)
     await agent.run(session, "do work")
 
     assert len(main_llm.requests) == 2

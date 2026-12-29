@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping, Sequence  # 回调函数与提示
 from dataclasses import dataclass, replace  # 更新工具上下文（留底目录）
 from datetime import datetime
 from pathlib import Path  # 工作区根目录
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 
 # 消息和工具参数在 OpenAI SDK 里的类型
 from pydantic import ValidationError  # 校验 subagent 参数
@@ -77,23 +77,10 @@ from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     format_branch_note,
     format_verifier_note,
 )
-from xsgent.agent.branch.budget import BUDGET_THRESHOLDS, BudgetAction, BudgetSupervisor
-from xsgent.agent.branch.handoff import (
-    HandoffError,
-    HandoffStore,
-    build_manifest,
-    collect_worktree_state,
-)
 from xsgent.agent.branch.run_trace import (
     RunTrace,
     normalize_cancel_reason,
     normalize_cancel_source,
-)
-from xsgent.agent.compaction import (  # 上下文自动压缩
-    CompactionError,
-    auto_compact_threshold,
-    compact_session,
-    needs_auto_compaction,
 )
 from xsgent.agent.context import (  # Token 估算
     estimate_messages_tokens,
@@ -129,7 +116,7 @@ from xsgent.agent.kernel import (
 )
 from xsgent.agent.kernel.stream_reducer import TurnStreamReducer
 from xsgent.agent.kernel.tool_runtime import finalize_tool_result
-from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call_with_meta
+from xsgent.agent.mcp_discovery import discovery_registry
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     ApprovalPolicy,
     SandboxMode,
@@ -159,7 +146,6 @@ from xsgent.agent.sleep_tool import (  # 回合内短等待工具
     sleep_tool_schema,
 )
 from xsgent.agent.stats import prompt_sections, stats_for  # /stats 效率统计
-from xsgent.agent.structured import parse_structured_text, repair_message  # 结构化输出校验
 from xsgent.agent.telemetry import (  # 设计 0010 遥测模型
     ReasonCode,
     ToolExecMeta,
@@ -2260,471 +2246,84 @@ class Agent:
         initial_messages: list[dict[str, Any]],
     ) -> BranchTurnResult:
         """在真实子会话上执行 BranchEngine 的一轮分支运行（支持复用上下文与 worktree）。"""
-        snap = handle.snapshot
-        spec = handle.spawn_spec
-        expert = self._features.experts.get(snap.role) if snap.role else None
-        is_verifier = handle.reviewer_of is not None or snap.role == "verifier"
-        is_read_only_role = (
-            expert is not None and expert.tools in ("inspect", "read_only")
-        ) or is_verifier
-        sandbox_cap: SandboxMode | None = SandboxMode.READ_ONLY if is_read_only_role else None
-
-        child_role_kind: RoleKind
-        if is_verifier:
-            child_role_kind = "verifier"
-        elif expert is not None and expert.tools == "read_only":
-            child_role_kind = "explorer"
-        else:
-            child_role_kind = "branch"
-
-        child = self._resolve_or_create_branch_session(
-            parent_session,
-            handle,
-            initial_messages,
-            expert=expert,
-            is_read_only_role=is_read_only_role,
-            sandbox_cap=sandbox_cap,
+        from xsgent.agent.branch_turn_phases import (
+            BranchExecutionOutcome,
+            BranchHandoffRecorder,
+            await_branch_execution,
+            build_branch_turn_result,
+            build_budget_supervisor,
+            finalize_branch_turn,
+            prepare_branch_turn,
+            start_branch_monitors,
         )
-
-        child_model = snap.model
-        child_effort = snap.reasoning_effort
-        child_llm = self._llm
-        if self._model_pool is not None and (
-            child_model is not None or child_effort != self._reasoning_effort
-        ):
-            child_llm = self._model_pool.client_for(child_model, reasoning_effort=child_effort)
-
-        engine.trace.model(snap, getattr(child_llm, "model_name", None) or child_model)
-        allowed_mcp = self._allowed_mcp_servers(
-            expert, list(spec.mcp_servers) if (spec and spec.mcp_servers is not None) else None
-        )
-        child_registry = self._filter_child_registry(
-            self._registry, spec=expert, allowed_mcp=allowed_mcp
-        )
-        handoff_root: Path = self._registry.root
-        if handle.worktree_id and self._registry.remote is None:
-            from xsgent.agent.git_state import subpath_in_worktree
-
-            try:
-                wt_rec = await asyncio.to_thread(self._worktree_store.reopen, handle.worktree_id)
-                snap.worktree_state = wt_rec.state
-                handoff_root = wt_rec.to_worktree().path
-                child_registry = child_registry.fork(
-                    root=subpath_in_worktree(wt_rec.to_worktree(), self._registry.root)
-                )
-            except WorktreeError as exc:
-                # 绝不能静默退回主干目录执行：worktree 丢失时应明确失败。
-                snap.worktree_state = "broken"
-                handle.persist()
-                return BranchTurnResult(status="failed", answer="", error=f"worktree 不可用：{exc}")
-
-        notes, child_mcp_notes = self._build_branch_notes(
-            parent_session,
-            handle,
-            expert=expert,
-            is_verifier=is_verifier,
-            allowed_mcp=allowed_mcp,
-        )
-
-        progress = parent_session.subagents.get(child.id)
-        if progress is not None:
-            progress["started_mono"] = time.monotonic()
-
-        def on_child_status(phase: StatusPhase, detail: str) -> None:
-            snap.phase = str(phase)
-            snap.detail = detail
-            row = parent_session.subagents.get(child.id)
-            if row is not None:
-                row.update(phase=phase, detail=detail)
-            if phase is StatusPhase.AWAITING_APPROVAL:
-                snap.state = "awaiting_approval"
-                self._emit_status(StatusPhase.AWAITING_APPROVAL, f"[{snap.branch_id}] {detail}")
-            elif snap.state == "awaiting_approval":
-                snap.state = "running"
-
-        child_max_turns, effective_timeout, requested_timeout = self._compute_branch_limits(
-            handle,
-            expert=expert,
-            is_verifier=is_verifier,
-        )
-        child_agent = self._make_child_agent(
-            child,
-            label=snap.branch_id,
-            llm=child_llm,
-            model=child_model,
-            effort=child_effort,
-            registry=child_registry,
-            notes=notes,
-            mcp_notes=child_mcp_notes,
-            max_turns=child_max_turns,
-            on_status=on_child_status,
-            branch_role_kind=child_role_kind,
-            context_soft_limit=spec.context_soft_limit if spec is not None else None,
-            take_interjections=handle.drain_inbox,
-            hard_steer_event=handle.hard_steer_event,
-            on_envelope_injected=handle.record_envelope_injected,
-            on_step_action=handle.record_action,
-        )
-        run_id = handle.current_run_id or None
-        run_trace = engine.trace_for(run_id) if run_id else None
-        child_agent._branch_run_id = run_id
-        child_agent._cancel_trace = run_trace
-        child_agent._shared_reads = self._shared_reads
-        self._shared_reads.ingest_tracker(
-            self._registry.files, root=self._registry.root, reader_branch="parent"
-        )
-        shared_brief = self._shared_reads.format_brief(exclude_branch=snap.branch_id)
-        if shared_brief:
-            prompt = f"{shared_brief}\n\n{prompt}"
-        status: Literal["completed", "failed", "timeout", "cancelled"] = "completed"
-        answer = ""
-        error: str | None = None
-        completed_run = False
-        verifier_token_limit = self._branch_verifier_token_limit if is_verifier else None
-
-        def _record_child_usage(total: TokenUsage) -> None:
-            engine.record_usage(handle, usage_to_dict(total))
-            if verifier_token_limit is not None and int(total.total_tokens) > verifier_token_limit:
-                raise RuntimeError(
-                    "verifier 单轮 token 超过上限"
-                    f"（{int(total.total_tokens)}/{verifier_token_limit}），已 fail-closed 熔断"
-                )
-
-        child.on_branch_usage = _record_child_usage
-        timeout_seconds = float(effective_timeout)
-
-        # ---- 设计 0030 P0-1：预算监督、进度快照与交接清单（策略默认 off 时不介入） ----
-        handoff_store = HandoffStore(handoff_root)
-        handoff_id: str | None = handle.handoff_id
-        settlement_state = {"pending": False, "cleanup_ms": 0}
-
-        def _handoff_verification_refs() -> list[str]:
-            return [
-                str(r.get("report_id"))
-                for r in getattr(child, "_verification_reports", [])
-                if r.get("report_id")
-            ][-5:]
-
-        def _current_lease_epoch() -> int:
-            if not snap.branch_id:
-                return 0
-            from xsgent.agent.toolchain.lease import TaskLeaseManager
-
-            with contextlib.suppress(Exception):
-                payload = TaskLeaseManager(handoff_root).status(snap.branch_id)
-                lease = (payload.get("leases") or {}).get(snap.branch_id)
-                if isinstance(lease, dict):
-                    return int(lease.get("epoch") or 0)
-            return 0
-
-        def _save_handoff(
-            reason: str, *, settled: bool, elapsed_ms: int, remaining_ms: int
-        ) -> None:
-            nonlocal handoff_id
-            if handoff_id is None:
-                handoff_id = handoff_store.next_handoff_id()
-                handle.handoff_id = handoff_id
-            revision = handoff_store.next_revision(handoff_id)
-            pending_ids = [
-                str(getattr(item, "id", ""))
-                for item in handle.acceptance_items
-                if getattr(item, "id", "")
-            ]
-            manifest, untracked = build_manifest(
-                handoff_id=handoff_id,
-                run_id=run_id or "",
-                revision=revision,
-                root=handoff_root,
-                task_id=snap.branch_id,
-                worktree_id=handle.worktree_id,
-                base_commit=(run_trace.base_commit if run_trace is not None else None),
-                verification_refs=_handoff_verification_refs(),
-                pending_acceptance=pending_ids,
-                inflight_effects=[],
-                lease_epoch=_current_lease_epoch(),
-                elapsed_ms=elapsed_ms,
-                remaining_ms=remaining_ms,
-                settled=settled,
-                pending_settlement=bool(settlement_state["pending"]),
-                policy_version=self._policy.policy_version,
-            )
-            try:
-                ref = handoff_store.save(manifest, untracked=untracked)
-            except HandoffError as exc:
-                parent_session.record_telemetry(
-                    "branch/handoff",
-                    {
-                        "run_id": run_id,
-                        "handoff_id": handoff_id,
-                        "state": "save_failed",
-                        "manifest_ref": None,
-                        "epoch": manifest.lease_epoch,
-                        "reason": f"{reason}:{exc.code}",
-                        "evidence_refs": [],
-                    },
-                )
-                return
-            parent_session.record_telemetry(
-                "branch/handoff",
-                {
-                    "run_id": run_id,
-                    "handoff_id": handoff_id,
-                    "state": "saved",
-                    "manifest_ref": ref,
-                    "epoch": manifest.lease_epoch,
-                    "reason": reason,
-                    "evidence_refs": [f"handoff:{manifest.handoff_id}:rev-{revision}"],
-                    "pending_settlement": bool(settlement_state["pending"]),
-                    "cleanup_ms": int(settlement_state["cleanup_ms"]),
-                },
-            )
-
-        def _progress_evidence() -> dict[str, Any]:
-            state = collect_worktree_state(handoff_root)
-            return {
-                "head": state.get("head"),
-                "dirty_digest": state.get("dirty_digest"),
-                "verification": [
-                    [str(r.get("report_id") or ""), str(r.get("status") or "")]
-                    for r in getattr(child, "_verification_reports", [])[-3:]
-                ],
-            }
-
-        policy_mode = self._policy.mode("branch_budget_mode")
-        supervisor: BudgetSupervisor | None = None
-        if policy_mode != "off":
-            budget_b_ms, hard_cap_ms = self._branch_budget_ms(handle)
-            budget_ms = int(budget_b_ms or round(float(effective_timeout) * 1000))
-            extension_enabled = (
-                policy_mode == "enforce"
-                and not is_verifier
-                and requested_timeout is None
-                and self._policy.branch_budget_extension_enabled
-            )
-            supervisor = BudgetSupervisor(
-                budget_ms=budget_ms,
-                hard_cap_ms=hard_cap_ms if extension_enabled else budget_ms,
-                mode=policy_mode,
-                extension_enabled=extension_enabled,
-                extension_ms=int(self._policy.branch_budget_extension_seconds) * 1000,
-                policy_version=self._policy.policy_version,
-            )
-            child_agent._remaining_budget_provider = lambda: supervisor.remaining_seconds()
-        expiry_event = asyncio.Event()
-        from xsgent.agent import background as _background_mod
         from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
 
-        DEFAULT_FREEZE_REGISTRY.link_child(parent_session.id, child.id)
-        jobs_before = set(_background_mod.JOBS.jobs)
-        child_task = asyncio.create_task(child_agent.run(child, prompt))
+        prepared = await prepare_branch_turn(
+            self,
+            parent_session,
+            engine,
+            handle,
+            prompt,
+            initial_messages,
+        )
+        if isinstance(prepared, BranchTurnResult):
+            return prepared
 
-        async def _monitor_budget() -> None:
-            assert supervisor is not None
-            while not child_task.done():
-                wake = supervisor.next_wake_seconds()
-                await asyncio.sleep(min(max(wake, 0.005), 0.05))
-                if child_task.done():
-                    return
-                elapsed = supervisor.elapsed_ms()
-                evidence: dict[str, Any] | None = None
-                if any(
-                    label not in supervisor.fired and elapsed >= supervisor.budget_ms * frac
-                    for label, frac in BUDGET_THRESHOLDS
-                ):
-                    with contextlib.suppress(Exception):
-                        evidence = _progress_evidence()
-                phase_label = handle.snapshot.phase or "running"
-                actions: list[BudgetAction] = supervisor.tick(phase=phase_label, evidence=evidence)
-                for action in actions:
-                    parent_session.record_telemetry(
-                        "branch/budget_checked",
-                        action.event_payload(
-                            run_id or "",
-                            policy_version=self._policy.policy_version,
-                        ),
-                    )
-                    if action.threshold in ("50", "90") or action.decision == "wrap_up":
-                        with contextlib.suppress(Exception):
-                            _save_handoff(
-                                action.decision,
-                                settled=False,
-                                elapsed_ms=action.elapsed_ms,
-                                remaining_ms=action.remaining_ms,
-                            )
-                    if action.decision == "wrap_up":
-                        self._on_notice(f"[{snap.branch_id}] 预算进入收尾阶段，停止接收额外工作")
-                        with contextlib.suppress(Exception):
-                            handle.inbox.append(
-                                InboxEnvelope(
-                                    id=self._next_web_envelope_id(),
-                                    kind="branch_steer",
-                                    sender=snap.parent_branch_id,
-                                    text=(
-                                        "[预算收尾提醒] 剩余时间预算即将耗尽，请立即停止新探索，"
-                                        "汇总当前已验证结论、已修改文件与剩余未完成项并结束回合。"
-                                    ),
-                                )
-                            )
-                    if action.decision == "expire":
-                        if policy_mode == "enforce":
-                            expiry_event.set()
-                        return
+        handoff = BranchHandoffRecorder(
+            parent_session=parent_session,
+            handle=handle,
+            child=prepared.child,
+            handoff_root=prepared.handoff_root,
+            run_id=prepared.run_id,
+            run_trace=prepared.run_trace,
+            policy_version=self._policy.policy_version,
+        )
+        policy_mode = self._policy.mode("branch_budget_mode")
+        supervisor = build_budget_supervisor(self, handle, prepared, policy_mode=policy_mode)
+        expiry_event = asyncio.Event()
 
-        async def _soft_timeout_nudge() -> None:
-            soft_delay = timeout_seconds * 0.8
-            if soft_delay < 1.0:
-                return
-            await asyncio.sleep(soft_delay)
-            if child_task.done():
-                return
-            with contextlib.suppress(Exception):
-                handle.inbox.append(
-                    InboxEnvelope(
-                        id=self._next_web_envelope_id(),
-                        kind="branch_steer",
-                        sender=snap.parent_branch_id,
-                        text=(
-                            "[软超时收口提醒] 已消耗 80% 时间预算，请立即停止新探索，"
-                            "用当前已获取的证据给出阶段性结论、已读/已改文件清单并结束回合。"
-                        ),
-                    )
-                )
-
-        monitor_task: asyncio.Task[None] | None = None
-        expiry_waiter: asyncio.Task[bool] | None = None
-        soft_nudge_task: asyncio.Task[None] | None = None
-        if supervisor is not None:
-            monitor_task = asyncio.create_task(_monitor_budget())
-            expiry_waiter = asyncio.create_task(expiry_event.wait())
-        if timeout_seconds >= 5.0 and policy_mode != "enforce":
-            soft_nudge_task = asyncio.create_task(_soft_timeout_nudge())
+        DEFAULT_FREEZE_REGISTRY.link_child(parent_session.id, prepared.child.id)
+        child_task = asyncio.create_task(prepared.child_agent.run(prepared.child, prepared.prompt))
+        helper_tasks = start_branch_monitors(
+            self,
+            parent_session,
+            handle,
+            prepared,
+            child_task=child_task,
+            handoff=handoff,
+            supervisor=supervisor,
+            policy_mode=policy_mode,
+            expiry_event=expiry_event,
+        )
+        outcome = BranchExecutionOutcome()
         try:
-            try:
-                if policy_mode == "enforce" and expiry_waiter is not None:
-                    done, _ = await asyncio.wait(
-                        {child_task, expiry_waiter}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if child_task in done:
-                        answer = child_task.result()
-                        completed_run = True
-                    else:
-                        status = "timeout"
-                        elapsed_now = supervisor.elapsed_ms() if supervisor is not None else 0
-                        error = f"执行超时（预算到期 {elapsed_now}ms）"
-                        engine.mark_cancel(handle, "timeout", "timeout")
-                        if run_trace is None:
-                            child_agent.mark_cancel("timeout", "timeout")
-                        if not child_task.done():
-                            child_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await child_task
-                        from xsgent.agent.branch.shared_reads import (
-                            synthesize_timeout_handoff,
-                        )
-
-                        answer = synthesize_timeout_handoff(
-                            child,
-                            child_registry.files,
-                            root=child_registry.root,
-                            branch_id=snap.branch_id,
-                            timeout_seconds=timeout_seconds,
-                        )
-                else:
-                    answer = await asyncio.wait_for(
-                        asyncio.shield(child_task), timeout=timeout_seconds
-                    )
-                    completed_run = True
-            except TimeoutError:
-                status = "timeout"
-                error = f"执行超时（超过 {timeout_seconds:g}s）"
-                # 取消发起方先记录原因，再由子 Agent 写 turn/completed（首位控制事件胜出）
-                engine.mark_cancel(handle, "timeout", "timeout")
-                if run_trace is None:
-                    child_agent.mark_cancel("timeout", "timeout")
-                if not child_task.done():
-                    child_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await child_task
-                from xsgent.agent.branch.shared_reads import synthesize_timeout_handoff
-
-                answer = synthesize_timeout_handoff(
-                    child,
-                    child_registry.files,
-                    root=child_registry.root,
-                    branch_id=snap.branch_id,
-                    timeout_seconds=timeout_seconds,
-                )
-            except asyncio.CancelledError:
-                engine.mark_cancel(handle, "parent_cancelled", "parent")
-                if run_trace is None:
-                    child_agent.mark_cancel("parent_cancelled", "parent")
-                if not child_task.done():
-                    child_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await child_task
-                raise
-        except Exception as exc:
-            status = "failed"
-            error = f"{type(exc).__name__}: {exc}"
+            await await_branch_execution(
+                engine,
+                handle,
+                prepared,
+                child_task=child_task,
+                expiry_waiter=helper_tasks[1],
+                supervisor=supervisor,
+                policy_mode=policy_mode,
+                outcome=outcome,
+            )
         finally:
-            with contextlib.suppress(Exception):
-                self._shared_reads.ingest_tracker(
-                    child_registry.files,
-                    root=child_registry.root,
-                    reader_branch=snap.branch_id,
-                )
-            for helper_task in (monitor_task, expiry_waiter, soft_nudge_task):
-                if helper_task is not None and not helper_task.done():
-                    helper_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await helper_task
-            # 取消会跳过正常返回；在任何可中断的清理前对账子会话累计值。
-            child.on_branch_usage = None
-            snap.usage = usage_to_dict(child.usage)
-            if handle.worktree_id and not snap.verify and self._registry.remote is None:
-                with contextlib.suppress(Exception):
-                    rec = await asyncio.to_thread(
-                        self._worktree_store.finish,
-                        handle.worktree_id,
-                        f"branch {snap.branch_id}: {snap.description}",
-                        auto_discard_empty=(
-                            completed_run and status == "completed" and not snap.keep_alive
-                        ),
-                    )
-                    snap.worktree_state = rec.state
-            DEFAULT_FREEZE_REGISTRY.unlink_child(parent_session.id, child.id)
-            with contextlib.suppress(Exception):
-                await child_agent.aclose()
-            cleanup_started = time.monotonic()
-            if status in ("timeout", "cancelled"):
-                # 取消清理单独计时；超出宽限仍有后台写者时进入 pending_settlement 并禁止接管
-                new_job_ids = [jid for jid in _background_mod.JOBS.jobs if jid not in jobs_before]
-                with contextlib.suppress(Exception):
-                    settlement_state["pending"] = await settle_branch_writers(job_ids=new_job_ids)
-            settlement_state["cleanup_ms"] = ms_since(cleanup_started)
-            if supervisor is not None:
-                # 最终清单在原写者退出、工具结算与 finish 后重采 HEAD 与脏态
-                with contextlib.suppress(Exception):
-                    _save_handoff(
-                        "pending_settlement" if settlement_state["pending"] else "final",
-                        settled=True,
-                        elapsed_ms=supervisor.elapsed_ms(),
-                        remaining_ms=supervisor.remaining_ms(),
-                    )
-        partial_preserved = False
-        if status in ("timeout", "cancelled") and not answer.strip():
-            partial = _extract_partial_branch_result(child, handle)
-            if partial:
-                answer = partial
-                partial_preserved = True
-                handle.last_answer = partial
-                snap.result_preview = partial[:800]
-        return BranchTurnResult(
-            status=status,
-            answer=answer,
-            error=error,
-            usage=snap.usage,
-            partial_result_preserved=partial_preserved,
+            await finalize_branch_turn(
+                self,
+                parent_session,
+                handle,
+                prepared,
+                outcome=outcome,
+                helper_tasks=helper_tasks,
+                handoff=handoff,
+                supervisor=supervisor,
+            )
+
+        return build_branch_turn_result(
+            handle,
+            prepared.child,
+            outcome,
+            extract_partial_fn=_extract_partial_branch_result,
         )
 
     def _record_hook_records(
@@ -3879,6 +3478,16 @@ class Agent:
         repeats: RepeatGuard,
     ) -> tuple[str, int]:
         """单回合核心循环体（由 ``_run_round`` 外层事务统一负责结算与清理）。"""
+        from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+        from xsgent.agent.round_phases import (
+            assemble_round_request,
+            execute_round_tool_batch,
+            handle_no_tool_turn,
+            handle_truncated_tool_calls,
+            maybe_auto_compact_round,
+            record_round_usage_and_budget,
+        )
+
         # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）；有附件时按多模态结构保存
         session.append_message(
             cast(
@@ -3889,8 +3498,6 @@ class Agent:
         # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
         self._turns_used = 0
         for _ in range(self._max_turns):
-            from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
-
             freeze_ctl = DEFAULT_FREEZE_REGISTRY.get(session.id)
             if freeze_ctl is not None and freeze_ctl.is_frozen:
                 await freeze_ctl.wait_if_frozen()
@@ -3899,259 +3506,38 @@ class Agent:
                 # 长回合中途活跃文件过大时强制封存（尝试独占锁，忙则跳过）
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(session.store.seal_if_massive, session.id)
-            # 历史接近预算时先把较早对话压成交接摘要（保留最近原文），
-            # 避免直接在请求里丢掉较早轮次；失败则退回下面的请求裁剪。
-            delta_tokens = (
-                estimate_messages_tokens(session.messages[rtx.last_prompt_msg_count :])
-                if rtx.last_prompt_tokens is not None
-                else 0
+
+            system_prompt, tools = await maybe_auto_compact_round(
+                self,
+                session,
+                system_prompt=system_prompt,
+                tools=tools,
+                can_delegate=can_delegate,
+                expert_note=expert_note,
+                rtx=rtx,
             )
-            if (
-                self._auto_compact
-                and not rtx.auto_compact_disabled
-                and needs_auto_compaction(
-                    session,
-                    system_prompt,
-                    self._max_context_tokens,
-                    observed_prompt_tokens=rtx.last_prompt_tokens,
-                    delta_tokens=delta_tokens,
-                    soft_limit=self._context_soft_limit,
-                )
-            ):
-                self._emit_status(StatusPhase.COMPACTING, "")
-                self._emit_activity(StatusActivity.COMPACTING, "")
-                compact_started = time.monotonic()
-                est_total = (
-                    rtx.last_prompt_tokens + max(0, delta_tokens)
-                    if rtx.last_prompt_tokens is not None and rtx.last_prompt_tokens > 0
-                    else estimate_messages_tokens(
-                        [
-                            cast(
-                                "ChatCompletionMessageParam",
-                                {"role": "system", "content": system_prompt},
-                            ),
-                            *session.messages,
-                        ]
-                    )
-                )
-                early_compact = est_total < auto_compact_threshold(self._max_context_tokens)
-                if early_compact and rtx.early_compact_failed:
-                    session.record_telemetry(
-                        "compaction/decided",
-                        {
-                            "outcome": "skipped",
-                            "reason": "early_compact_previously_failed",
-                            "tokens_before": est_total,
-                            "tokens_after": None,
-                            "summary_chars": None,
-                        },
-                    )
-                else:
-                    try:
-                        compacted = await compact_session(
-                            self._compact_llm,
-                            session,
-                            max_context_tokens=self._max_context_tokens,
-                            keep_tokens=self._compact_keep_tokens,
-                            calibration_ratio=self._context_pipeline.calibration_ratio,
-                            trigger="auto",
-                            skip_low_yield=early_compact,
-                        )
-                    except CompactionError as exc:
-                        if early_compact:
-                            rtx.early_compact_failed = True
-                        else:
-                            rtx.auto_compact_disabled = True
-                        session.record_telemetry(
-                            "compaction/decided",
-                            {
-                                "outcome": "failed",
-                                "reason": str(exc)[:200],
-                                "tokens_before": est_total,
-                                "tokens_after": None,
-                                "summary_chars": None,
-                            },
-                        )
-                        self._on_notice(f"自动压缩上下文失败，继续使用请求裁剪：{exc}")
-                    else:
-                        if compacted is None:
-                            if not early_compact:
-                                rtx.auto_compact_disabled = True
-                            session.record_telemetry(
-                                "compaction/decided",
-                                {
-                                    "outcome": "skipped",
-                                    "reason": "low_yield"
-                                    if early_compact
-                                    else "nothing_to_compact",
-                                    "tokens_before": est_total,
-                                    "tokens_after": None,
-                                    "summary_chars": None,
-                                },
-                            )
-                        else:
-                            if self._active_turn is not None:
-                                self._active_turn.compactions += 1
-                            self._workspace.clear_read_cache()
-                            self._file_hints.reset()
-                            rtx.record_compaction_success()
-                            # 压缩已重置冻结快照：立即重新采集并重拼系统提示词，补发快照
-                            system_prompt = await self._build_round_system_prompt(
-                                session,
-                                can_delegate=can_delegate,
-                                expert_note=expert_note,
-                                include_tail=True,
-                            )
-                            tools = self._turn_tools(session)
-                            self._emit_context_snapshot(session, system_prompt, tools)
-                            tokens_after = estimate_messages_tokens(
-                                [
-                                    cast(
-                                        "ChatCompletionMessageParam",
-                                        {"role": "system", "content": system_prompt},
-                                    ),
-                                    *session.messages,
-                                ]
-                            )
-                            session.record_telemetry(
-                                "compaction/decided",
-                                {
-                                    "outcome": "done",
-                                    "reason": "early_boundary"
-                                    if early_compact
-                                    else "auto_threshold",
-                                    "tokens_before": est_total,
-                                    "tokens_after": tokens_after,
-                                    "summary_chars": compacted.summary_chars,
-                                },
-                            )
-                            self._on_notice(
-                                "上下文接近预算：已将较早的 "
-                                f"{compacted.summarized_messages} 条消息压缩为交接摘要"
-                                f"（{compacted.summary_chars} 字符），"
-                                f"保留最近 {compacted.kept_messages} 条消息原文。"
-                            )
-                            if (
-                                session.depth > 0
-                                and rtx.can_write_files
-                                and not rtx.did_write
-                                and rtx.auto_compact_count >= MAX_SUBAGENT_STALL_COMPACTIONS
-                            ):
-                                raise AgentError(
-                                    f"SUBAGENT_COMPACTION_STALL：子代理连续自动压缩 "
-                                    f"{rtx.auto_compact_count} 次仍未产生任何文件改动，"
-                                    "疑似任务范围过大或上下文不足，已提前停止；请把任务拆小后重试。",
-                                    status=TurnStatus.COMPACTION_STALL,
-                                    error_code="SUBAGENT_COMPACTION_STALL",
-                                )
-                    finally:
-                        if self._active_turn is not None:
-                            self._active_turn.add_harness(
-                                "compaction", ms_since(compact_started)
-                            )
 
             # 压缩结束或无需压缩：下一轮模型请求前回到“思考中”
             self._emit_status(StatusPhase.THINKING, "")
             self._emit_activity(StatusActivity.THINKING, "")
 
-            # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
-            ctx_started = time.monotonic()
-            self._sync_file_state_hint(session)
-            # 配置是裁剪目标；仅对目录确认的真实窗口实施估算后的硬保护，避免
-            # 估算器偏差把未知窗口上的请求误拒绝。Schema 和输出额度也占窗口。
-            model_window = getattr(self._llm, "context_window", None)
-            known_window = (
-                model_window if isinstance(model_window, int) and model_window > 0 else None
+            assembled = assemble_round_request(
+                self,
+                session,
+                system_prompt=system_prompt,
+                tools=tools,
+                rtx=rtx,
             )
-            reserve_tokens = (
-                int(getattr(self._llm, "output_token_reserve", 1024))
-                if known_window is not None
-                else 0
-            )
-            trimmed = self._context_pipeline.assemble(
-                system_prompt,
-                session.messages,
-                max_tokens=min(self._max_context_tokens, known_window)
-                if known_window is not None
-                else self._max_context_tokens,
-                reserve_tokens=reserve_tokens,
-                tool_schema_tokens=self._tools_meta(tools)[2],
-                supports_vision=self._supports_vision,
-                model_name=self._model or session.model or "",
-            )
-            request_messages = trimmed.messages
-            if trimmed.budget_exceeded:
-                if known_window is not None and trimmed.estimated_tokens > known_window:
-                    raise AgentError(
-                        f"上下文估算 {trimmed.estimated_tokens} Token（含工具及输出预留）"
-                        f"超过模型窗口 {known_window}；不可裁剪内容已保留，"
-                        "请缩小输入或更换模型。",
-                        error_code="CONTEXT_BUDGET_EXCEEDED",
-                    )
-                if not rtx.notified_trim:
-                    self._on_notice(
-                        "不可裁剪的上下文超过配置目标，保留原文；当前预算非硬窗口。"
-                    )
-            if trimmed.dropped_images and not rtx.notified_vision_drop:
-                target = self._model or session.model or "当前模型"
-                self._on_notice(
-                    f"模型 {target} 不支持识图，本次请求已将 {trimmed.dropped_images} 张图片"
-                    "降级为文字占位（可用 /model 切换到支持识图的模型）。"
-                )
-                rtx.notified_vision_drop = True
-            if self._active_turn is not None:
-                self._active_turn.add_harness("context_assembly", ms_since(ctx_started))
-            hard_trimmed = trimmed.hard_trimmed
-            was_trimmed = trimmed.was_trimmed
-            if hard_trimmed:
-                self._workspace.clear_read_cache()
-                if self._policy.mode("file_hint_mode") == "enforce":
-                    self._file_hints.retain_visible_hint(request_messages)
-            elif trimmed.compacted_tool_call_ids:
-                self._workspace.evict_call_ids(trimmed.compacted_tool_call_ids)
-            if hard_trimmed and not rtx.notified_trim:
-                self._on_notice(
-                    "上下文接近预算：省略了 "
-                    f"{trimmed.dropped_turns} 个较早轮次，缩短了 "
-                    f"{trimmed.shortened_tool_messages} 条工具输出，丢弃了 "
-                    f"{trimmed.dropped_messages} 条较早消息。"
-                )
-                rtx.notified_trim = True
-
-            # 请求模型并收齐这一轮结果（同时拿到这一轮的 Token 用量与耗时采样）
-            self._current_step += 1
-            prev_hashes = list(stats_for(session).prompt_hashes)
-            cache_note = stats_for(session).record_prompt(system_prompt, tools)
-            curr_hashes = list(stats_for(session).prompt_hashes)
-            changed_sections = (
-                [
-                    title
-                    for idx, (title, digest) in enumerate(curr_hashes)
-                    if idx >= len(prev_hashes) or prev_hashes[idx] != (title, digest)
-                ]
-                if prev_hashes
-                else []
-            )
-            if prev_hashes and len(prev_hashes) > len(curr_hashes):
-                changed_sections.append("（末尾段被移除）")
-            if cache_note is not None:
-                _log.info("前缀缓存变化 session=%s %s", session.id, cache_note)
-            sent_msg_count = len(session.messages)
-            trimmed_info = {
-                "dropped_turns": trimmed.dropped_turns,
-                "shortened_tools": trimmed.shortened_tool_messages,
-                "dropped_messages": trimmed.dropped_messages,
-            }
             try:
                 turn, usage = await self._collect_turn(
-                    request_messages,
+                    assembled.request_messages,
                     tools,
                     session_id=session.id,
                     session=session,
                     step=self._current_step,
-                    trimmed_info=trimmed_info,
-                    prefix_changed=bool(cache_note),
-                    prefix_changed_sections=changed_sections,
+                    trimmed_info=assembled.trimmed_info,
+                    prefix_changed=bool(assembled.cache_note),
+                    prefix_changed_sections=assembled.changed_sections,
                 )
             except _HardSteerInterrupt:
                 # 未落盘任何 assistant/tool 消息：协议完整无撕裂，立即回到顶部注入 hard 信封重算
@@ -4160,264 +3546,50 @@ class Agent:
                 self._emit_activity(StatusActivity.THINKING, "")
                 continue
 
-            if usage is not None:
-                call_timings = self._last_call_timings
-                session.record_usage(
-                    usage,
-                    duration_ms=call_timings.get("duration_ms"),
-                    ttft_ms=call_timings.get("ttft_ms"),
-                    generation_ms=call_timings.get("stream_gen_ms"),
-                    model=getattr(self._llm, "model_name", None)
-                    or self._model
-                    or session.model,
-                    purpose="subagent" if session.depth > 0 else "main",
-                )  # 累加到会话并写入带耗时/速率的 usage 事件
-                self._on_usage(usage, session.usage)  # 打印本轮/累计用量
-                # 裁剪后的消息也有准确的实际请求估算，可用于校准；
-                # 只是不能用裁剪后的用量推断未裁剪完整历史。
-                est_up = call_timings.get("estimated_prompt_tokens")
-                if est_up and est_up > 0 and usage.prompt_tokens > 0:
-                    self._context_pipeline.observe_usage(est_up, usage.prompt_tokens)
-                rtx.observe_prompt_usage(
-                    was_trimmed=was_trimmed,
-                    prompt_tokens=usage.prompt_tokens,
-                    sent_msg_count=sent_msg_count,
-                )
-            else:
-                rtx.clear_prompt_usage()
-                if not rtx.notified_usage_missing:
-                    self._on_notice("服务端没有返回 Token 用量。")
-                    rtx.notified_usage_missing = True
-
-            # 把模型回复记入会话历史（同时落盘）
-            session.append_message(assistant_message(turn))
-            budget = ACTIVE_SPEND_BUDGET.get()
-            if budget is not None and (
-                budget.unknown
-                or budget.spent > budget.limit
-                or (turn.tool_calls and budget.spent >= budget.limit)
-            ):
-                for call in turn.tool_calls:
-                    session.append_message(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "content": "未执行：本次运行费用预算已耗尽。",
-                        }
-                    )
-                raise AgentError(
-                    budget.message(), status=TurnStatus.MAX_TURNS, error_code="BUDGET_EXCEEDED"
-                )
+            record_round_usage_and_budget(
+                self,
+                session,
+                turn=turn,
+                usage=usage,
+                was_trimmed=assembled.was_trimmed,
+                sent_msg_count=assembled.sent_msg_count,
+                rtx=rtx,
+            )
 
             finish_reason = self._last_finish_reason
-            if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
-                if finish_reason == "length":
-                    kind = "structured" if self._output_schema is not None else "text"
-                    session.record_telemetry(
-                        "llm/truncation_detected",
-                        {
-                            "step": self._current_step,
-                            "kind": kind,
-                            "attempt": rtx.truncation_retries + 1,
-                        },
-                    )
-                    if self._output_schema is None:
-                        if rtx.record_truncation_retry():
-                            self._on_notice(
-                                f"模型输出因长度上限截断，正在尝试续写"
-                                f"（{rtx.truncation_retries}/{rtx.max_truncation_retries}）。"
-                            )
-                            session.append_message(
-                                {
-                                    "role": "user",
-                                    "content": (
-                                        "上一条回答因输出长度上限被截断。"
-                                        "请直接从中断处继续完成，不要重复已输出内容，"
-                                        "也不要重复执行已有副作用的操作。"
-                                    ),
-                                }
-                            )
-                            continue
-                        raise AgentError(
-                            f"模型输出在 {rtx.max_truncation_retries} 次续写后仍被长度上限"
-                            "截断，回答不完整。"
-                        )
-                else:
-                    rtx.reset_truncation_retries()
-                # 回合收尾守卫：若仍有在飞异步网页任务，等待其结算并继续下一拍注入结果
-                if self._web_async is not None and self._web_async.has_inflight():
-                    self._on_notice("尚有后台网页任务未完成，等待结果回注后继续收尾。")
-                    self._emit_status(StatusPhase.THINKING, "等待后台网页结果")
-                    await self._web_async.wait_all()
-                    continue
-                if self._output_schema is None:
-                    settled = rtx.settle_completed(turn.content)
-                    return settled.content, settled.tool_call_count
-                rtx.structured_attempts += 1
-                _, errors = parse_structured_text(turn.content, self._output_schema)
-                if not errors:
-                    settled = rtx.settle_completed(turn.content)
-                    return settled.content, settled.tool_call_count
-                if rtx.structured_attempts >= self._structured_max_attempts:
-                    raise AgentError(
-                        f"结构化输出在 {rtx.structured_attempts} 次尝试后仍不合法：{errors[0]}",
-                        status=TurnStatus.STRUCTURED_FAILED,
-                        error_code="STRUCTURED_FAILED",
-                    )
-                self._on_notice(
-                    f"结构化输出校验失败（第 {rtx.structured_attempts} 次）："
-                    f"{errors[0]}，让模型修正。"
+            if not turn.tool_calls:
+                settled = await handle_no_tool_turn(
+                    self,
+                    session,
+                    turn=turn,
+                    finish_reason=finish_reason,
+                    rtx=rtx,
                 )
-                session.append_message({"role": "user", "content": repair_message(errors)})
+                if settled is not None:
+                    return settled
                 continue
 
-            if finish_reason == "length":
-                within_retry = rtx.record_truncation_retry()
-                session.record_telemetry(
-                    "llm/truncation_detected",
-                    {
-                        "step": self._current_step,
-                        "kind": "tool_call",
-                        "attempt": rtx.truncation_retries,
-                        "tool_count": len(turn.tool_calls),
-                    },
-                )
-                if within_retry:
-                    self._on_notice(
-                        f"工具调用因输出长度上限被截断，已跳过执行并要求重新生成"
-                        f"（{rtx.truncation_retries}/{rtx.max_truncation_retries}）。"
-                    )
-                    # 为被截断的 tool_call 补齐合法 tool 消息，保持消息序列成对
-                    for call in turn.tool_calls:
-                        session.append_message(
-                            {
-                                "role": "tool",
-                                "tool_call_id": call.id,
-                                "content": (
-                                    "未执行：本轮模型输出因长度上限截断，"
-                                    "工具参数可能不完整。请精简回复后重新发起该调用。"
-                                ),
-                            }
-                        )
-                    continue
-                raise AgentError(
-                    "工具调用因输出长度上限连续被截断，已中止以避免执行不完整调用。"
-                )
-            rtx.reset_truncation_retries()
-
-            calls = turn.tool_calls
-            if self._visible_registry is not self._registry:
-                resolved_calls: list[ToolCall] = []
-                for call in calls:
-                    resolved, disc = resolve_mcp_call_with_meta(self._registry, call)
-                    if disc is not None:
-                        self._pending_discovery[resolved.id] = disc
-                    resolved_calls.append(resolved)
-                calls = resolved_calls
-            rtx.record_tool_calls(len(calls))
-            from xsgent.agent.tools import bind_user_prompt, bind_web_async, bind_web_digest
-            from xsgent.agent.web_async import WebAsyncContext
-            from xsgent.agent.web_digest import WebDigestRuntime
-
-            bound_prompt = (
-                (user_prompt if user_prompt is not None else question)
-                if session.depth == 0 and is_user_turn
-                else None
-            )
-
-            def _on_web_digest_usage(
-                usage: TokenUsage, model_name: str | None, latency_ms: int
-            ) -> None:
-                session.record_usage(
-                    usage,
-                    duration_ms=latency_ms,
-                    model=(
-                        model_name or self._web_digest_model or self._model or session.model
-                    ),
-                    purpose="web_digest",
-                )
-                self._on_usage(usage, session.usage)
-
-            digest_runtime = WebDigestRuntime(
-                llm=self._web_digest_llm,
-                model=self._web_digest_model or self._model or session.model,
-                on_usage=_on_web_digest_usage,
-            )
-            async_ctx = WebAsyncContext(
-                manager=self._get_web_async(),
-                request_id=effective_request_id,
-                owner_branch_id=self._branch_id,
-            )
-            with (
-                bind_user_prompt(bound_prompt),
-                bind_web_digest(digest_runtime),
-                bind_web_async(async_ctx),
+            if handle_truncated_tool_calls(
+                self,
+                session,
+                turn=turn,
+                finish_reason=finish_reason,
+                rtx=rtx,
             ):
-                results = await self._run_tool_batch(calls, session, repeats)
-            if any(call.name == BRANCH_SPAWN_TOOL for call in calls):
-                rtx.delegated_in_turn = True
-            if can_delegate and not rtx.delegated_in_turn and not rtx.parallel_nudge_sent:
-                for call, result in zip(calls, results, strict=True):
-                    if call.name == "ssh_exec" and result.ok:
-                        try:
-                            parsed_args = json.loads(call.arguments or "{}")
-                            host = str(parsed_args.get("host") or "")
-                        except ValueError:
-                            host = ""
-                        rtx.record_ssh_call(host)
-            pending_todos = sum(1 for item in session.todos if item.status == "pending")
-            nudge = rtx.compute_parallel_nudge(
+                continue
+
+            await execute_round_tool_batch(
+                self,
+                session,
+                calls=turn.tool_calls,
+                question=question,
+                is_user_turn=is_user_turn,
+                user_prompt=user_prompt,
+                effective_request_id=effective_request_id,
                 can_delegate=can_delegate,
-                has_todo_write=any(call.name == "todo_write" for call in calls),
-                pending_todos=pending_todos,
-                call_count=len(calls),
+                rtx=rtx,
+                repeats=repeats,
             )
-            todo_only_nudge = rtx.compute_todo_only_nudge(
-                has_parallel_nudge=bool(nudge),
-                call_count=len(calls),
-                first_tool_name=calls[0].name if calls else "",
-                first_tool_ok=bool(results and results[0].ok),
-            )
-            for idx, (call, result) in enumerate(zip(calls, results, strict=True)):
-                if (
-                    call.name
-                    in (
-                        "write_file",
-                        "edit_file",
-                        "multi_edit",
-                    )
-                    and result.ok
-                ):
-                    rtx.mark_write_succeeded()
-                content = result.output
-                if nudge and idx == len(results) - 1:
-                    content += nudge
-                    rtx.parallel_nudge_sent = True
-                elif todo_only_nudge and idx == len(results) - 1:
-                    content += todo_only_nudge
-                # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
-                session.append_message(
-                    {"role": "tool", "tool_call_id": call.id, "content": content}
-                )
-                self._record_branch_receipt(call, content)
-            stuck = next(
-                (
-                    call
-                    for call, result in zip(calls, results, strict=True)
-                    if result.reason_code is ReasonCode.REPEAT_STOP
-                ),
-                None,
-            )
-            if stuck is not None:
-                raise AgentError(
-                    f"模型用相同参数连续 {REPEAT_STOP_AT} 次调用 {stuck.name}，"
-                    "疑似卡在循环里，已停止本回合。可以补充信息后继续。",
-                    status=TurnStatus.REPEAT_STOP,
-                    error_code="REPEAT_STOP",
-                )
-            # 工具批次结束，下一轮模型请求前回到“思考中”
-            self._emit_status(StatusPhase.THINKING, "")
-            self._emit_activity(StatusActivity.THINKING, "")
 
         # 循环跑满 max_turns 仍未得到最终回答：停下来并明确报错
         raise AgentError(
@@ -4426,7 +3598,6 @@ class Agent:
             status=TurnStatus.MAX_TURNS,
             error_code="MAX_TURNS",
         )
-
 
     @staticmethod
     def _goal_round_fingerprint(round_messages: Sequence[Any]) -> str:

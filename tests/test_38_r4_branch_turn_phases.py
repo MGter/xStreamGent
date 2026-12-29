@@ -1,0 +1,85 @@
+"""Regression checks at the newly extracted branch cancellation boundary."""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+
+from xsgent.agent import background, loop
+from xsgent.agent.branch_turn_phases import (
+    BranchExecutionOutcome,
+    await_branch_execution,
+    finalize_branch_turn,
+)
+from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+from xsgent.llm import TokenUsage
+
+
+async def test_parent_cancel_updates_outcome_before_cleanup() -> None:
+    child = asyncio.create_task(asyncio.sleep(60))
+    outcome = BranchExecutionOutcome()
+    events: list[str] = []
+    engine = SimpleNamespace(mark_cancel=lambda *a: events.append("cancel"))
+    ctx = SimpleNamespace(timeout_seconds=60, run_trace=object())
+    handle = SimpleNamespace(snapshot=SimpleNamespace())
+    waiter = asyncio.create_task(await_branch_execution(
+        cast(Any, engine), cast(Any, handle), cast(Any, ctx),
+        child_task=cast(Any, child), expiry_waiter=None, supervisor=None,
+        policy_mode="off", outcome=outcome,
+    ))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert outcome.status == "cancelled"
+    assert child.cancelled()
+    assert events == ["cancel"]
+
+
+async def test_pending_owned_writer_blocks_finish_and_saves_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    async def settle(*, job_ids: list[str]) -> bool:
+        calls.append(("settle", job_ids))
+        return True
+
+    async def close() -> None:
+        calls.append("close")
+
+    monkeypatch.setattr(loop, "settle_branch_writers", settle)
+    monkeypatch.setattr(DEFAULT_FREEZE_REGISTRY, "unlink_child", lambda *a: calls.append("unlink"))
+    monkeypatch.setattr(background.JOBS, "jobs", {
+        "owned": SimpleNamespace(session_id="child"),
+        "sibling": SimpleNamespace(session_id="sibling"),
+    })
+    agent = SimpleNamespace(
+        _shared_reads=SimpleNamespace(ingest_tracker=lambda *a, **kw: None),
+        _registry=SimpleNamespace(remote=None),
+        _worktree_store=SimpleNamespace(finish=lambda *a, **kw: calls.append("finish")),
+    )
+    child = SimpleNamespace(id="child", on_branch_usage=object(), usage=TokenUsage())
+    ctx = SimpleNamespace(
+        child=child, child_agent=SimpleNamespace(aclose=close),
+        child_registry=SimpleNamespace(root=tmp_path, files=None),
+    )
+    handle = SimpleNamespace(
+        snapshot=SimpleNamespace(branch_id="branch", verify=False),
+        worktree_id="wt",
+    )
+    handoff = SimpleNamespace(
+        pending_settlement=False, cleanup_ms=0,
+        save=lambda reason, **kwargs: calls.append((reason, kwargs["settled"])),
+    )
+    await finalize_branch_turn(
+        cast(Any, agent), cast(Any, SimpleNamespace(id="parent")),
+        cast(Any, handle), cast(Any, ctx),
+        outcome=BranchExecutionOutcome(status="cancelled"),
+        helper_tasks=(None, None, None), handoff=cast(Any, handoff), supervisor=None,
+    )
+    assert calls == [("settle", ["owned"]), "unlink", "close", ("pending_settlement", False)]
+    assert handoff.pending_settlement
+    assert child.on_branch_usage is None

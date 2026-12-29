@@ -386,7 +386,7 @@ async def test_chat_upload_route_and_input_flow(
         )
 
         # 超限返回 413（monkeypatch 上限避免测试构造 50MB 请求体）
-        monkeypatch.setattr("xsgent.web.server.MAX_EXTERNAL_COPY_BYTES", 10)
+        monkeypatch.setattr("xsgent.web.routes.files.MAX_EXTERNAL_COPY_BYTES", 10)
         status, _, _ = await site.http(
             "POST", f"/api/chat-upload?{qs_text}", body=b"0123456789ABCDEF", origin=site.origin
         )

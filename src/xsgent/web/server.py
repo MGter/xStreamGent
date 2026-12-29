@@ -9,10 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import errno
-import hashlib
-import hmac
 import ipaddress
 import json
 import mimetypes
@@ -30,48 +27,32 @@ from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 import click
 import uvicorn
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import HTTPConnection, Request
-from starlette.responses import (
-    FileResponse,
-    HTMLResponse,
-    JSONResponse,
-    PlainTextResponse,
-    RedirectResponse,
-    Response,
-    StreamingResponse,
-)
-from starlette.routing import Mount, Route, WebSocketRoute
+from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
-from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from xsgent import __version__, persona
 from xsgent.agent.sandbox_linux import select_sandbox_provider
 from xsgent.agent.session import SESSION_ID_PATTERN, SessionError, SessionStore
-from xsgent.app import downloads
 from xsgent.app.pairing import PairingTicketVerifier, create_pairing_ticket
-from xsgent.attachments import MAX_EXTERNAL_COPY_BYTES, format_size, save_uploaded_attachment
 from xsgent.config import Settings, xsgent_home
 from xsgent.extensions.runtime import ExtensionRuntime
 from xsgent.logs import get_logger, install_asyncio_handler
 from xsgent.model_catalog import ModelListError
-from xsgent.remote.active import workspace_for
 from xsgent.remote.protocol import RemoteError
-from xsgent.terminal import TerminalError, TerminalPool, ssh_spec, workspace_spec
-from xsgent.web.hub import Client, Hub, HubError, View
-from xsgent.web.network import WebNetworkPolicy, extract_client_ip
+from xsgent.terminal import TerminalPool
+from xsgent.web.hub import Hub, HubError, View
+from xsgent.web.network import WebNetworkPolicy
 from xsgent.web.preview import (
-    OFFICE_PDF_SUFFIXES,
     OfficePdfCache,
-    PreviewError,
-    inline_response_meta,
 )
+from xsgent.web.routes.auth import WebAuth
 
 _log = get_logger(__name__)
 
@@ -80,7 +61,6 @@ STATIC_DIR = Path(__file__).parent / "static"
 # MIME 校验会直接拒绝加载，导致整页脚本不执行；这里显式登记（与平台无关，覆盖坏配置）。
 mimetypes.add_type("text/javascript", ".mjs")
 _IP_FREEBIND, _IPV6_FREEBIND = 15, 78  # linux/in.h、in6.h；标准库没有导出
-_COOKIE = "xsgent_web"
 _COOKIE_MAX_AGE = 30 * 24 * 3600
 _CSP = (
     "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
@@ -104,26 +84,6 @@ def load_token() -> str:
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
         stream.write(token + "\n")
     return token
-
-
-class _Auth:
-    """令牌校验；Cookie 里放令牌的摘要，不直接存令牌本身。"""
-
-    def __init__(self, token: str) -> None:
-        self._token = token.encode()
-        self.cookie_value = hashlib.sha256(b"xsgent-web:" + self._token).hexdigest()
-
-    def token_ok(self, candidate: str) -> bool:
-        return hmac.compare_digest(candidate.strip().encode(), self._token)
-
-    @staticmethod
-    def cookie_name(connection: HTTPConnection) -> str:
-        """Cookie 不区分端口：名字带上端口，同一主机上的多个实例互不覆盖。"""
-        return f"{_COOKIE}_{connection.url.port or 'default'}"
-
-    def allowed(self, connection: HTTPConnection) -> bool:
-        value = connection.cookies.get(self.cookie_name(connection), "")
-        return hmac.compare_digest(value.encode(), self.cookie_value.encode())
 
 
 def _same_origin(connection: HTTPConnection) -> bool:
@@ -212,332 +172,18 @@ def create_app(
 ) -> Starlette:
     policy = network_policy or getattr(hub, "network_policy", None) or WebNetworkPolicy()
     hub.network_policy = policy
-    auth = _Auth(token)
+    auth = WebAuth(token)
     tickets = PairingTicketVerifier(token)
     instance = os.environ.pop("XSGENT_DESKTOP_INSTANCE", None)
-    challenges: dict[str, float] = {}
-
-    async def desktop_health(request: Request) -> Response:
-        if not request.client or not _is_loopback(request.client.host) or not token:
-            return Response(status_code=403)
-        nonce = request.query_params.get("nonce", "")
-        if not 8 <= len(nonce) <= 128:
-            return Response(status_code=400)
-        # 桌面探测绑定真实监听端口，拒绝其他端口转发挑战来冒充服务。
-        if nonce.startswith("port-") and (
-            not request.scope.get("server")
-            or not nonce.startswith(f"port-{request.scope['server'][1]}-")
-        ):
-            return Response(status_code=403)
-        proof = hmac.new(token.encode(), f"xsgent-health:{nonce}".encode(), "sha256")
-        # 停止挑战由本进程签发，重启后自动失效，限制未消费挑战数。
-        challenge = secrets.token_hex(24)
-        if len(challenges) >= 256:
-            challenges.pop(next(iter(challenges)))
-        challenges[challenge] = time.monotonic() + 10
-        return JSONResponse(
-            {
-                "service": "xsgent",
-                "pid": os.getpid(),
-                "nonce": nonce,
-                "proof": proof.hexdigest(),
-                "version": __version__,
-                "challenge": challenge,
-                "instance": instance,
-            },
-            headers={"Cache-Control": "no-store"},
-        )
-
-    async def desktop_shutdown(request: Request) -> Response:
-        if (
-            not request.client
-            or not _is_loopback(request.client.host)
-            or "origin" in request.headers
-        ):
-            return Response(status_code=403)
-        nonce = request.headers.get("x-xsgent-shutdown-nonce", "")
-        proof = request.headers.get("x-xsgent-shutdown-proof", "")
-        if challenges.get(nonce, 0) <= time.monotonic():
-            return Response(status_code=403)
-        expected = hmac.new(token.encode(), f"xsgent-shutdown:{nonce}".encode(), "sha256")
-        if not hmac.compare_digest(expected.hexdigest().encode(), proof.encode()):
-            return Response(status_code=403)
-        del challenges[nonce]
-        callback = getattr(request.app.state, "on_shutdown", None)
-        if not callable(callback):
-            return Response(status_code=501)
-        callback()
-        return JSONResponse({"ok": True})
-
     terminals = TerminalPool()
     office_pdfs = OfficePdfCache()
     new_file_mode = 0o666 & ~_umask()
-
-    def signed_in(request: Request, target: str = "/") -> Response:
-        response = RedirectResponse(target, status_code=303)
-        response.set_cookie(
-            auth.cookie_name(request),
-            auth.cookie_value,
-            max_age=_COOKIE_MAX_AGE,
-            httponly=True,
-            samesite="lax",
-            secure=request.url.scheme == "https",
-        )
-        return response
-
-    async def index(request: Request) -> Response:
-        ticket = request.query_params.get("ticket")
-        if ticket is not None:
-            if tickets.verify_and_consume(ticket):
-                return signed_in(request)  # 换成 Cookie 并把短期票据从地址栏去掉
-            return HTMLResponse(
-                _LOGIN_PAGE.format(error="配对链接已过期或已使用，请重新打开或输入访问令牌"),
-                status_code=401,
-            )
-        if request.query_params.get("token") is not None:
-            return HTMLResponse(
-                _LOGIN_PAGE.format(error="已停用地址栏永久令牌，请在下方输入访问令牌"),
-                status_code=401,
-            )
-        if not auth.allowed(request):
-            return HTMLResponse(_LOGIN_PAGE.format(error=""), status_code=401)
-        return FileResponse(STATIC_DIR / "index.html")
-
-    async def login(request: Request) -> Response:
-        # 登录表单只有一个短字段：限制长度并自己解析，不需要引入表单依赖
-        from urllib.parse import parse_qs
-
-        body = b""
-        async for chunk in request.stream():
-            body += chunk
-            if len(body) > 4096:
-                return PlainTextResponse("请求过大", status_code=413)
-        if auth.token_ok(parse_qs(body.decode("utf-8", "replace")).get("token", [""])[0]):
-            return signed_in(request)
-        await asyncio.sleep(0.5)
-        return HTMLResponse(_LOGIN_PAGE.format(error="令牌不正确"), status_code=401)
 
     async def view_for(request: Request) -> View:
         view = await hub.get_view(request.query_params.get("session", ""))
         if view is None:
             raise HubError("会话还没打开，请刷新页面")
         return view
-
-    async def download(request: Request) -> Response:
-        """单个文件原样发送；目录边打包边发（zip）。能不能下由 ``downloads.plan`` 统一把关。"""
-        if not auth.allowed(request):
-            return PlainTextResponse("未登录", status_code=401)
-        try:
-            view = await view_for(request)
-            plan = await asyncio.to_thread(
-                downloads.plan, view.root, request.query_params.get("path", "")
-            )
-            disposition = f"attachment; filename*=utf-8''{quote(plan.name, safe='')}"
-            headers = {"content-disposition": disposition}
-            if plan.folder:
-                return StreamingResponse(
-                    downloads.zip_chunks(plan.entries),
-                    media_type="application/zip",
-                    headers=headers,
-                )
-            workspace = workspace_for(view.root)
-            if workspace is None:
-                return FileResponse(
-                    plan.path, filename=plan.name, media_type="application/octet-stream"
-                )
-            data = await asyncio.to_thread(workspace.read_bytes, plan.path, plan.size)
-        except _USER_ERRORS as exc:
-            return PlainTextResponse(str(exc), status_code=400)
-        return Response(data, media_type="application/octet-stream", headers=headers)
-
-    async def preview_file(request: Request) -> Response:
-        """供浏览器查看器读取工作区内的单个文件。
-
-        媒体与 PDF 内联返回（FileResponse 原生支持 Range 拖动进度）；SVG 与 HTML 强制
-        ``sandbox`` CSP 避免同源脚本执行；其余格式按附件发送，防止浏览器误执行。
-        """
-        if not auth.allowed(request):
-            return PlainTextResponse("未登录", status_code=401)
-        try:
-            view = await view_for(request)
-            plan = await asyncio.to_thread(
-                downloads.plan, view.root, request.query_params.get("path", "")
-            )
-            if plan.folder:
-                raise HubError("目录不能内联预览")
-            media_type, inline, csp = inline_response_meta(plan.path)
-            kind = "inline" if inline else "attachment"
-            headers = {
-                "content-disposition": f"{kind}; filename*=utf-8''{quote(plan.name, safe='')}",
-            }
-            if csp is not None:
-                headers["content-security-policy"] = csp
-            workspace = workspace_for(view.root)
-            if workspace is None:
-                return FileResponse(
-                    plan.path,
-                    media_type=media_type,
-                    headers=headers,
-                )
-            data = await asyncio.to_thread(workspace.read_bytes, plan.path, plan.size)
-        except _USER_ERRORS as exc:
-            return PlainTextResponse(str(exc), status_code=400)
-        return Response(data, media_type=media_type, headers=headers)
-
-    async def office_pdf(request: Request) -> Response:
-        """用本机 LibreOffice 把 Office 文档转为 PDF 后内联返回（带缓存）。"""
-        if not auth.allowed(request):
-            return JSONResponse({"error": "未登录"}, status_code=401)
-        try:
-            view = await view_for(request)
-            if workspace_for(view.root) is not None:
-                return JSONResponse(
-                    {"error": "远程工作区暂不支持服务端 LibreOffice 转换，请下载后查看"},
-                    status_code=501,
-                )
-            plan = await asyncio.to_thread(
-                downloads.plan, view.root, request.query_params.get("path", "")
-            )
-            if plan.folder:
-                raise HubError("目录不能转换为 PDF")
-            if plan.path.suffix.lower() not in OFFICE_PDF_SUFFIXES:
-                raise PreviewError("此文件类型不支持服务端 PDF 转换")
-            if not office_pdfs.available():
-                return JSONResponse(
-                    {"error": "本机未安装 LibreOffice，无法服务端转换"},
-                    status_code=501,
-                )
-            stat = await asyncio.to_thread(plan.path.stat)
-            pdf_path = await office_pdfs.convert(plan.path, stat.st_mtime_ns, stat.st_size)
-            pdf_name = f"{plan.path.stem}.pdf"
-            headers = {
-                "content-disposition": f"inline; filename*=utf-8''{quote(pdf_name, safe='')}",
-                "content-security-policy": "frame-ancestors 'self'; object-src 'self'",
-            }
-            return FileResponse(pdf_path, media_type="application/pdf", headers=headers)
-        except PreviewError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except _USER_ERRORS as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-
-    async def avatar(request: Request) -> Response:
-        """返回用户或助手头像（需要登录 Cookie；URL 带 mtime_ns 版本号可长期缓存）。"""
-        if not auth.allowed(request):
-            return PlainTextResponse("未登录", status_code=401)
-        role = request.path_params.get("role", "")
-        if role not in persona.AVATAR_ROLES:
-            return PlainTextResponse("头像不存在", status_code=404)
-        found = await asyncio.to_thread(persona.avatar_file, role)
-        if found is None:
-            return PlainTextResponse("头像不存在", status_code=404)
-        path, media_type = found
-        try:
-            data = await asyncio.to_thread(path.read_bytes)
-        except OSError:
-            return PlainTextResponse("头像不存在", status_code=404)
-        return Response(
-            content=data,
-            media_type=media_type,
-            headers={"Cache-Control": "private, max-age=31536000, immutable"},
-        )
-
-    async def chat_upload_download(request: Request) -> Response:
-        """下载当前会话已上传的对话附件（严格校验会话与文件名，防止路径穿越）。"""
-        if not auth.allowed(request):
-            return PlainTextResponse("未登录", status_code=401)
-        try:
-            view = await view_for(request)
-        except _USER_ERRORS as exc:
-            return PlainTextResponse(str(exc), status_code=400)
-        name = request.query_params.get("name", "").strip()
-        if (
-            not name
-            or "/" in name
-            or "\\" in name
-            or ".." in name
-            or "\x00" in name
-            or Path(name).name != name
-        ):
-            return PlainTextResponse("文件名不合法", status_code=400)
-        uploads_dir = (xsgent_home() / "uploads" / view.session.id).resolve()
-        target = (uploads_dir / name).resolve()
-        if target.parent != uploads_dir or not target.is_file():
-            return PlainTextResponse("附件不存在", status_code=404)
-        disposition = f"attachment; filename*=utf-8''{quote(target.name, safe='')}"
-        return FileResponse(
-            target,
-            headers={"content-disposition": disposition},
-        )
-
-    async def chat_upload(request: Request) -> Response:
-        """接收（POST）或下载（GET）当前会话的对话附件。"""
-        if request.method == "GET":
-            return await chat_upload_download(request)
-        if not auth.allowed(request) or not _same_origin(request):
-            return JSONResponse({"error": "未登录"}, status_code=401)
-        try:
-            view = await view_for(request)
-            name = request.query_params.get("name", "").strip() or "attachment"
-            buf = bytearray()
-            async for chunk in request.stream():
-                if len(buf) + len(chunk) > MAX_EXTERNAL_COPY_BYTES:
-                    return JSONResponse(
-                        {"error": f"文件过大，上限 {format_size(MAX_EXTERNAL_COPY_BYTES)}"},
-                        status_code=413,
-                    )
-                buf.extend(chunk)
-            uploads_dir = xsgent_home() / "uploads" / view.session.id
-            att = await asyncio.to_thread(
-                save_uploaded_attachment, uploads_dir, name, bytes(buf), root=view.root
-            )
-        except _USER_ERRORS as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        return JSONResponse(
-            {
-                "kind": att.kind,
-                "name": att.name,
-                "uploadName": att.upload_name,
-                "mediaType": att.media_type,
-                "size": att.size,
-                "summary": att.summary(),
-                "inlineText": att.text_content is not None,
-                "dataUrl": att.data_url if att.kind == "image" else None,
-            }
-        )
-
-    async def upload(request: Request) -> Response:
-        """请求体就是文件内容；先写临时文件再改名，中途断开不会留下半个文件。"""
-        if not auth.allowed(request) or not _same_origin(request):
-            return JSONResponse({"error": "未登录"}, status_code=401)
-        try:
-            view = await view_for(request)
-            if workspace_for(view.root) is not None:
-                raise HubError("远程工作区暂不支持上传，请用 scp")
-            folder = hub._path(view, dict(request.query_params))
-            name = request.query_params.get("name", "")
-            if not name or name in (".", "..") or "/" in name or "\0" in name:
-                raise HubError("文件名不合法")
-            if not folder.resolve(strict=True).is_relative_to(view.root) or not folder.is_dir():
-                raise HubError("目录超出工作区")
-            target = folder / name
-            if os.path.lexists(target) and request.query_params.get("overwrite") != "1":
-                return JSONResponse({"error": f"{name} 已存在", "exists": True}, status_code=409)
-            if os.path.lexists(target) and (target.is_symlink() or not target.is_file()):
-                raise HubError(f"{name} 不是普通文件，不能覆盖")
-            mode = target.stat().st_mode & 0o777 if target.exists() else new_file_mode
-            handle, temp = tempfile.mkstemp(dir=folder, prefix=".xsgent-upload-")
-            try:
-                with os.fdopen(handle, "wb") as stream:
-                    async for chunk in request.stream():
-                        await asyncio.to_thread(stream.write, chunk)
-                os.chmod(temp, mode)
-                os.replace(temp, target)
-            finally:
-                Path(temp).unlink(missing_ok=True)
-        except _USER_ERRORS as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        _log.info("上传文件 %s", target)
-        return JSONResponse({"name": name})
 
     def _resolve_audit_session_id(raw_sid: str) -> str:
         sid = raw_sid.strip()
@@ -565,19 +211,35 @@ def create_app(
             raise HubError("JSON 请求体必须是对象")
         return parsed
 
+    from xsgent.web.routes.audit import AuditRouteBindings, make_audit_routes
+    from xsgent.web.routes.auth import AuthRouteBindings, make_auth_routes
+    from xsgent.web.routes.files import FileRouteBindings, make_file_routes
     from xsgent.web.routes.sessions import SessionRouteBindings, make_session_route_handlers
+    from xsgent.web.routes.ws import WebSocketRouteBindings, make_ws_routes
 
-    session_freeze_route, session_unfreeze_route = make_session_route_handlers(
-        SessionRouteBindings(
-            is_allowed=auth.allowed,
-            same_origin=_same_origin,
-            resolve_session_id=_resolve_audit_session_id,
-            read_json_body=_read_json_body,
+    auth_routes = make_auth_routes(
+        AuthRouteBindings(
+            token=token,
+            auth=auth,
+            tickets=tickets,
+            instance=instance,
+            static_dir=STATIC_DIR,
+            login_page=_LOGIN_PAGE,
+            cookie_max_age=_COOKIE_MAX_AGE,
+            is_loopback=_is_loopback,
         )
     )
-
-    from xsgent.web.routes.audit import AuditRouteBindings, make_audit_routes
-
+    file_routes = make_file_routes(
+        FileRouteBindings(
+            hub=hub,
+            office_pdfs=office_pdfs,
+            new_file_mode=new_file_mode,
+            is_allowed=auth.allowed,
+            same_origin=_same_origin,
+            view_for=view_for,
+            user_errors=_USER_ERRORS,
+        )
+    )
     audit_routes = make_audit_routes(
         AuditRouteBindings(
             hub=hub,
@@ -589,117 +251,24 @@ def create_app(
             user_errors=_USER_ERRORS,
         )
     )
-
-    async def refuse(socket: WebSocket) -> bool:
-        if auth.allowed(socket) and _same_origin(socket):
-            return False
-        await socket.close(code=4401)
-        return True
-
-    async def control(socket: WebSocket) -> None:
-        """操作通道：浏览器发 ``{id, op, args}``，服务端回 ``{re: id, …}`` 并推送事件。"""
-        if await refuse(socket):
-            return
-        await socket.accept()
-        client = Client(client_ip=extract_client_ip(socket.scope, policy.config))
-        hub.clients.add(client)
-        running: set[asyncio.Task[None]] = set()
-
-        async def pump() -> None:
-            while (event := await client.queue.get()) is not None:
-                await socket.send_text(json.dumps(event, ensure_ascii=False))
-            await socket.close(code=1013)  # 跟不上：让浏览器重连并重新取快照
-
-        async def run(message: dict[str, Any]) -> None:
-            reply: dict[str, Any] = {"re": message.get("id")}
-            op, args = str(message.get("op")), message.get("args") or {}
-            try:
-                if not isinstance(args, dict):
-                    raise HubError("参数不合法")
-                reply["data"] = await hub.handle(client, op, args)
-            except _USER_ERRORS as exc:
-                reply["error"] = str(exc) or "操作超时"
-                reply["extra"] = exc.extra if isinstance(exc, HubError) else {}
-            except Exception as exc:
-                _log.exception("操作 %s 失败", op)
-                reply["error"] = f"内部错误：{exc!r}，详情见 ~/.xsgent/logs/xsgent.log"
-            client.send(reply)
-
-        sender = asyncio.create_task(pump())
-        try:
-            while True:
-                message = json.loads(await socket.receive_text())
-                if isinstance(message, dict):
-                    task = asyncio.create_task(run(message))
-                    running.add(task)
-                    task.add_done_callback(running.discard)
-        except (WebSocketDisconnect, RuntimeError, ValueError):
-            pass
-        finally:
-            hub.clients.discard(client)
-            for task in (sender, *running):
-                task.cancel()
-
-    async def terminal(socket: WebSocket) -> None:
-        """终端通道：二进制帧是终端输入/输出，文本帧是 ``{resize: [列, 行]}`` 或 ``{close: true}``。
-
-        ``close`` 结束这个 shell（浏览器的“重新打开”），随后同一个 key 连上来的是新的 shell。
-        """
-        if await refuse(socket):
-            return
-        await socket.accept()
-        reader = None
-        sender: asyncio.Task[None] | None = None
-        try:
-            view = await hub.get_view(socket.query_params.get("session", ""))
-            target = socket.query_params.get("target", "")
-            if view is None and not target:
-                raise HubError("会话还没打开，请刷新页面")
-            spec = ssh_spec(target) if target else workspace_spec(view.root)  # type: ignore[union-attr]
-            # 每个终端面板一个编号：编号不同各开一个 shell，相同（复制出来的面板）就共用同一个
-            slot = socket.query_params.get("slot", "")
-            if slot:
-                spec = dataclasses.replace(spec, key=f"{spec.key}#{slot[:40]}")
-            columns = int(socket.query_params.get("columns", "80"))
-            lines = int(socket.query_params.get("lines", "24"))
-            session = terminals.get(spec, columns=columns, lines=lines)
-            session.resize(columns, lines)
-            reader = session.attach()
-            # 回放里可能有光标位置等查询：告诉浏览器别再应答一遍，否则应答会变成 shell 的输入
-            hello = {"title": spec.title, "replay": reader.replaying}
-            await socket.send_text(json.dumps(hello, ensure_ascii=False))
-            output = reader
-
-            async def pump() -> None:
-                while (data := await output.read()) is not None:
-                    await socket.send_bytes(data)
-                await socket.send_text(json.dumps({"exit": session.exit_code}))
-
-            sender = asyncio.create_task(pump())
-            while True:
-                message = await socket.receive()
-                if message["type"] == "websocket.disconnect":
-                    break
-                if message.get("bytes") is not None:
-                    session.write(message["bytes"])
-                elif message.get("text"):
-                    request = json.loads(message["text"])
-                    size = request.get("resize")
-                    if isinstance(size, list) and len(size) == 2:
-                        session.resize(int(size[0]), int(size[1]))
-                    elif request.get("close"):  # 结束这个 shell；浏览器随后按原目标重新打开
-                        await session.aclose()
-        except (HubError, TerminalError, ValueError) as exc:
-            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
-                await socket.send_text(json.dumps({"error": str(exc)}, ensure_ascii=False))
-                await socket.close()
-        except (WebSocketDisconnect, RuntimeError):
-            pass
-        finally:
-            if reader is not None:
-                reader.close()
-            if sender is not None:
-                sender.cancel()
+    session_freeze_route, session_unfreeze_route = make_session_route_handlers(
+        SessionRouteBindings(
+            is_allowed=auth.allowed,
+            same_origin=_same_origin,
+            resolve_session_id=_resolve_audit_session_id,
+            read_json_body=_read_json_body,
+        )
+    )
+    ws_routes = make_ws_routes(
+        WebSocketRouteBindings(
+            hub=hub,
+            policy=policy,
+            terminals=terminals,
+            is_allowed=auth.allowed,
+            same_origin=_same_origin,
+            user_errors=_USER_ERRORS,
+        )
+    )
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
@@ -715,29 +284,19 @@ def create_app(
 
     return Starlette(
         routes=[
-            Route("/api/desktop/health", desktop_health),
-            Route("/api/desktop/shutdown", desktop_shutdown, methods=["POST"]),
-            Route("/", index),
-            Route("/login", login, methods=["POST"]),
-            Route("/api/download", download),
-            Route("/api/file", preview_file),
-            Route("/api/office-pdf", office_pdf),
-            Route("/api/avatar/{role}", avatar),
-            Route("/api/chat-upload", chat_upload, methods=["GET", "POST"]),
-            Route("/api/upload", upload, methods=["POST"]),
+            *auth_routes,
+            *file_routes,
             *audit_routes,
             Route(
                 "/api/sessions/{session_id}/freeze", session_freeze_route, methods=["GET", "POST"]
             ),
             Route("/api/sessions/{session_id}/unfreeze", session_unfreeze_route, methods=["POST"]),
-            WebSocketRoute("/ws", control),
-            WebSocketRoute("/ws/terminal", terminal),
+            *ws_routes,
             Mount("/static", StaticFiles(directory=STATIC_DIR)),
         ],
         middleware=[Middleware(_IPAccessControl, policy=policy), Middleware(_SecurityHeaders)],
         lifespan=lifespan,
     )
-
 
 def _umask() -> int:
     current = os.umask(0o022)
