@@ -67,16 +67,21 @@ PRESETS: dict[str, Preset] = {
 DEFAULT_PRESET_NAME = "workspace-write"
 
 
+NetworkMode = Literal["deny", "allow"]
+
+
 @dataclass(frozen=True)
 class PermissionState:
-    """会话的有效权限状态：两条轴。"""
+    """会话的有效权限状态：文件写轴、审批轴，以及独立的网络/严格隔离控制。"""
 
     sandbox: SandboxMode = SandboxMode.WORKSPACE_WRITE
     approval: ApprovalPolicy = ApprovalPolicy.ASK
+    network_mode: NetworkMode = "deny"
+    strict_isolation: bool = False
 
     @property
     def preset_name(self) -> str:
-        """由两条轴推导预设名；不匹配任何内置预设时返回 ``custom``。"""
+        """由核心权限轴推导预设名；不匹配任何内置预设时返回 ``custom``。"""
         for preset in PRESETS.values():
             if preset.sandbox is self.sandbox and preset.approval is self.approval:
                 return preset.name
@@ -92,11 +97,19 @@ class PermissionState:
         return cls(sandbox=preset.sandbox, approval=preset.approval)
 
     def describe(self) -> str:
-        """给用户看的当前状态：预设名；自定义状态带上两条轴。"""
+        """给用户看的当前状态：预设名；自定义或开启严格隔离/网络放行时显式标出。"""
         name = self.preset_name
-        if name != "custom":
-            return name
-        return f"custom（sandbox={self.sandbox.value}, approval={self.approval.value}）"
+        base = (
+            name
+            if name != "custom"
+            else f"custom（sandbox={self.sandbox.value}, approval={self.approval.value}）"
+        )
+        extras: list[str] = []
+        if self.strict_isolation:
+            extras.append("strict=on")
+        if self.network_mode == "allow":
+            extras.append("network=allow")
+        return f"{base} [{', '.join(extras)}]" if extras else base
 
 
 class PermissionDecision(StrEnum):
@@ -145,26 +158,56 @@ def is_wider_mode(target: SandboxMode, current: SandboxMode) -> bool:
     return _MODE_RANK[target] > _MODE_RANK[current]
 
 
+def with_network_access(state: PermissionState, *, allow: bool) -> PermissionState:
+    """独立切换网络授权（与文件写沙箱模式正交，绝不隐式放宽写权限）。"""
+    return PermissionState(
+        sandbox=state.sandbox,
+        approval=state.approval,
+        network_mode="allow" if allow else "deny",
+        strict_isolation=state.strict_isolation,
+    )
+
+
+def with_strict_isolation(state: PermissionState, *, enabled: bool) -> PermissionState:
+    """独立切换严格隔离模式。"""
+    return PermissionState(
+        sandbox=state.sandbox,
+        approval=state.approval,
+        network_mode=state.network_mode,
+        strict_isolation=bool(enabled),
+    )
+
+
 def effective_child_permission(
     parent: PermissionState,
     *,
     sandbox_cap: SandboxMode | None = None,
+    network_cap: NetworkMode | None = None,
 ) -> PermissionState:
-    """计算子会话的有效权限状态（受可选沙箱上限 ``sandbox_cap`` 约束）。
-
-    - 未设置上限或父级沙箱不比上限更宽时，直接返回 ``parent``；
-    - 否则把沙箱收紧为 ``sandbox_cap``；若此时把更宽模式收紧到 ``read-only``
-      且父级审批策略为 ``never``，则将审批策略保持为 ``ask``，避免只读沙箱
-      与 ``never`` 组合形成“既不能写临时目录也无法申请临时升权”的死锁。
-    """
+    """计算子会话的有效权限状态（受可选沙箱/网络上限约束，绝不静默降级严格隔离）。"""
+    effective_net: NetworkMode = (
+        "deny" if network_cap == "deny" else parent.network_mode
+    )
     if sandbox_cap is None or not is_wider_mode(parent.sandbox, sandbox_cap):
-        return parent
+        if effective_net == parent.network_mode:
+            return parent
+        return PermissionState(
+            sandbox=parent.sandbox,
+            approval=parent.approval,
+            network_mode=effective_net,
+            strict_isolation=parent.strict_isolation,
+        )
     approval = (
         ApprovalPolicy.ASK
         if parent.approval is ApprovalPolicy.NEVER and sandbox_cap is SandboxMode.READ_ONLY
         else parent.approval
     )
-    return PermissionState(sandbox=sandbox_cap, approval=approval)
+    return PermissionState(
+        sandbox=sandbox_cap,
+        approval=approval,
+        network_mode=effective_net,
+        strict_isolation=parent.strict_isolation,
+    )
 
 
 PermissionRuleAction = Literal["allow", "ask", "deny"]

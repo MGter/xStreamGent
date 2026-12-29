@@ -47,14 +47,20 @@ from xsgent.config import (
 )
 
 if TYPE_CHECKING:
+    from openai.types.chat import ChatCompletionMessageParam
+
     from xsgent.agent.approval import ApprovalService
     from xsgent.agent.ask import AskService
     from xsgent.agent.auto_review import AutoReviewRuntime
-    from xsgent.agent.branch import BranchEngine, BranchHandle
+    from xsgent.agent.branch import BranchEngine, BranchHandle, BranchRunner
+    from xsgent.agent.branch.engine import RouterHook
     from xsgent.agent.instruction_cleaning import InstructionCleaning
+    from xsgent.agent.loop import ModelPool, OnStepStart, OnStepUpdate, OnStepUsage
+    from xsgent.agent.session import Session
     from xsgent.agent.tools import ToolRegistry
     from xsgent.agent.worktrees import WorktreeStore
-    from xsgent.llm import LLM, TokenUsage
+    from xsgent.config import ModelPrice
+    from xsgent.llm import LLM, TokenUsage, ToolCall
     from xsgent.status import StatusActivity, StatusPhase
 
 
@@ -65,7 +71,7 @@ class TurnLimits:
     max_turns: int = DEFAULT_MAX_TURNS
     goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS
     max_budget_usd: float | None = None
-    model_price: Any = None
+    model_price: ModelPrice | None = None
     max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS
     structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS
     output_schema: dict[str, Any] | None = None
@@ -143,11 +149,11 @@ class AgentDependencies:
     web_digest_model: str | None = None
     instruction_cleaning: InstructionCleaning | None = None
     features: AgentFeatures | None = None
-    model_pool: Any = None
+    model_pool: ModelPool | None = None
     llm_factory: Callable[[str], LLM] | None = None
     llm_effort_factory: Callable[[str, str | None], LLM] | None = None
     effort_resolver: Callable[[str | None, str | None], tuple[str | None, str | None]] | None = None
-    live_effort_getter: Callable[[Any], tuple[str | None, str | None]] | None = None
+    live_effort_getter: Callable[[Session], tuple[str | None, str | None]] | None = None
     context_budget_for: Callable[[str], int] | None = None
 
 
@@ -158,11 +164,14 @@ class AgentCallbacks:
     on_text: Callable[[str], None] | None = None
     on_reasoning: Callable[[str], None] | None = None
     on_tool_call: Callable[[str, str], None] | None = None
-    on_tool_result: Callable[[Any, str], None] | None = None
+    on_tool_result: Callable[[ToolCall, str], None] | None = None
     on_usage: Callable[[TokenUsage, TokenUsage], None] | None = None
     on_notice: Callable[[str], None] | None = None
     on_status: Callable[[StatusPhase, str], None] | None = None
     on_activity: Callable[[StatusActivity, str], None] | None = None
+    on_step_start: OnStepStart | None = None
+    on_step_update: OnStepUpdate | None = None
+    on_step_usage: OnStepUsage | None = None
     on_effort_changed: Callable[[str | None], None] | None = None
     on_schedules_changed: Callable[[], None] | None = None
     take_interjections: Callable[[], Sequence[str | InboxEnvelope]] | None = None
@@ -208,13 +217,13 @@ class BranchRuntimeBindings:
 
     parent_session_id: str = "trunk"
     trunk_goal: str = ""
-    trunk_messages_provider: Callable[[], Sequence[dict[str, Any] | Any]] | None = None
+    trunk_messages_provider: Callable[[], Sequence[ChatCompletionMessageParam]] | None = None
     snapshot_dir: Path | None = None
     graph_path: Path | None = None
     root: Path | None = None
     worktree_store: WorktreeStore | None = None
-    runner: Any = None
-    router_hook: Any = None
+    runner: BranchRunner | None = None
+    router_hook: RouterHook | None = None
     on_event: Callable[[str, dict[str, Any]], None] | None = None
     on_notice: Callable[[str], None] | None = None
     parent_turn_provider: Callable[[], str | None] | None = None
@@ -323,4 +332,10 @@ def agent_kwargs_from_runtime(
         kwargs["on_status"] = cb.on_status
     if cb.on_activity is not None:
         kwargs["on_activity"] = cb.on_activity
+    if cb.on_step_start is not None:
+        kwargs["on_step_start"] = cb.on_step_start
+    if cb.on_step_update is not None:
+        kwargs["on_step_update"] = cb.on_step_update
+    if cb.on_step_usage is not None:
+        kwargs["on_step_usage"] = cb.on_step_usage
     return kwargs

@@ -31,7 +31,7 @@ import stat
 from collections.abc import Awaitable, Callable, Iterator, Sequence  # 处理函数的类型标注
 from dataclasses import dataclass, replace
 from pathlib import Path  # 文件路径
-from typing import TYPE_CHECKING, Any  # 任意类型
+from typing import TYPE_CHECKING, Any, Literal  # 任意类型, Literal
 
 from pydantic import BaseModel, Field, ValidationError  # 参数校验
 
@@ -1355,17 +1355,21 @@ async def _spawn_command(
         "stderr": asyncio.subprocess.PIPE,  # 单独捕获标准错误，用于失败分类
         **_spawn_options(),
     }
-    from xsgent.agent.process_environment import build_target_env
+    from xsgent.agent.process_environment import build_launcher_env, build_target_env
 
     policy = context.effective_policy
-    env_result = build_target_env(
-        profile="model_exec",
-        env_tmp_dir=policy.env_tmp_dir,
-        strict_home=bool(getattr(policy, "strict_isolation", False)),
-        private_home=policy.env_tmp_dir if getattr(policy, "strict_isolation", False) else None,
-        is_windows=IS_WINDOWS,
-    )
-    common["env"] = env_result.env
+    if exec_argv is not None and policy.strict_isolation and not IS_WINDOWS:
+        # 严格模式下外层启动器用最小 launcher 环境，目标环境由 bwrap --clearenv 注入
+        common["env"] = build_launcher_env(profile="launcher", is_windows=False)
+    else:
+        env_result = build_target_env(
+            profile="model_exec",
+            env_tmp_dir=policy.env_tmp_dir,
+            strict_home=bool(policy.strict_isolation),
+            private_home=policy.env_tmp_dir if policy.strict_isolation else None,
+            is_windows=IS_WINDOWS,
+        )
+        common["env"] = env_result.env
     if exec_argv is None and IS_WINDOWS:
         return await asyncio.create_subprocess_shell(command, **common)
     argv = exec_argv if exec_argv is not None else shell_argv(command)
@@ -1828,12 +1832,18 @@ class ToolRegistry:
         additional_roots: tuple[Path, ...] = (),
         readonly_roots: tuple[Path, ...] = (),
         resolve_root: bool = True,
+        strict_isolation: bool = False,
+        network_mode: Literal["deny", "allow"] = "deny",
     ) -> None:
         # 固定工作目录和路径限制开关；远端工作区跳过本机 Path.resolve() 防止路径被本地化污染
         self.root = root.resolve() if resolve_root else root
         # 保留原始绝对路径（不 resolve）：符号链接额外根要由校验函数拒绝
         self.additional_roots = tuple(Path(os.path.abspath(r)) for r in additional_roots)
         self.readonly_roots = tuple(Path(os.path.abspath(r)) for r in readonly_roots)
+        self._strict_isolation = bool(strict_isolation)
+        self._network_mode: Literal["deny", "allow"] = (
+            "allow" if network_mode == "allow" else "deny"
+        )
         self.files = FileStateTracker()  # 读写状态跟踪（同一注册表内共享）
         self.context = ToolContext(
             root=self.root,
@@ -1846,6 +1856,9 @@ class ToolRegistry:
                 ),
                 workspace_root=self.root,
                 additional_writable_roots=self.additional_roots,
+                network_mode=self._network_mode,
+                strict_isolation=self._strict_isolation,
+                read_only_roots=self.readonly_roots,
             ),
             readonly_roots=self.readonly_roots,
             files=self.files,
@@ -1884,6 +1897,8 @@ class ToolRegistry:
             provider=self.provider,
             additional_roots=self.additional_roots,
             readonly_roots=self.readonly_roots,
+            strict_isolation=self._strict_isolation,
+            network_mode=self._network_mode,
         )
         if new_root == self.root:
             clone.files = self.files
@@ -1942,6 +1957,9 @@ class ToolRegistry:
             ),
             workspace_root=self.root,
             additional_writable_roots=self.additional_roots,
+            network_mode=self._network_mode,
+            strict_isolation=self._strict_isolation,
+            read_only_roots=self.readonly_roots,
         )
 
     async def execute(

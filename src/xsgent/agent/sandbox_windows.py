@@ -16,6 +16,7 @@ from xsgent.agent.sandbox_linux import (
     ConfinedArgv,
     RunnerFailureRule,
     SandboxBackend,
+    SandboxCapabilities,
     SandboxExecutionPolicy,
     SandboxUnavailable,
     validated_additional_writable_roots,
@@ -44,12 +45,30 @@ class WindowsRestrictedTokenProvider:
     """Windows 受限令牌后端；写隔离为 partial（硬链接别名等边界见决策文档）。"""
 
     def __init__(self) -> None:
-        self._backend = SandboxBackend("windows-acl", "partial", detail="Low IL + Job")
+        self._backend = SandboxBackend(
+            "windows-acl",
+            "partial",
+            detail="Low IL + Job",
+            capabilities=SandboxCapabilities(
+                fs_write="partial",
+                fs_read="unavailable",
+                network="unavailable",
+                ipc="unavailable",
+                env_profile="verified",
+                process_scope="partial",
+                notes=("write_only_windows_acl",),
+            ),
+        )
         self._runner_failure = _WINDOWS_RUNNER_FAILURE
 
     def confine(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv:
         if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
             return ConfinedArgv(list(argv), "none", (), ())
+        if policy.strict_isolation:
+            raise SandboxUnavailable(
+                "POLICY_UNAVAILABLE：Windows 受限令牌后端仅提供部分文件写约束，"
+                "无法满足严格读/网络/IPC隔离策略，拒绝降级执行"
+            )
         if not argv:
             raise SandboxUnavailable("命令为空，无法启动")
 

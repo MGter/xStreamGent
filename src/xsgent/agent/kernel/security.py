@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from xsgent.agent.permissions import SandboxMode, evaluate_permission_rules
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
@@ -35,11 +35,13 @@ class SecurityGate:
         permission_rules: Sequence[Any],
         workspace_root: Path,
         additional_writable_roots: Sequence[Path] = (),
+        readonly_roots: Sequence[Path] = (),
     ) -> None:
         self._approval = approval_service
         self._permission_rules = tuple(permission_rules)
         self._workspace_root = workspace_root
         self._additional_writable_roots = tuple(additional_writable_roots)
+        self._readonly_roots = tuple(readonly_roots)
 
     async def request(self, request: Any, *, ignore_memory: bool = False) -> Any:
         return await self._approval.request(request, ignore_memory=ignore_memory)
@@ -83,6 +85,8 @@ class SecurityGate:
         mode: SandboxMode,
         session: Any,
         write_grant: Any = None,
+        network_mode: Literal["deny", "allow"] | None = None,
+        strict_isolation: bool | None = None,
     ) -> SandboxExecutionPolicy:
         """按当前模式、会话深度与目录写授权拼装逐调用沙箱执行策略。"""
         granted_roots: list[Path] = []
@@ -102,6 +106,17 @@ class SecurityGate:
                 role_tmp = session.private_tmp_dir(create=True)
                 if role_tmp is not None:
                     env_tmp_dir = role_tmp.resolve()
+        perm = getattr(session, "permission", None)
+        eff_network: Literal["deny", "allow"] = (
+            network_mode
+            if network_mode is not None
+            else ("allow" if getattr(perm, "network_mode", "deny") == "allow" else "deny")
+        )
+        eff_strict = (
+            bool(strict_isolation)
+            if strict_isolation is not None
+            else bool(getattr(perm, "strict_isolation", False))
+        )
         return SandboxExecutionPolicy(
             mode=mode,
             workspace_root=self._workspace_root,
@@ -109,4 +124,7 @@ class SecurityGate:
             granted_writable_roots=tuple(granted_roots),
             env_tmp_dir=env_tmp_dir,
             session_id=session.id,
+            network_mode=eff_network,
+            strict_isolation=eff_strict,
+            read_only_roots=self._readonly_roots,
         )

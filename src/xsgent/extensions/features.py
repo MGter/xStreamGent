@@ -366,7 +366,12 @@ class ShellHookRunner:
         self, hook: HookConfig, payload: dict[str, Any]
     ) -> tuple[int, str, str, bool, int]:
         started = time.monotonic()
-        env = {**os.environ, "XSGENT_HOOK_EVENT": hook.event, "XSGENT_HOOK_NAME": hook.name}
+        from xsgent.agent.process_environment import build_target_env
+
+        env = build_target_env(
+            profile="hook",
+            overrides={"XSGENT_HOOK_EVENT": hook.event, "XSGENT_HOOK_NAME": hook.name},
+        ).env
         try:
             proc = await asyncio.create_subprocess_shell(
                 hook.command,

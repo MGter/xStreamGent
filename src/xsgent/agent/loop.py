@@ -141,7 +141,6 @@ from xsgent.agent.permissions import (  # 权限状态与模式比较
 )
 from xsgent.agent.recovery import recover_interrupted_session
 from xsgent.agent.result_tools import session_spill_dir  # 长命令输出的留底目录
-from xsgent.agent.sandbox_linux import SandboxExecutionPolicy  # 逐调用沙箱策略
 from xsgent.agent.scheduler import (  # 定时任务控制面工具
     SCHEDULE_TOOL_NAME,
     ScheduleToolArgs,
@@ -267,6 +266,13 @@ from xsgent.winconsole import hidden_window_kwargs
 
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
+
+    from xsgent.agent.runtime_config import (
+        AgentCallbacks,
+        AgentDependencies,
+        AgentOptions,
+        BranchContext,
+    )
 
 _log = get_logger(__name__)
 
@@ -1156,10 +1162,10 @@ class Agent:
     def from_runtime(
         cls,
         *,
-        deps: Any,
-        options: Any = None,
-        callbacks: Any = None,
-        branch_context: Any = None,
+        deps: AgentDependencies,
+        options: AgentOptions | None = None,
+        callbacks: AgentCallbacks | None = None,
+        branch_context: BranchContext | None = None,
     ) -> Agent:
         """0035 PR1 canonical 工厂：用强类型依赖、静态选项、回调与分支上下文构造 Agent。"""
         from xsgent.agent.runtime_config import AgentOptions, agent_kwargs_from_runtime
@@ -1400,6 +1406,7 @@ class Agent:
             permission_rules=self._permission_rules,
             workspace_root=registry.root,
             additional_writable_roots=registry.additional_roots,
+            readonly_roots=registry.readonly_roots,
         )
         self._output_schema = dict(output_schema) if output_schema is not None else None
         self._structured_max_attempts = structured_max_attempts
@@ -2208,32 +2215,19 @@ class Agent:
                 hard = min(configured_hard, ms + 600_000)
         return ms, hard
 
-    async def _run_branch_turn(
+    def _resolve_or_create_branch_session(
         self,
         parent_session: Session,
-        engine: BranchEngine,
         handle: BranchHandle,
-        prompt: str,
         initial_messages: list[dict[str, Any]],
-    ) -> BranchTurnResult:
-        """在真实子会话上执行 BranchEngine 的一轮分支运行（支持复用上下文与 worktree）。"""
+        *,
+        expert: Any,
+        is_read_only_role: bool,
+        sandbox_cap: SandboxMode | None,
+    ) -> Session:
+        """复用、恢复或新建分支子会话，并同步模型、推理档位与权限上限。"""
         snap = handle.snapshot
         spec = handle.spawn_spec
-        expert = self._features.experts.get(snap.role) if snap.role else None
-        is_verifier = handle.reviewer_of is not None or snap.role == "verifier"
-        is_read_only_role = (
-            expert is not None and expert.tools in ("inspect", "read_only")
-        ) or is_verifier
-        sandbox_cap: SandboxMode | None = SandboxMode.READ_ONLY if is_read_only_role else None
-
-        child_role_kind: RoleKind
-        if is_verifier:
-            child_role_kind = "verifier"
-        elif expert is not None and expert.tools == "read_only":
-            child_role_kind = "explorer"
-        else:
-            child_role_kind = "branch"
-
         child: Session | None
         restored_child = False
         if isinstance(handle.session_obj, Session):
@@ -2293,6 +2287,42 @@ class Agent:
         if restored_child:
             handle.add_event("resumed", f"加载子会话 {snap.child_id} 继续执行")
             handle.persist()
+        return child
+
+    async def _run_branch_turn(
+        self,
+        parent_session: Session,
+        engine: BranchEngine,
+        handle: BranchHandle,
+        prompt: str,
+        initial_messages: list[dict[str, Any]],
+    ) -> BranchTurnResult:
+        """在真实子会话上执行 BranchEngine 的一轮分支运行（支持复用上下文与 worktree）。"""
+        snap = handle.snapshot
+        spec = handle.spawn_spec
+        expert = self._features.experts.get(snap.role) if snap.role else None
+        is_verifier = handle.reviewer_of is not None or snap.role == "verifier"
+        is_read_only_role = (
+            expert is not None and expert.tools in ("inspect", "read_only")
+        ) or is_verifier
+        sandbox_cap: SandboxMode | None = SandboxMode.READ_ONLY if is_read_only_role else None
+
+        child_role_kind: RoleKind
+        if is_verifier:
+            child_role_kind = "verifier"
+        elif expert is not None and expert.tools == "read_only":
+            child_role_kind = "explorer"
+        else:
+            child_role_kind = "branch"
+
+        child = self._resolve_or_create_branch_session(
+            parent_session,
+            handle,
+            initial_messages,
+            expert=expert,
+            is_read_only_role=is_read_only_role,
+            sandbox_cap=sandbox_cap,
+        )
 
         child_model = snap.model
         child_effort = snap.reasoning_effort
@@ -3772,19 +3802,11 @@ class Agent:
         )
         self._on_notice(f"已向模型通报权限变更：{current.describe()}")
 
-    async def _run_round(
+    async def _prepare_round_prompt_and_tools(
         self,
         session: Session,
-        question: str,
-        *,
-        attachments: Sequence[Attachment] = (),
-        request_id: str = "",
-        is_user_turn: bool = True,
-        user_prompt: str | None = None,
-    ) -> tuple[str, int]:
-        """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
-        self._emit_status(StatusPhase.THINKING, "")
-        self._emit_activity(StatusActivity.THINKING, "")
+    ) -> tuple[str, list[ChatCompletionToolParam], bool, str | None]:
+        """准备本轮的 spill 目录、系统提示词、动态通知、工具集与上下文快照。"""
         if session.depth == 0 and session.path is not None:
             # 长命令输出留底到主会话目录；子代理共用注册表，ref 在整棵委派树内通用
             self._registry.context = replace(
@@ -3805,6 +3827,24 @@ class Agent:
         self._sync_persona_notice(session)
         tools = self._turn_tools(session)
         self._emit_context_snapshot(session, system_prompt, tools)
+        return system_prompt, tools, can_delegate, expert_note
+
+    async def _run_round(
+        self,
+        session: Session,
+        question: str,
+        *,
+        attachments: Sequence[Attachment] = (),
+        request_id: str = "",
+        is_user_turn: bool = True,
+        user_prompt: str | None = None,
+    ) -> tuple[str, int]:
+        """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
+        self._emit_status(StatusPhase.THINKING, "")
+        self._emit_activity(StatusActivity.THINKING, "")
+        system_prompt, tools, can_delegate, expert_note = (
+            await self._prepare_round_prompt_and_tools(session)
+        )
         notified_trim = False  # 上下文裁剪提示只打印一次
         notified_vision_drop = False  # 不支持识图时的图片降级提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
@@ -4442,11 +4482,9 @@ class Agent:
         from xsgent.agent.goal import GoalEvaluation
         from xsgent.agent.tools import CURRENT_TELEMETRY
 
-        policy = SandboxExecutionPolicy(
+        policy = self._security.build_sandbox_policy(
             mode=session.permission.sandbox,
-            workspace_root=self._registry.root,
-            additional_writable_roots=self._registry.additional_roots,
-            session_id=session.id,
+            session=session,
         )
         args_json = json.dumps({"command": command})
         meta = ToolExecMeta()

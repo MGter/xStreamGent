@@ -204,9 +204,14 @@ def _combo_context(
 
     if base is None:
         return ToolContext(root=combo_root, confine=False, spill_dir=spill_dir)
+    base_pol = base.effective_policy
     policy = SandboxExecutionPolicy(
-        mode=base.effective_policy.mode,
+        mode=base_pol.mode,
         workspace_root=combo_root,
+        network_mode=base_pol.network_mode,
+        strict_isolation=base_pol.strict_isolation,
+        read_only_roots=base_pol.read_only_roots,
+        env_profile=base_pol.env_profile,
     )
     return ToolContext(
         root=combo_root,

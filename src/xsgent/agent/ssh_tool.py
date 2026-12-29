@@ -264,8 +264,11 @@ def _build_ssh_argv(
 
 
 async def _spawn_ssh(exec_argv: list[str], context: ToolContext) -> asyncio.subprocess.Process:
+    from xsgent.agent.process_environment import build_launcher_env
+
     common: dict[str, Any] = {
         "cwd": context.root,
+        "env": build_launcher_env(profile="ssh_launcher"),
         "stdin": asyncio.subprocess.DEVNULL,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,

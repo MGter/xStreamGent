@@ -226,6 +226,22 @@ class RemoteWorkspace:
         self, name: str, arguments: str, policy: dict[str, Any] | None
     ) -> tuple[str, dict[str, Any] | None]:
         """执行远端工具并返回 (文本输出, 结构化元信息)；旧版纯文本协议返回 meta=None。"""
+        if isinstance(policy, dict) and policy.get("strict_isolation"):
+            from xsgent.agent.sandbox_linux import SandboxUnavailable
+            from xsgent.remote.protocol import (
+                policy_from_json,
+                validate_remote_strict_capability,
+            )
+
+            peer_ver = int(self.hello.get("policy_version") or 1)
+            try:
+                validate_remote_strict_capability(
+                    policy_from_json(policy),
+                    self.backend,
+                    peer_policy_version=peer_ver,
+                )
+            except SandboxUnavailable as exc:
+                raise ToolError(str(exc)) from None
         try:
             result = await self.call(
                 "execute",

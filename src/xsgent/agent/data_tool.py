@@ -101,9 +101,12 @@ def _rows(text: str, args: DataAnalyzeArgs) -> Iterator[Row]:
             if getattr(sys, "frozen", False)
             else [sys.executable, "-I", "-S", "-c", _REGEX_PROGRAM]
         )
+        from xsgent.agent.process_environment import build_target_env
+
         try:
             result = subprocess.run(
                 argv,
+                env=build_target_env(profile="model_exec", strict_home=True).env,
                 input=json.dumps(
                     [args.extract_regex, text, MAX_ROWS, MAX_BYTES], ensure_ascii=False
                 ).encode(),

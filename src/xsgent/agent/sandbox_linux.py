@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -32,7 +33,7 @@ class SandboxUnavailable(RuntimeError):
     """没有可用沙箱后端，或沙箱无法按策略启动。"""
 
 
-CapabilityStatus = Literal["verified", "partial", "unavailable", "disabled"]
+CapabilityStatus = Literal["verified", "partial", "unavailable", "disabled", "unverified"]
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,111 @@ def path_has_junction(path: Path) -> bool:
     return any(part.is_junction() for part in (path, *path.parents))
 
 
+
+_SENSITIVE_HOME_RELPATHS: tuple[tuple[str, ...], ...] = (
+    (".ssh",),
+    (".aws",),
+    (".gnupg",),
+    (".kube",),
+    (".docker",),
+    (".config", "gh"),
+    (".git-credentials",),
+    (".netrc",),
+)
+
+
+def _path_has_symlink_component(path: Path) -> bool:
+    """检查路径本身及全部祖先目录是否包含符号链接（防路径别名穿越）。"""
+    return any(part.is_symlink() for part in (path, *path.parents))
+
+
+def resolve_xsgent_home(
+    env: Mapping[str, str] | None = None,
+    *,
+    home_dir: Path | None = None,
+) -> Path:
+    """解析实际 XSGENT_HOME 的规范路径（优先环境变量 XSGENT_HOME，否则 ~/.xsgent）。"""
+    source = os.environ if env is None else env
+    raw = str(source.get("XSGENT_HOME") or "").strip()
+    if raw:
+        candidate = Path(raw).expanduser()
+    else:
+        base = home_dir if home_dir is not None else Path.home()
+        candidate = base / ".xsgent"
+    return Path(os.path.realpath(os.path.abspath(candidate)))
+
+
+def _sensitive_roots(
+    *,
+    home_dir: Path | None = None,
+    xsgent_home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, Path, tuple[Path, ...]]:
+    home_resolved = Path(
+        os.path.realpath(os.path.abspath(home_dir if home_dir is not None else Path.home()))
+    )
+    xsg_resolved = (
+        Path(os.path.realpath(os.path.abspath(xsgent_home)))
+        if xsgent_home is not None
+        else resolve_xsgent_home(env, home_dir=home_resolved)
+    )
+    sensitive = [xsg_resolved]
+    for rel in _SENSITIVE_HOME_RELPATHS:
+        sensitive.append(Path(os.path.realpath(os.path.abspath(home_resolved.joinpath(*rel)))))
+    return home_resolved, xsg_resolved, tuple(sensitive)
+
+
+def is_sensitive_or_broad_mount_root(
+    resolved: Path,
+    *,
+    home_dir: Path | None = None,
+    xsgent_home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """判定规范化后的目录是否命中根目录、HOME 及祖先、XSGENT_HOME 或敏感凭据目录。"""
+    home_resolved, xsg_resolved, sensitive_list = _sensitive_roots(
+        home_dir=home_dir, xsgent_home=xsgent_home, env=env
+    )
+    if resolved == Path(resolved.anchor):
+        return f"根目录 {resolved}"
+    if resolved == home_resolved or resolved in home_resolved.parents:
+        return f"宿主 HOME 或其祖先目录 {resolved}"
+    if (
+        resolved == xsg_resolved
+        or xsg_resolved in resolved.parents
+        or resolved in xsg_resolved.parents
+    ):
+        return f"XSGENT_HOME 或其包含/子目录 {resolved}"
+    for sens in sensitive_list:
+        if resolved == sens or sens in resolved.parents:
+            return f"敏感凭据目录 {resolved}"
+    return None
+
+
+def validate_strict_mount_root(
+    raw: Path,
+    *,
+    label: str = "挂载根",
+    home_dir: Path | None = None,
+    xsgent_home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    reject_ancestor_symlinks: bool = False,
+) -> Path:
+    """统一校验严格沙箱挂载根：拒绝符号链接/联接、HOME 祖先、实际 XSGENT_HOME 与敏感目录。"""
+    abs_path = Path(os.path.abspath(raw))
+    if abs_path.is_symlink() or path_has_junction(abs_path):
+        raise SandboxUnavailable(f"POLICY_UNAVAILABLE：{label}不能是符号链接或目录联接：{raw}")
+    if reject_ancestor_symlinks and _path_has_symlink_component(abs_path):
+        raise SandboxUnavailable(f"POLICY_UNAVAILABLE：{label}祖先包含符号链接别名：{raw}")
+    resolved = Path(os.path.realpath(abs_path))
+    reason = is_sensitive_or_broad_mount_root(
+        resolved, home_dir=home_dir, xsgent_home=xsgent_home, env=env
+    )
+    if reason is not None:
+        raise SandboxUnavailable(f"POLICY_UNAVAILABLE：严格模式拒绝将{label}指向{reason}")
+    return resolved
+
+
 def validated_additional_writable_roots(
     policy: SandboxExecutionPolicy,
 ) -> tuple[Path, ...]:
@@ -187,6 +293,8 @@ def validated_additional_writable_roots(
             raise SandboxUnavailable(f"额外的可写根不存在：{raw}")
         if not root.is_dir():
             raise SandboxUnavailable(f"额外的可写根不是目录：{raw}")
+        if policy.strict_isolation:
+            root = validate_strict_mount_root(root, label="额外可写根")
         roots.append(root)
     return tuple(roots)
 
@@ -207,7 +315,11 @@ def validated_granted_writable_roots(
             raise SandboxUnavailable(f"授权的可写根不存在：{raw}")
         if not root.is_dir():
             raise SandboxUnavailable(f"授权的可写根不是目录：{raw}")
-        resolved = root.resolve()
+        resolved = (
+            validate_strict_mount_root(root, label="授权可写根")
+            if policy.strict_isolation
+            else root.resolve()
+        )
         if resolved not in seen:
             seen.add(resolved)
             roots.append(resolved)
@@ -274,7 +386,7 @@ def _resolve_active_toolchain_ro_roots() -> list[Path]:
     for cand in candidates:
         if not cand.exists() or cand in seen:
             continue
-        if cand == home or cand == Path("/"):
+        if is_sensitive_or_broad_mount_root(cand, home_dir=home) is not None:
             continue
         seen.add(cand)
         roots.append(cand)
@@ -284,28 +396,25 @@ def _resolve_active_toolchain_ro_roots() -> list[Path]:
 class BwrapProvider:
     """bubblewrap 后端：支持兼容写隔离与 0036 严格网络/读/IPC 隔离。"""
 
-    def __init__(self) -> None:
-        self._backend = SandboxBackend(
-            "bwrap",
-            "full",
-            capabilities=SandboxCapabilities(
-                fs_write="verified",
-                fs_read="partial",
-                network="disabled",
-                ipc="partial",
+    def __init__(self, *, capabilities: SandboxCapabilities | None = None) -> None:
+        # 未经当前宿主机运行时探测验证的能力绝不静态标为 verified
+        caps = (
+            capabilities
+            if capabilities is not None
+            else SandboxCapabilities(
+                fs_write="unverified",
+                fs_read="unverified",
+                network="unverified",
+                ipc="unverified",
                 env_profile="verified",
-                process_scope="verified",
-                notes=("strict_isolation_supported",),
-            ),
+                process_scope="unverified",
+                notes=("strict_isolation_supported", "unprobed_capabilities"),
+            )
         )
+        self._backend = SandboxBackend("bwrap", "full", capabilities=caps)
 
     def _confine_strict(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv:
-        ws_root = policy.workspace_root.resolve()
-        home = Path.home().resolve()
-        if ws_root == home or ws_root == Path("/"):
-            raise SandboxUnavailable(
-                "POLICY_UNAVAILABLE：严格读隔离模式下工作区不能是宿主 HOME 或根目录"
-            )
+        ws_root = validate_strict_mount_root(policy.workspace_root, label="工作区")
         payload = [
             "bwrap",
             "--unshare-pid",
@@ -331,11 +440,7 @@ class BwrapProvider:
             if not any(tc_root == m or m in tc_root.parents for m in ro_mounts):
                 ro_mounts.append(tc_root)
         for ro_extra in policy.read_only_roots:
-            resolved = ro_extra.resolve()
-            if resolved == home or resolved == Path("/"):
-                raise SandboxUnavailable(
-                    f"POLICY_UNAVAILABLE：严格读隔离拒绝挂载宽泛目录 {resolved}"
-                )
+            resolved = validate_strict_mount_root(ro_extra, label="额外只读根")
             if resolved.exists() and resolved not in ro_mounts:
                 ro_mounts.append(resolved)
         for m in ro_mounts:
@@ -515,6 +620,64 @@ def probe_bwrap(timeout: float = 5.0) -> bool:
     return "bwrap: " not in completed.stderr.casefold()
 
 
+def _probe_bwrap_flags(extra_flags: tuple[str, ...], *, timeout: float = 5.0) -> bool:
+    argv = [
+        "bwrap",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        *extra_flags,
+        "--die-with-parent",
+        "--",
+        "/bin/true",
+    ]
+    try:
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0 and "bwrap: " not in completed.stderr.casefold()
+
+
+def probe_bwrap_capabilities(timeout: float = 5.0) -> SandboxCapabilities:
+    """按维度实测当前宿主机 bwrap 能力；未通过探测的维度严禁标为 verified。"""
+    base_ok = probe_bwrap()
+    if not base_ok:
+        return SandboxCapabilities(
+            fs_write="unavailable",
+            fs_read="unavailable",
+            network="unavailable",
+            ipc="unavailable",
+            env_profile="verified",
+            process_scope="unavailable",
+            notes=("bwrap_probe_failed",),
+        )
+    net_ok = _probe_bwrap_flags(("--unshare-net",), timeout=timeout)
+    ipc_ok = _probe_bwrap_flags(("--unshare-ipc",), timeout=timeout)
+    clear_ok = _probe_bwrap_flags(
+        ("--clearenv", "--setenv", "PATH", "/usr/bin:/bin"), timeout=timeout
+    )
+    notes: list[str] = ["probed_on_host"]
+    if net_ok and ipc_ok and clear_ok:
+        notes.append("strict_isolation_supported")
+    return SandboxCapabilities(
+        fs_write="verified",
+        fs_read="verified" if clear_ok else "partial",
+        network="verified" if net_ok else "unavailable",
+        ipc="verified" if ipc_ok else "unavailable",
+        env_profile="verified",
+        process_scope="verified",
+        notes=tuple(notes),
+    )
+
+
 def probe_landlock() -> int | None:
     """返回 Landlock ABI；不可用时返回 None。"""
     return probe_abi()
@@ -534,7 +697,7 @@ def select_sandbox_provider() -> SandboxProvider | None:
     if not _probe_ready:
         if sys.platform == "linux":
             if probe_bwrap():
-                _cached_provider = BwrapProvider()
+                _cached_provider = BwrapProvider(capabilities=probe_bwrap_capabilities())
             else:
                 abi = probe_landlock()
                 _cached_provider = LandlockProvider(abi) if abi is not None else None

@@ -789,10 +789,13 @@ def _build_toolchain_tool_context(ctx: CommandContext) -> Any:
     from xsgent.agent.tools import ToolContext
 
     root = ctx.root.resolve()
+    perm = ctx.session.permission
     policy = SandboxExecutionPolicy(
-        mode=ctx.session.permission.sandbox,
+        mode=perm.sandbox,
         workspace_root=root,
         additional_writable_roots=tuple(ctx.settings.additional_dirs),
+        network_mode=perm.network_mode,
+        strict_isolation=perm.strict_isolation,
     )
     return ToolContext(root=root, policy=policy, provider=ctx.provider)
 

@@ -38,7 +38,7 @@ from xsgent.agent.runtime_config import (
     TurnLimits,
 )
 from xsgent.agent.tools import ToolRegistry
-from xsgent.app.audit.multi_audit import build_multi_agent_roi
+from xsgent.app.audit.multi_audit import MultiAgentRoiAccumulator
 from xsgent.config import _parse_branch_settings
 from xsgent.web.routes.sessions import SessionRouteBindings, make_session_route_handlers
 
@@ -85,56 +85,19 @@ def test_pr1_agent_and_branch_engine_from_runtime_equivalence(tmp_path: Path) ->
     assert engine.require_review_items is True
 
 
-def test_pr2_build_multi_agent_roi_preserves_schema_and_nulls() -> None:
-    """PR2：build_multi_agent_roi 保持字段名、精度与空值 null 语义一致。"""
-    empty = build_multi_agent_roi(
-        subagent_sessions=0,
-        subagent_total=0,
-        subagent_completed=0,
-        subagent_failed=0,
-        subagent_timeout=0,
-        subagent_cancelled=0,
-        subagent_tokens_total=0,
-        subagent_failure_codes=Counter(),
-        parent_reread_files_total=0,
-        parent_reread_rates=[],
-        sibling_overlap_files_total=0,
-        swarm_sessions=0,
-        swarm_tasks=0,
-        swarm_tokens=0,
-        swarm_costs_by_cur={},
-        swarm_task_durs=[],
-        swarm_approvals=0,
-        swarm_rejections=0,
-        wt_used=0,
-        wt_merged=0,
-        wt_empty=0,
-        wt_conflict=0,
-        wt_abandoned=0,
-        wt_oos=0,
-        bm_signals=0,
-        bm_router_calls=0,
-        bm_router_tokens=0,
-        bm_router_lats=[],
-        bm_delivered=0,
-        bm_injected=0,
-        bm_stale=0,
-        bm_pruned=0,
-        bm_review_ok=0,
-        bm_review_rej=0,
-    )
+def test_pr2_multi_agent_roi_accumulator_preserves_schema_and_nulls() -> None:
+    """PR2：MultiAgentRoiAccumulator 保持字段名、精度与空值 null 语义一致。"""
+    empty = MultiAgentRoiAccumulator().to_dict()
     assert empty["parent_reread_rate_avg"] is None
     assert empty["swarm"]["avg_task_duration_ms"] is None
     assert empty["worktree_outcomes"]["merge_rate"] is None
     assert empty["branch_metrics"]["router_avg_latency_ms"] is None
 
-    populated = build_multi_agent_roi(
+    acc = MultiAgentRoiAccumulator(
         subagent_sessions=2,
         subagent_total=3,
         subagent_completed=2,
         subagent_failed=1,
-        subagent_timeout=0,
-        subagent_cancelled=0,
         subagent_tokens_total=1500,
         subagent_failure_codes=Counter({"TIMEOUT": 1, "ERR": 3}),
         parent_reread_files_total=4,
@@ -144,26 +107,23 @@ def test_pr2_build_multi_agent_roi_preserves_schema_and_nulls() -> None:
         swarm_tasks=2,
         swarm_tokens=800,
         swarm_costs_by_cur={"USD": 0.12345678},
-        swarm_task_durs=[100.0, 200.0],
+        swarm_task_durs=[100, 200],
         swarm_approvals=1,
         swarm_rejections=1,
         wt_used=4,
         wt_merged=3,
         wt_empty=1,
-        wt_conflict=0,
-        wt_abandoned=0,
-        wt_oos=0,
         bm_signals=5,
         bm_router_calls=2,
         bm_router_tokens=300,
-        bm_router_lats=[50.0, 70.0],
+        bm_router_lats=[50, 70],
         bm_delivered=4,
         bm_injected=3,
         bm_stale=1,
-        bm_pruned=0,
         bm_review_ok=2,
         bm_review_rej=1,
     )
+    populated = acc.to_dict()
     assert populated["parent_reread_rate_avg"] == 0.375
     assert populated["worktree_outcomes"]["merge_rate"] == 0.75
     assert populated["swarm"]["costs_by_currency"] == {"USD": 0.123457}

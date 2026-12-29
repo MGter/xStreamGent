@@ -100,6 +100,11 @@ from xsgent.config import DEFAULT_MAX_CONTEXT_TOKENS
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionMessageParam
 
+    from xsgent.agent.runtime_config import (
+        BranchEngineLimits,
+        BranchReviewPolicy,
+        BranchRuntimeBindings,
+    )
     from xsgent.agent.worktrees import WorktreeStore
 
 _DEFAULT_FORK_MAX_RATIO = 0.5
@@ -637,9 +642,9 @@ class BranchEngine:
     def from_runtime(
         cls,
         *,
-        limits: Any = None,
-        review_policy: Any = None,
-        bindings: Any = None,
+        limits: BranchEngineLimits | None = None,
+        review_policy: BranchReviewPolicy | None = None,
+        bindings: BranchRuntimeBindings | None = None,
     ) -> BranchEngine:
         """0035 PR1 canonical 工厂：用强类型限额、评审策略与运行时绑定构造 BranchEngine。"""
         from xsgent.agent.runtime_config import (

@@ -66,9 +66,12 @@ Runner = Callable[[list[str], float], Awaitable[tuple[int, bytes, bytes]]]
 
 async def run_process(argv: list[str], timeout: float) -> tuple[int, bytes, bytes]:
     """执行 ffprobe，返回（退出码, stdout, stderr）；超时杀掉进程并抛 ToolError。"""
+    from xsgent.agent.process_environment import build_target_env
+
     try:
         process = await asyncio.create_subprocess_exec(
             *argv,
+            env=build_target_env(profile="media").env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

@@ -86,14 +86,15 @@ def probe_seatbelt(timeout: float = 5.0) -> bool:
 class DarwinSeatbeltProvider:
     """macOS 实验性 Seatbelt 后端（需原生探测与显式 opt-in）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, probed: bool = False) -> None:
+        # 未经 macOS 原生运行时实测验证的能力绝不静态标为 verified
         self._capabilities = SandboxCapabilities(
-            fs_write="verified",
-            fs_read="partial",
-            network="verified",
-            ipc="partial",
+            fs_write="partial" if probed else "unverified",
+            fs_read="partial" if probed else "unverified",
+            network="partial" if probed else "unverified",
+            ipc="unverified",
             env_profile="verified",
-            process_scope="partial",
+            process_scope="partial" if probed else "unverified",
             notes=("experimental_seatbelt", "requires_macos_native_ci"),
         )
         self._backend = SandboxBackend(
@@ -153,4 +154,4 @@ def select_darwin_provider() -> DarwinSeatbeltProvider | None:
         return None
     if not probe_seatbelt():
         return None
-    return DarwinSeatbeltProvider()
+    return DarwinSeatbeltProvider(probed=True)

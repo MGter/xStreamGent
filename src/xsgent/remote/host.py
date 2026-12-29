@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from xsgent.agent.kernel.tool_runtime import normalize_tool_status
-from xsgent.agent.sandbox_linux import select_sandbox_provider
+from xsgent.agent.sandbox_linux import SandboxUnavailable, select_sandbox_provider
 from xsgent.agent.telemetry import ToolExecMeta
 from xsgent.agent.tools import (
     CURRENT_TELEMETRY,
@@ -34,12 +34,14 @@ from xsgent.agent.tools import (
 )
 from xsgent.remote.protocol import (
     MAX_LINE_BYTES,
+    PROTOCOL_POLICY_VERSION,
     PROTOCOL_VERSION,
     backend_to_json,
     decode,
     encode,
     policy_from_json,
     tool_meta_to_json,
+    validate_remote_strict_capability,
 )
 
 MAX_AUX_OUTPUT_BYTES = 32 * 1024 * 1024
@@ -68,11 +70,26 @@ class Host:
             policy = params.get("policy")
             meta = ToolExecMeta()
             token = CURRENT_TELEMETRY.set(meta)
+            decoded_policy = policy_from_json(policy) if isinstance(policy, dict) else None
+            if decoded_policy is not None and decoded_policy.strict_isolation:
+                backend = (
+                    self.registry.provider.describe()
+                    if self.registry.provider is not None
+                    else None
+                )
+                try:
+                    validate_remote_strict_capability(
+                        decoded_policy,
+                        backend,
+                        peer_policy_version=PROTOCOL_POLICY_VERSION,
+                    )
+                except SandboxUnavailable as exc:
+                    raise ToolError(str(exc)) from None
             try:
                 output = await self.registry.execute(
                     name,
                     arguments,
-                    policy=policy_from_json(policy) if isinstance(policy, dict) else None,
+                    policy=decoded_policy,
                 )
             finally:
                 CURRENT_TELEMETRY.reset(token)
@@ -109,6 +126,7 @@ class Host:
         )
         return {
             "protocol": PROTOCOL_VERSION,
+            "policy_version": PROTOCOL_POLICY_VERSION,
             "root": str(self.root),
             "os": os_key,
             "sep": os.sep,
@@ -254,7 +272,12 @@ class Host:
         argv = self._readonly_argv([str(item) for item in params.get("argv") or []])
         limit = max(1, min(MAX_AUX_OUTPUT_BYTES, int(params.get("limit") or 1 << 20)))
         timeout = max(0.1, min(MAX_AUX_TIMEOUT_SECONDS, float(params.get("timeout") or 15)))
-        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+        from xsgent.agent.process_environment import build_launcher_env
+
+        env = build_launcher_env(
+            profile="host_readonly",
+            overrides={"GIT_OPTIONAL_LOCKS": "0"},
+        )
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=self.root,

@@ -49,7 +49,9 @@ def test_sandbox_capabilities_matrix_and_legacy_backend_equality() -> None:
     assert bwrap_desc is not None
     assert bwrap_desc == SandboxBackend("bwrap", "full")
     assert bwrap_desc.capabilities is not None
-    assert bwrap_desc.capabilities.fs_write == "verified"
+    # 未经实机探活时必须诚实报告 unverified，不得静态标为 verified
+    assert bwrap_desc.capabilities.fs_write == "unverified"
+    assert BwrapProvider(capabilities=caps).describe().capabilities.fs_write == "verified"
 
 
 def test_bwrap_strict_isolation_flags_and_fail_closed_home_workspace(tmp_path: Path) -> None:

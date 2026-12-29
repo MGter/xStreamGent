@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from xsgent.app.audit.behavior import compute_behavior_metrics, merge_behavior
@@ -152,22 +152,7 @@ def aggregate_multi_audits(
     cmd_total = cmd_ok = cmd_failed = 0
     tool_total = tool_errors = findings_total = 0
     # 跨会话多代理/Swarm/Worktree 收益聚合
-    ma_sub_sessions = 0
-    ma_sub_total = ma_sub_completed = ma_sub_failed = ma_sub_timeout = ma_sub_cancelled = 0
-    ma_sub_tokens = 0
-    ma_sub_failure_codes: Counter[str] = Counter()
-    ma_parent_reread_files = 0
-    ma_sibling_overlap_files = 0
-    ma_parent_reread_rates: list[float] = []
-    ma_swarm_sessions = ma_swarm_tasks = ma_swarm_tokens = 0
-    ma_swarm_approvals = ma_swarm_rejections = 0
-    ma_swarm_costs_by_cur: dict[str, float] = {}
-    ma_swarm_task_durs: list[int] = []
-    ma_wt_used = ma_wt_merged = ma_wt_empty = ma_wt_conflict = ma_wt_abandoned = ma_wt_oos = 0
-    ma_bm_signals = ma_bm_router_calls = ma_bm_router_tokens = 0
-    ma_bm_router_lats: list[int] = []
-    ma_bm_delivered = ma_bm_injected = ma_bm_stale = ma_bm_pruned = 0
-    ma_bm_review_ok = ma_bm_review_rej = 0
+    multi_agent_roi = MultiAgentRoiAccumulator()
     # 跨会话 P1 摘要聚合
     ft_http_status: Counter[str] = Counter()
     ft_llm_err_kind: Counter[str] = Counter()
@@ -249,71 +234,7 @@ def aggregate_multi_audits(
         tool_errors += int(doc["tools"]["errors"])
 
         # 多代理 / Swarm / Worktree 聚合
-        sub_doc = doc.get("subagents") or {}
-        sub_sum = sub_doc.get("summary") or {}
-        s_cnt = int(sub_sum.get("count", 0) or 0)
-        if s_cnt > 0:
-            ma_sub_sessions += 1
-        ma_sub_total += s_cnt
-        ma_sub_completed += int(sub_sum.get("completed", 0) or 0)
-        ma_sub_failed += int(sub_sum.get("failed", 0) or 0)
-        ma_sub_timeout += int(sub_sum.get("timeout", 0) or 0)
-        ma_sub_cancelled += int(sub_sum.get("cancelled", 0) or 0)
-        ma_sub_tokens += int(
-            (doc["tokens_and_cost"].get("subagents") or {}).get("total_tokens", 0) or 0
-        )
-        for node in sub_doc.get("tree") or ():
-            if isinstance(node, dict) and node.get("failure_code"):
-                ma_sub_failure_codes[str(node["failure_code"])] += 1
-        dup_exp = sub_doc.get("duplicate_exploration") or {}
-        ma_parent_reread_files += int(dup_exp.get("parent_reread_files", 0) or 0)
-        ma_sibling_overlap_files += int(dup_exp.get("sibling_overlap_files", 0) or 0)
-        if isinstance(dup_exp.get("parent_reread_rate"), int | float):
-            ma_parent_reread_rates.append(float(dup_exp["parent_reread_rate"]))
-        wt_out = sub_doc.get("worktree_outcomes") or {}
-        ma_wt_used += int(wt_out.get("used", 0) or 0)
-        ma_wt_merged += int(wt_out.get("merged", 0) or 0)
-        ma_wt_empty += int(wt_out.get("empty_discarded", 0) or 0)
-        ma_wt_conflict += int(wt_out.get("conflict", 0) or 0)
-        ma_wt_abandoned += int(wt_out.get("abandoned", 0) or 0)
-        ma_wt_oos += int(wt_out.get("out_of_scope_count", 0) or 0)
-        bm_doc = sub_doc.get("branch_metrics") or {}
-        if isinstance(bm_doc, dict):
-            ma_bm_signals += int(bm_doc.get("signals_emitted", 0) or 0)
-            rc = int(bm_doc.get("router_calls", 0) or 0)
-            ma_bm_router_calls += rc
-            ma_bm_router_tokens += int(bm_doc.get("router_tokens", 0) or 0)
-            rl = bm_doc.get("router_avg_latency_ms")
-            if isinstance(rl, int | float) and rc > 0:
-                ma_bm_router_lats.extend([int(rl)] * rc)
-            ma_bm_delivered += int(bm_doc.get("signals_delivered", 0) or 0)
-            ma_bm_injected += int(bm_doc.get("signals_injected", 0) or 0)
-            ma_bm_stale += int(bm_doc.get("branches_marked_stale", 0) or 0)
-            ma_bm_pruned += int(bm_doc.get("branches_pruned", 0) or 0)
-            ma_bm_review_ok += int(bm_doc.get("review_approvals", 0) or 0)
-            ma_bm_review_rej += int(bm_doc.get("review_rejections", 0) or 0)
-        sw_info = sub_doc.get("swarm")
-        if isinstance(sw_info, dict) and sw_info:
-            ma_swarm_sessions += 1
-            ma_swarm_tasks += int(sw_info.get("tasks_total", 0) or 0)
-            ma_swarm_approvals += int(sw_info.get("review_approvals", 0) or 0)
-            ma_swarm_rejections += int(sw_info.get("review_rejections", 0) or 0)
-            ma_swarm_tokens += int(
-                (doc["tokens_and_cost"].get("subagents") or {}).get("total_tokens", 0) or 0
-            )
-            sub_cost_obj = doc["tokens_and_cost"].get("subagent_cost")
-            if isinstance(sub_cost_obj, dict) and sub_cost_obj.get("total_cost") is not None:
-                scur = str(sub_cost_obj.get("currency") or "USD")
-                ma_swarm_costs_by_cur[scur] = ma_swarm_costs_by_cur.get(scur, 0.0) + float(
-                    sub_cost_obj["total_cost"]
-                )
-            for titem in (doc.get("tasks") or {}).get("items") or ():
-                if (
-                    isinstance(titem, dict)
-                    and titem.get("source") == "swarm"
-                    and isinstance(titem.get("duration_ms"), int | float)
-                ):
-                    ma_swarm_task_durs.append(int(titem["duration_ms"]))
+        multi_agent_roi.ingest(doc)
 
         # P1 分类学 / 目标 / 压缩 / 审批 / 上下文归因聚合
         ft_doc = doc.get("failure_taxonomy") or {}
@@ -988,42 +909,7 @@ def aggregate_multi_audits(
         },
         "task_metrics": aggregate_multi_task_metrics(audits),
         "waste_leaderboard": aggregate_multi_waste_leaderboard(audits),
-        "multi_agent_roi": build_multi_agent_roi(
-            subagent_sessions=ma_sub_sessions,
-            subagent_total=ma_sub_total,
-            subagent_completed=ma_sub_completed,
-            subagent_failed=ma_sub_failed,
-            subagent_timeout=ma_sub_timeout,
-            subagent_cancelled=ma_sub_cancelled,
-            subagent_tokens_total=ma_sub_tokens,
-            subagent_failure_codes=ma_sub_failure_codes,
-            parent_reread_files_total=ma_parent_reread_files,
-            parent_reread_rates=ma_parent_reread_rates,
-            sibling_overlap_files_total=ma_sibling_overlap_files,
-            swarm_sessions=ma_swarm_sessions,
-            swarm_tasks=ma_swarm_tasks,
-            swarm_tokens=ma_swarm_tokens,
-            swarm_costs_by_cur=ma_swarm_costs_by_cur,
-            swarm_task_durs=ma_swarm_task_durs,
-            swarm_approvals=ma_swarm_approvals,
-            swarm_rejections=ma_swarm_rejections,
-            wt_used=ma_wt_used,
-            wt_merged=ma_wt_merged,
-            wt_empty=ma_wt_empty,
-            wt_conflict=ma_wt_conflict,
-            wt_abandoned=ma_wt_abandoned,
-            wt_oos=ma_wt_oos,
-            bm_signals=ma_bm_signals,
-            bm_router_calls=ma_bm_router_calls,
-            bm_router_tokens=ma_bm_router_tokens,
-            bm_router_lats=ma_bm_router_lats,
-            bm_delivered=ma_bm_delivered,
-            bm_injected=ma_bm_injected,
-            bm_stale=ma_bm_stale,
-            bm_pruned=ma_bm_pruned,
-            bm_review_ok=ma_bm_review_ok,
-            bm_review_rej=ma_bm_review_rej,
-        ),
+        "multi_agent_roi": multi_agent_roi.to_dict(),
         "failure_taxonomy_summary": {
             "llm": {
                 "by_http_status": dict(ft_http_status),
@@ -1113,102 +999,178 @@ def aggregate_multi_audits(
     }
 
 
-def build_multi_agent_roi(
-    *,
-    subagent_sessions: int,
-    subagent_total: int,
-    subagent_completed: int,
-    subagent_failed: int,
-    subagent_timeout: int,
-    subagent_cancelled: int,
-    subagent_tokens_total: int,
-    subagent_failure_codes: Counter[str],
-    parent_reread_files_total: int,
-    parent_reread_rates: list[float],
-    sibling_overlap_files_total: int,
-    swarm_sessions: int,
-    swarm_tasks: int,
-    swarm_tokens: int,
-    swarm_costs_by_cur: dict[str, float],
-    swarm_task_durs: Sequence[int | float],
-    swarm_approvals: int,
-    swarm_rejections: int,
-    wt_used: int,
-    wt_merged: int,
-    wt_empty: int,
-    wt_conflict: int,
-    wt_abandoned: int,
-    wt_oos: int,
-    bm_signals: int,
-    bm_router_calls: int,
-    bm_router_tokens: int,
-    bm_router_lats: Sequence[int | float],
-    bm_delivered: int,
-    bm_injected: int,
-    bm_stale: int,
-    bm_pruned: int,
-    bm_review_ok: int,
-    bm_review_rej: int,
-) -> dict[str, Any]:
-    """纯函数组装多会话协作 ROI 字典（0035 PR2：保持既有字段名、精度与 null 语义不变）。"""
-    total_fail_codes = sum(subagent_failure_codes.values())
-    return {
-        "subagent_sessions": subagent_sessions,
-        "subagent_total": subagent_total,
-        "subagent_completed": subagent_completed,
-        "subagent_failed": subagent_failed,
-        "subagent_timeout": subagent_timeout,
-        "subagent_cancelled": subagent_cancelled,
-        "subagent_tokens_total": subagent_tokens_total,
-        "subagent_failure_codes": [
-            {
-                "failure_code": code,
-                "count": cnt,
-                "share": round(cnt / total_fail_codes, 4),
-            }
-            for code, cnt in subagent_failure_codes.most_common(15)
-        ],
-        "parent_reread_files_total": parent_reread_files_total,
-        "parent_reread_rate_avg": (
-            round(sum(parent_reread_rates) / len(parent_reread_rates), 4)
-            if parent_reread_rates
-            else None
-        ),
-        "sibling_overlap_files_total": sibling_overlap_files_total,
-        "swarm": {
-            "sessions": swarm_sessions,
-            "tasks_total": swarm_tasks,
-            "total_tokens": swarm_tokens,
-            "costs_by_currency": {
-                k: round(v, 6) for k, v in sorted(swarm_costs_by_cur.items())
+@dataclass
+class MultiAgentRoiAccumulator:
+    """内聚的多会话协作 ROI 聚合状态对象（替代 32 参数散装函数）。"""
+
+    subagent_sessions: int = 0
+    subagent_total: int = 0
+    subagent_completed: int = 0
+    subagent_failed: int = 0
+    subagent_timeout: int = 0
+    subagent_cancelled: int = 0
+    subagent_tokens_total: int = 0
+    subagent_failure_codes: Counter[str] = field(default_factory=Counter)
+    parent_reread_files_total: int = 0
+    parent_reread_rates: list[float] = field(default_factory=list)
+    sibling_overlap_files_total: int = 0
+    swarm_sessions: int = 0
+    swarm_tasks: int = 0
+    swarm_tokens: int = 0
+    swarm_costs_by_cur: dict[str, float] = field(default_factory=dict)
+    swarm_task_durs: list[int] = field(default_factory=list)
+    swarm_approvals: int = 0
+    swarm_rejections: int = 0
+    wt_used: int = 0
+    wt_merged: int = 0
+    wt_empty: int = 0
+    wt_conflict: int = 0
+    wt_abandoned: int = 0
+    wt_oos: int = 0
+    bm_signals: int = 0
+    bm_router_calls: int = 0
+    bm_router_tokens: int = 0
+    bm_router_lats: list[int] = field(default_factory=list)
+    bm_delivered: int = 0
+    bm_injected: int = 0
+    bm_stale: int = 0
+    bm_pruned: int = 0
+    bm_review_ok: int = 0
+    bm_review_rej: int = 0
+
+    def ingest(self, doc: dict[str, Any]) -> None:
+        """吸纳单条会话审计文档中的多代理、Swarm、Worktree 与分支指标。"""
+        sub_doc = doc.get("subagents") or {}
+        sub_sum = sub_doc.get("summary") or {}
+        tokens_and_cost = doc.get("tokens_and_cost") or {}
+        s_cnt = int(sub_sum.get("count", 0) or 0)
+        if s_cnt > 0:
+            self.subagent_sessions += 1
+        self.subagent_total += s_cnt
+        self.subagent_completed += int(sub_sum.get("completed", 0) or 0)
+        self.subagent_failed += int(sub_sum.get("failed", 0) or 0)
+        self.subagent_timeout += int(sub_sum.get("timeout", 0) or 0)
+        self.subagent_cancelled += int(sub_sum.get("cancelled", 0) or 0)
+        self.subagent_tokens_total += int(
+            (tokens_and_cost.get("subagents") or {}).get("total_tokens", 0) or 0
+        )
+        for node in sub_doc.get("tree") or ():
+            if isinstance(node, dict) and node.get("failure_code"):
+                self.subagent_failure_codes[str(node["failure_code"])] += 1
+        dup_exp = sub_doc.get("duplicate_exploration") or {}
+        self.parent_reread_files_total += int(dup_exp.get("parent_reread_files", 0) or 0)
+        self.sibling_overlap_files_total += int(dup_exp.get("sibling_overlap_files", 0) or 0)
+        if isinstance(dup_exp.get("parent_reread_rate"), int | float):
+            self.parent_reread_rates.append(float(dup_exp["parent_reread_rate"]))
+        wt_out = sub_doc.get("worktree_outcomes") or {}
+        self.wt_used += int(wt_out.get("used", 0) or 0)
+        self.wt_merged += int(wt_out.get("merged", 0) or 0)
+        self.wt_empty += int(wt_out.get("empty_discarded", 0) or 0)
+        self.wt_conflict += int(wt_out.get("conflict", 0) or 0)
+        self.wt_abandoned += int(wt_out.get("abandoned", 0) or 0)
+        self.wt_oos += int(wt_out.get("out_of_scope_count", 0) or 0)
+        bm_doc = sub_doc.get("branch_metrics") or {}
+        if isinstance(bm_doc, dict):
+            self.bm_signals += int(bm_doc.get("signals_emitted", 0) or 0)
+            rc = int(bm_doc.get("router_calls", 0) or 0)
+            self.bm_router_calls += rc
+            self.bm_router_tokens += int(bm_doc.get("router_tokens", 0) or 0)
+            rl = bm_doc.get("router_avg_latency_ms")
+            if isinstance(rl, int | float) and rc > 0:
+                self.bm_router_lats.extend([int(rl)] * rc)
+            self.bm_delivered += int(bm_doc.get("signals_delivered", 0) or 0)
+            self.bm_injected += int(bm_doc.get("signals_injected", 0) or 0)
+            self.bm_stale += int(bm_doc.get("branches_marked_stale", 0) or 0)
+            self.bm_pruned += int(bm_doc.get("branches_pruned", 0) or 0)
+            self.bm_review_ok += int(bm_doc.get("review_approvals", 0) or 0)
+            self.bm_review_rej += int(bm_doc.get("review_rejections", 0) or 0)
+        sw_info = sub_doc.get("swarm")
+        if isinstance(sw_info, dict) and sw_info:
+            self.swarm_sessions += 1
+            self.swarm_tasks += int(sw_info.get("tasks_total", 0) or 0)
+            self.swarm_approvals += int(sw_info.get("review_approvals", 0) or 0)
+            self.swarm_rejections += int(sw_info.get("review_rejections", 0) or 0)
+            self.swarm_tokens += int(
+                (tokens_and_cost.get("subagents") or {}).get("total_tokens", 0) or 0
+            )
+            sub_cost_obj = tokens_and_cost.get("subagent_cost")
+            if isinstance(sub_cost_obj, dict) and sub_cost_obj.get("total_cost") is not None:
+                scur = str(sub_cost_obj.get("currency") or "USD")
+                self.swarm_costs_by_cur[scur] = self.swarm_costs_by_cur.get(scur, 0.0) + float(
+                    sub_cost_obj["total_cost"]
+                )
+            for titem in (doc.get("tasks") or {}).get("items") or ():
+                if (
+                    isinstance(titem, dict)
+                    and titem.get("source") == "swarm"
+                    and isinstance(titem.get("duration_ms"), int | float)
+                ):
+                    self.swarm_task_durs.append(int(titem["duration_ms"]))
+
+    def to_dict(self) -> dict[str, Any]:
+        """组装多会话协作 ROI 字典（保持既有字段名、精度与 null 语义不变）。"""
+        total_fail_codes = sum(self.subagent_failure_codes.values())
+        return {
+            "subagent_sessions": self.subagent_sessions,
+            "subagent_total": self.subagent_total,
+            "subagent_completed": self.subagent_completed,
+            "subagent_failed": self.subagent_failed,
+            "subagent_timeout": self.subagent_timeout,
+            "subagent_cancelled": self.subagent_cancelled,
+            "subagent_tokens_total": self.subagent_tokens_total,
+            "subagent_failure_codes": [
+                {
+                    "failure_code": code,
+                    "count": cnt,
+                    "share": round(cnt / total_fail_codes, 4),
+                }
+                for code, cnt in self.subagent_failure_codes.most_common(15)
+            ],
+            "parent_reread_files_total": self.parent_reread_files_total,
+            "parent_reread_rate_avg": (
+                round(sum(self.parent_reread_rates) / len(self.parent_reread_rates), 4)
+                if self.parent_reread_rates
+                else None
+            ),
+            "sibling_overlap_files_total": self.sibling_overlap_files_total,
+            "swarm": {
+                "sessions": self.swarm_sessions,
+                "tasks_total": self.swarm_tasks,
+                "total_tokens": self.swarm_tokens,
+                "costs_by_currency": {
+                    k: round(v, 6) for k, v in sorted(self.swarm_costs_by_cur.items())
+                },
+                "avg_task_duration_ms": (
+                    round(sum(self.swarm_task_durs) / len(self.swarm_task_durs))
+                    if self.swarm_task_durs
+                    else None
+                ),
+                "review_approvals": self.swarm_approvals,
+                "review_rejections": self.swarm_rejections,
             },
-            "avg_task_duration_ms": (
-                round(sum(swarm_task_durs) / len(swarm_task_durs)) if swarm_task_durs else None
-            ),
-            "review_approvals": swarm_approvals,
-            "review_rejections": swarm_rejections,
-        },
-        "worktree_outcomes": {
-            "used": wt_used,
-            "merged": wt_merged,
-            "empty_discarded": wt_empty,
-            "conflict": wt_conflict,
-            "abandoned": wt_abandoned,
-            "out_of_scope_count": wt_oos,
-            "merge_rate": round(wt_merged / wt_used, 4) if wt_used else None,
-        },
-        "branch_metrics": {
-            "signals_emitted": bm_signals,
-            "router_calls": bm_router_calls,
-            "router_tokens": bm_router_tokens,
-            "router_avg_latency_ms": (
-                round(sum(bm_router_lats) / len(bm_router_lats)) if bm_router_lats else None
-            ),
-            "signals_delivered": bm_delivered,
-            "signals_injected": bm_injected,
-            "branches_marked_stale": bm_stale,
-            "branches_pruned": bm_pruned,
-            "review_approvals": bm_review_ok,
-            "review_rejections": bm_review_rej,
-        },
-    }
+            "worktree_outcomes": {
+                "used": self.wt_used,
+                "merged": self.wt_merged,
+                "empty_discarded": self.wt_empty,
+                "conflict": self.wt_conflict,
+                "abandoned": self.wt_abandoned,
+                "out_of_scope_count": self.wt_oos,
+                "merge_rate": round(self.wt_merged / self.wt_used, 4) if self.wt_used else None,
+            },
+            "branch_metrics": {
+                "signals_emitted": self.bm_signals,
+                "router_calls": self.bm_router_calls,
+                "router_tokens": self.bm_router_tokens,
+                "router_avg_latency_ms": (
+                    round(sum(self.bm_router_lats) / len(self.bm_router_lats))
+                    if self.bm_router_lats
+                    else None
+                ),
+                "signals_delivered": self.bm_delivered,
+                "signals_injected": self.bm_injected,
+                "branches_marked_stale": self.bm_stale,
+                "branches_pruned": self.bm_pruned,
+                "review_approvals": self.bm_review_ok,
+                "review_rejections": self.bm_review_rej,
+            },
+        }

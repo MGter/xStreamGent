@@ -218,10 +218,13 @@ async def run_process(
     argv: list[str], cwd: Path, timeout: float
 ) -> tuple[int, bytes, bytes]:
     """执行 docker compose 子进程（无 shell）。"""
+    from xsgent.agent.process_environment import build_launcher_env
+
     try:
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=cwd,
+            env=build_launcher_env(profile="container"),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
