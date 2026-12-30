@@ -153,12 +153,23 @@ class TokenUsage:
     cache_reported: bool = False  # 区分服务端明确上报（含 0 命中）与未上报缓存字段
     # None 表示单次调用，按 cache_reported 推导；汇总时记录实际覆盖的输入 token。
     cache_observed_prompt_tokens: int | None = field(default=None, compare=False)
+    # None 表示未观测到缓存写入字段；0 表示明确观测为零写入；>0 表示写入前缀缓存的 token 数。
+    cache_write_tokens: int | None = None
+    cache_write_5m_tokens: int | None = None
+    cache_write_1h_tokens: int | None = None
+    cache_write_observed_prompt_tokens: int | None = field(default=None, compare=False)
 
     @property
     def observed_cache_prompt_tokens(self) -> int:
         if self.cache_observed_prompt_tokens is not None:
             return min(max(self.cache_observed_prompt_tokens, 0), max(self.prompt_tokens, 0))
         return max(self.prompt_tokens, 0) if self.cache_reported or self.cached_tokens > 0 else 0
+
+    @property
+    def observed_cache_write_prompt_tokens(self) -> int:
+        if self.cache_write_observed_prompt_tokens is not None:
+            return min(max(self.cache_write_observed_prompt_tokens, 0), max(self.prompt_tokens, 0))
+        return max(self.prompt_tokens, 0) if self.cache_write_tokens is not None else 0
 
     @property
     def cache_coverage(self) -> float | None:
@@ -169,9 +180,23 @@ class TokenUsage:
         )
 
     @property
+    def cache_write_coverage(self) -> float | None:
+        return (
+            self.observed_cache_write_prompt_tokens / self.prompt_tokens
+            if self.prompt_tokens > 0
+            else None
+        )
+
+    @property
     def observed_cache_hit_rate(self) -> float | None:
         covered = self.observed_cache_prompt_tokens
         return min(1.0, max(0.0, self.cached_tokens / covered)) if covered else None
+
+    @staticmethod
+    def _add_optional_int(a: int | None, b: int | None) -> int | None:
+        if a is None and b is None:
+            return None
+        return (a or 0) + (b or 0)
 
     def __add__(self, other: TokenUsage) -> TokenUsage:
         """两个用量相加，用来累计会话总量。"""
@@ -186,6 +211,18 @@ class TokenUsage:
             cache_observed_prompt_tokens=(
                 self.observed_cache_prompt_tokens + other.observed_cache_prompt_tokens
             ),
+            cache_write_tokens=self._add_optional_int(
+                self.cache_write_tokens, other.cache_write_tokens
+            ),
+            cache_write_5m_tokens=self._add_optional_int(
+                self.cache_write_5m_tokens, other.cache_write_5m_tokens
+            ),
+            cache_write_1h_tokens=self._add_optional_int(
+                self.cache_write_1h_tokens, other.cache_write_1h_tokens
+            ),
+            cache_write_observed_prompt_tokens=(
+                self.observed_cache_write_prompt_tokens + other.observed_cache_write_prompt_tokens
+            ),
         )
 
     @property
@@ -199,10 +236,11 @@ class TokenUsage:
 
     @property
     def uncached_tokens(self) -> int:
-        """输入里未命中缓存的 token 数。"""
+        """输入里既未命中缓存也未写入缓存的普通输入 token 数。"""
         prompt = max(self.prompt_tokens, 0)
         cached = min(max(self.cached_tokens, 0), prompt)
-        return prompt - cached
+        cache_write = min(max(self.cache_write_tokens or 0, 0), max(0, prompt - cached))
+        return prompt - cached - cache_write
 
 
 @dataclass(frozen=True)
@@ -223,6 +261,10 @@ class UsageSample:
     cache_reported: bool = False
 
     cache_observed_prompt_tokens: int | None = field(default=None, compare=False)
+    cache_write_tokens: int | None = None
+    cache_write_5m_tokens: int | None = None
+    cache_write_1h_tokens: int | None = None
+    cache_write_observed_prompt_tokens: int | None = field(default=None, compare=False)
 
     @property
     def observed_cache_prompt_tokens(self) -> int:
@@ -280,6 +322,9 @@ def _merge_stream_usage(prev: TokenUsage | None, raw: Any) -> TokenUsage:
     if raw_cached is None:  # DeepSeek 等：prompt_cache_hit_tokens
         raw_cached = getattr(raw, "prompt_cache_hit_tokens", None)
     raw_reasoning = getattr(completion_details, "reasoning_tokens", None)
+    raw_cache_write = getattr(raw, "cache_creation_input_tokens", None)
+    if raw_cache_write is None:
+        raw_cache_write = getattr(prompt_details, "cache_write_tokens", None)
 
     if prev is None:
         return TokenUsage(
@@ -289,6 +334,7 @@ def _merge_stream_usage(prev: TokenUsage | None, raw: Any) -> TokenUsage:
             cached_tokens=int(raw_cached) if raw_cached is not None else 0,
             reasoning_tokens=int(raw_reasoning) if raw_reasoning is not None else 0,
             cache_reported=raw_cached is not None,
+            cache_write_tokens=int(raw_cache_write) if raw_cache_write is not None else None,
         )
 
     prompt = int(raw_prompt) if raw_prompt is not None else prev.prompt_tokens
@@ -301,6 +347,9 @@ def _merge_stream_usage(prev: TokenUsage | None, raw: Any) -> TokenUsage:
         cached = prev.cached_tokens
         cache_reported = prev.cache_reported
     reasoning = int(raw_reasoning) if raw_reasoning is not None else prev.reasoning_tokens
+    cache_write = (
+        int(raw_cache_write) if raw_cache_write is not None else prev.cache_write_tokens
+    )
     return TokenUsage(
         prompt_tokens=prompt,
         completion_tokens=completion,
@@ -308,6 +357,7 @@ def _merge_stream_usage(prev: TokenUsage | None, raw: Any) -> TokenUsage:
         cached_tokens=cached,
         reasoning_tokens=reasoning,
         cache_reported=cache_reported,
+        cache_write_tokens=cache_write,
     )
 
 

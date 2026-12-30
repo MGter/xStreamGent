@@ -781,6 +781,10 @@ class Session:
             at=now,
             cache_reported=usage.cache_reported or usage.cached_tokens > 0,
             cache_observed_prompt_tokens=usage.observed_cache_prompt_tokens,
+            cache_write_tokens=usage.cache_write_tokens,
+            cache_write_5m_tokens=usage.cache_write_5m_tokens,
+            cache_write_1h_tokens=usage.cache_write_1h_tokens,
+            cache_write_observed_prompt_tokens=usage.observed_cache_write_prompt_tokens,
         )
         self.usage_history.append(sample)
         if purpose in (None, "", "main"):
@@ -797,6 +801,15 @@ class Session:
                 "cache_reported": usage.cache_reported or usage.cached_tokens > 0,
                 "cache_observed_prompt_tokens": usage.observed_cache_prompt_tokens,
             }
+            if usage.cache_write_tokens is not None:
+                event["cache_write_tokens"] = usage.cache_write_tokens
+                event["cache_write_observed_prompt_tokens"] = (
+                    usage.observed_cache_write_prompt_tokens
+                )
+            if usage.cache_write_5m_tokens is not None:
+                event["cache_write_5m_tokens"] = usage.cache_write_5m_tokens
+            if usage.cache_write_1h_tokens is not None:
+                event["cache_write_1h_tokens"] = usage.cache_write_1h_tokens
             if self.active_turn_id:
                 event["turn_id"] = self.active_turn_id
             if duration_ms is not None:
@@ -1872,6 +1885,16 @@ class _ReplayState:
                         at=raw_at if isinstance(raw_at, str) else None,
                         cache_reported=bool(event.get("cache_reported", False)) or ca_tok > 0,
                         cache_observed_prompt_tokens=_cache_observed_tokens(event),
+                        cache_write_tokens=_optional_nonneg_int(event.get("cache_write_tokens")),
+                        cache_write_5m_tokens=_optional_nonneg_int(
+                            event.get("cache_write_5m_tokens")
+                        ),
+                        cache_write_1h_tokens=_optional_nonneg_int(
+                            event.get("cache_write_1h_tokens")
+                        ),
+                        cache_write_observed_prompt_tokens=_optional_nonneg_int(
+                            event.get("cache_write_observed_prompt_tokens")
+                        ),
                     )
                 )
                 if raw_purpose in (None, "", "main"):
@@ -1971,6 +1994,10 @@ class _ReplayState:
                         at=last.at or (call_at if isinstance(call_at, str) else None),
                         cache_reported=last.cache_reported,
                         cache_observed_prompt_tokens=last.cache_observed_prompt_tokens,
+                        cache_write_tokens=last.cache_write_tokens,
+                        cache_write_5m_tokens=last.cache_write_5m_tokens,
+                        cache_write_1h_tokens=last.cache_write_1h_tokens,
+                        cache_write_observed_prompt_tokens=last.cache_write_observed_prompt_tokens,
                     )
             elif kind == "tool/executed":
                 call_id = event.get("call_id")
@@ -2241,6 +2268,41 @@ class _ReplayState:
                 cache_reported=any(s.cache_reported for s in self.usage_history),
                 cache_observed_prompt_tokens=sum(
                     s.observed_cache_prompt_tokens for s in self.usage_history
+                ),
+                cache_write_tokens=(
+                    sum(
+                        s.cache_write_tokens
+                        for s in self.usage_history
+                        if s.cache_write_tokens is not None
+                    )
+                    if any(s.cache_write_tokens is not None for s in self.usage_history)
+                    else None
+                ),
+                cache_write_5m_tokens=(
+                    sum(
+                        s.cache_write_5m_tokens
+                        for s in self.usage_history
+                        if s.cache_write_5m_tokens is not None
+                    )
+                    if any(s.cache_write_5m_tokens is not None for s in self.usage_history)
+                    else None
+                ),
+                cache_write_1h_tokens=(
+                    sum(
+                        s.cache_write_1h_tokens
+                        for s in self.usage_history
+                        if s.cache_write_1h_tokens is not None
+                    )
+                    if any(s.cache_write_1h_tokens is not None for s in self.usage_history)
+                    else None
+                ),
+                cache_write_observed_prompt_tokens=sum(
+                    (
+                        s.cache_write_observed_prompt_tokens
+                        if s.cache_write_observed_prompt_tokens is not None
+                        else (max(s.prompt_tokens, 0) if s.cache_write_tokens is not None else 0)
+                    )
+                    for s in self.usage_history
                 ),
             ),
             usage_history=list(self.usage_history),

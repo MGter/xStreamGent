@@ -489,8 +489,11 @@ class TurnCollector:
         cached: int = 0,
         reasoning: int = 0,
         cache_reported: bool | None = None,
+        cache_write: int | None = None,
+        cache_write_5m: int | None = None,
+        cache_write_1h: int | None = None,
     ) -> None:
-        """记录用量；prompt 按 OpenAI 的口径，包含命中缓存的部分。"""
+        """记录用量；prompt 按 OpenAI 的口径，包含命中缓存与缓存写入的部分。"""
         self.usage = self._llm.TokenUsage(
             prompt_tokens=prompt,
             completion_tokens=completion,
@@ -498,6 +501,9 @@ class TurnCollector:
             cached_tokens=cached,
             reasoning_tokens=reasoning,
             cache_reported=(cached > 0 if cache_reported is None else cache_reported),
+            cache_write_tokens=cache_write,
+            cache_write_5m_tokens=cache_write_5m,
+            cache_write_1h_tokens=cache_write_1h,
         )
 
     def complete(

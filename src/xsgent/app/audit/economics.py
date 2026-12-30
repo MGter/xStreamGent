@@ -48,13 +48,45 @@ def empty_usage() -> dict[str, int]:
     }
 
 
-def _usage_from_counts(counts: dict[str, int]) -> TokenUsage:
+def _empty_cache_write() -> dict[str, int | None]:
+    return {
+        "cache_write_tokens": None,
+        "cache_write_5m_tokens": None,
+        "cache_write_1h_tokens": None,
+    }
+
+
+def _cache_write_add(target: dict[str, int | None], raw: dict[str, Any] | None) -> None:
+    if not isinstance(raw, dict):
+        return
+    for key in ("cache_write_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens"):
+        val = raw.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            ival = int(val)
+        except (TypeError, ValueError):
+            continue
+        if ival < 0:
+            continue
+        cur = target[key]
+        target[key] = ival if cur is None else cur + ival
+
+
+def _usage_from_counts(
+    counts: dict[str, int],
+    cache_write: Mapping[str, int | None] | None = None,
+) -> TokenUsage:
+    cw = cache_write or {}
     return TokenUsage(
         prompt_tokens=counts["prompt_tokens"],
         completion_tokens=counts["completion_tokens"],
         total_tokens=counts["total_tokens"],
         cached_tokens=counts["cached_tokens"],
         reasoning_tokens=counts["reasoning_tokens"],
+        cache_write_tokens=cw.get("cache_write_tokens"),
+        cache_write_5m_tokens=cw.get("cache_write_5m_tokens"),
+        cache_write_1h_tokens=cw.get("cache_write_1h_tokens"),
     )
 
 
@@ -100,12 +132,17 @@ def aggregate_tokens_and_cost(
 ) -> dict[str, Any]:
     """汇总主会话/辅助/子代理 Token、按模型与用途切分、费用与费用覆盖率。"""
     main_usage = empty_usage()
+    main_cache_write = _empty_cache_write()
     aux_usage = empty_usage()
     cache_counts_complete = True
     cache_observed_prompt_tokens = 0
+    cache_write_counts_complete = True
+    cache_write_observed_prompt_tokens = 0
     by_purpose: dict[str, dict[str, Any]] = {}
     by_model: dict[str, dict[str, Any]] = {}
+    by_model_cw: dict[str, dict[str, int | None]] = {}
     aux_by_model: dict[str, dict[str, Any]] = {}
+    aux_by_model_cw: dict[str, dict[str, int | None]] = {}
 
     for ev in events:
         if ev.get("type") == "usage":
@@ -115,6 +152,7 @@ def aggregate_tokens_and_cost(
             usage_add(entry, ev)
             if p == "main":
                 usage_add(main_usage, ev)
+                _cache_write_add(main_cache_write, ev)
                 prompt = int(ev.get("prompt_tokens") or 0)
                 raw_coverage = ev.get("cache_observed_prompt_tokens")
                 covered = (
@@ -127,6 +165,17 @@ def aggregate_tokens_and_cost(
                 cache_observed_prompt_tokens += covered
                 if covered != prompt:
                     cache_counts_complete = False
+                raw_cw_cov = ev.get("cache_write_observed_prompt_tokens")
+                cw_covered = (
+                    min(prompt, max(0, int(raw_cw_cov)))
+                    if isinstance(raw_cw_cov, int)
+                    else prompt
+                    if (ev.get("cache_write_tokens") is not None)
+                    else 0
+                )
+                cache_write_observed_prompt_tokens += cw_covered
+                if cw_covered != prompt:
+                    cache_write_counts_complete = False
             else:
                 usage_add(aux_usage, ev)
 
@@ -157,31 +206,47 @@ def aggregate_tokens_and_cost(
         row["calls"] += 1
         row["duration_ms"] += int(ev.get("duration_ms", 0) or 0)
         usage_add(row, ev_usage)
+        cw_map = by_model_cw if purpose == "main" else aux_by_model_cw
+        cw_bucket = cw_map.setdefault(m, _empty_cache_write())
+        _cache_write_add(cw_bucket, ev_usage if isinstance(ev_usage, dict) else None)
         if purpose != "main" and isinstance(ev_usage, dict) and ev_usage:
             rate = rates.get(m)
             if rate is not None:
                 bucket = empty_usage()
                 usage_add(bucket, ev_usage)
+                ev_cw = _empty_cache_write()
+                _cache_write_add(ev_cw, ev_usage)
                 aux_purpose_costs.setdefault(purpose, []).append(
-                    cost_to_dict(calculate_cost(_usage_from_counts(bucket), rate))
+                    cost_to_dict(calculate_cost(_usage_from_counts(bucket, ev_cw), rate))
                 )
 
     for purpose, p_costs in aux_purpose_costs.items():
         if purpose in by_purpose:
             by_purpose[purpose]["cost"] = _sum_cost_dicts(p_costs)
 
+    cache_write_price_known = True
     for name, row in by_model.items():
         rate = rates.get(name)
         row["price"] = rate.model_dump() if rate else None
-        usage = _usage_from_counts({k: row[k] for k in empty_usage()})
-        row["cost"] = (
-            cost_to_dict(calculate_cost(usage, rate)) if rate and row["measured"] else None
-        )
+        cw_bucket = by_model_cw.get(name, _empty_cache_write())
+        row["cache_write_tokens"] = cw_bucket["cache_write_tokens"]
+        usage = _usage_from_counts({k: row[k] for k in empty_usage()}, cw_bucket)
+        if rate and row["measured"]:
+            breakdown = calculate_cost(usage, rate)
+            row["cost"] = cost_to_dict(breakdown)
+            row["cache_write_cost_known"] = breakdown.cache_write_cost_known
+            if not breakdown.cache_write_cost_known:
+                cache_write_price_known = False
+        else:
+            row["cost"] = None
+            row["cache_write_cost_known"] = cw_bucket["cache_write_tokens"] in (None, 0)
 
     for name, row in aux_by_model.items():
         rate = rates.get(name)
         row["price"] = rate.model_dump() if rate else None
-        usage = _usage_from_counts({k: row[k] for k in empty_usage()})
+        cw_bucket = aux_by_model_cw.get(name, _empty_cache_write())
+        row["cache_write_tokens"] = cw_bucket["cache_write_tokens"]
+        usage = _usage_from_counts({k: row[k] for k in empty_usage()}, cw_bucket)
         row["cost"] = (
             cost_to_dict(calculate_cost(usage, rate)) if rate and row["measured"] else None
         )
@@ -226,7 +291,10 @@ def aggregate_tokens_and_cost(
     ):
         main_cost = _sum_cost_dicts(main_costs)
     elif price and not by_model:
-        main_cost = cost_to_dict(calculate_cost(_usage_from_counts(main_usage), price))
+        breakdown = calculate_cost(_usage_from_counts(main_usage, main_cache_write), price)
+        main_cost = cost_to_dict(breakdown)
+        if not breakdown.cache_write_cost_known:
+            cache_write_price_known = False
 
     if main_cost is not None and "main" in by_purpose:
         by_purpose["main"]["cost"] = main_cost
@@ -264,6 +332,7 @@ def aggregate_tokens_and_cost(
         "main_complete": main_complete,
         "subagent_complete": subagent_complete,
         "currency_mismatch": currency_mismatch,
+        "cache_write_price_known": cache_write_price_known,
         "priced_models": priced_models,
         "total_models": len(by_model),
         "unpriced_main_tokens": unpriced_main_tokens,
@@ -277,6 +346,32 @@ def aggregate_tokens_and_cost(
         round(main_usage["cached_tokens"] / total_prompt, 4)
         if total_prompt and cache_counts_complete
         else None
+    )
+
+    cw_total = main_cache_write["cache_write_tokens"]
+    if cw_total is None and by_model_cw:
+        observed_model_cw = [
+            v["cache_write_tokens"]
+            for v in by_model_cw.values()
+            if v["cache_write_tokens"] is not None
+        ]
+        if observed_model_cw:
+            cw_total = sum(observed_model_cw)
+    cw_cost_value: float | None = None
+    if main_cost is not None and cache_write_price_known and cw_total is not None:
+        cw_cost_value = float(main_cost.get("cache_write_cost", 0.0) or 0.0)
+    cw_cost_envelope = metric_envelope(
+        cw_cost_value,
+        numerator=cw_total,
+        denominator=total_prompt or None,
+        unknown=(cw_total is None) or (not cache_write_price_known) or (main_cost is None),
+        confidence="high" if (cache_write_counts_complete and cache_write_price_known) else "low",
+        basis="measured" if cache_write_price_known and cw_total is not None else None,
+        note=(
+            "cache_write_price_unconfigured"
+            if (cw_total or 0) > 0 and not cache_write_price_known
+            else ("cache_write_unobserved" if cw_total is None else None)
+        ),
     )
 
     return {
@@ -301,6 +396,13 @@ def aggregate_tokens_and_cost(
             if cache_observed_prompt_tokens
             else None
         ),
+        "cache_write_tokens": cw_total,
+        "cache_write_5m_tokens": main_cache_write["cache_write_5m_tokens"],
+        "cache_write_1h_tokens": main_cache_write["cache_write_1h_tokens"],
+        "cache_write_reporting_coverage": (
+            cache_write_observed_prompt_tokens / total_prompt if total_prompt else None
+        ),
+        "cache_write_cost_envelope": cw_cost_envelope,
         "sub_cum_active_ms": sub_cum_active_ms,
         "rates": rates,
     }
@@ -315,6 +417,7 @@ def estimate_llm_events_cost(
     if not llm_events:
         return None
     usage_by_model: dict[str, dict[str, int]] = {}
+    cw_by_model: dict[str, dict[str, int | None]] = {}
     for ev in llm_events:
         usage = ev.get("usage")
         if not isinstance(usage, dict) or not usage:
@@ -322,6 +425,7 @@ def estimate_llm_events_cost(
         m = str(ev.get("model") or "unknown")
         bucket = usage_by_model.setdefault(m, empty_usage())
         usage_add(bucket, usage)
+        _cache_write_add(cw_by_model.setdefault(m, _empty_cache_write()), usage)
     if not usage_by_model:
         return None
     currency: str | None = None
@@ -334,7 +438,7 @@ def estimate_llm_events_cost(
                 rate = ModelPrice.model_validate(raw_price)
         if rate is None:
             return None
-        c = cost_to_dict(calculate_cost(_usage_from_counts(bucket), rate))
+        c = cost_to_dict(calculate_cost(_usage_from_counts(bucket, cw_by_model.get(m)), rate))
         cur = str(c["currency"])
         if currency is None:
             currency = cur

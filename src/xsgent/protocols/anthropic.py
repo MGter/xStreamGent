@@ -406,6 +406,8 @@ class Parser:
         self._tools: dict[int, _ToolUse] = {}  # 内容块下标 → 工具调用
         self._thinking: dict[int, _Thinking] = {}  # 内容块下标 → 思考块
         self._usage: dict[str, int] = {}
+        self._cache_creation_5m: int | None = None
+        self._cache_creation_1h: int | None = None
         self._stop_reason = ""
         self._stop_details: Any = None
         self.done = False  # 收到 message_stop 后为 True，不必再读流
@@ -510,6 +512,14 @@ class Parser:
             value = usage.get(key)
             if isinstance(value, int) and not isinstance(value, bool):
                 self._usage[key] = value
+        creation = usage.get("cache_creation")
+        if isinstance(creation, dict):
+            v5m = creation.get("ephemeral_5m_input_tokens")
+            if isinstance(v5m, int) and not isinstance(v5m, bool):
+                self._cache_creation_5m = v5m
+            v1h = creation.get("ephemeral_1h_input_tokens")
+            if isinstance(v1h, int) and not isinstance(v1h, bool):
+                self._cache_creation_1h = v1h
 
     def _error(self, error: Any) -> ProtocolStreamError:
         """流里的 error 事件 → 异常；按错误类型补上状态码。"""
@@ -543,13 +553,25 @@ class Parser:
         if self._usage:
             has_cache_field = "cache_read_input_tokens" in self._usage
             cache_read = self._usage.get("cache_read_input_tokens", 0)
+            has_cache_write = "cache_creation_input_tokens" in self._usage
+            cache_write = (
+                self._usage.get("cache_creation_input_tokens") if has_cache_write else None
+            )
+            if (
+                cache_write is None
+                and (self._cache_creation_5m is not None or self._cache_creation_1h is not None)
+            ):
+                cache_write = (self._cache_creation_5m or 0) + (self._cache_creation_1h or 0)
             self._turn.set_usage(
                 prompt=self._usage.get("input_tokens", 0)
                 + cache_read
-                + self._usage.get("cache_creation_input_tokens", 0),
+                + (cache_write or 0),
                 completion=self._usage.get("output_tokens", 0),
                 cached=cache_read,
                 cache_reported=has_cache_field,
+                cache_write=cache_write,
+                cache_write_5m=self._cache_creation_5m,
+                cache_write_1h=self._cache_creation_1h,
             )
         tools = [self._tools[index] for index in sorted(self._tools)]  # 按内容块的先后
         self._remember_thinking(tools)

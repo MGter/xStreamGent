@@ -1004,7 +1004,7 @@ def usage_to_dict(usage: TokenUsage | None) -> dict[str, int]:
             "reasoning_tokens": 0,
             "cache_observed_prompt_tokens": 0,
         }
-    return {
+    out: dict[str, int] = {
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
         "total_tokens": usage.total_tokens,
@@ -1012,6 +1012,14 @@ def usage_to_dict(usage: TokenUsage | None) -> dict[str, int]:
         "reasoning_tokens": usage.reasoning_tokens,
         "cache_observed_prompt_tokens": usage.observed_cache_prompt_tokens,
     }
+    if usage.cache_write_tokens is not None:
+        out["cache_write_tokens"] = usage.cache_write_tokens
+        out["cache_write_observed_prompt_tokens"] = usage.observed_cache_write_prompt_tokens
+    if usage.cache_write_5m_tokens is not None:
+        out["cache_write_5m_tokens"] = usage.cache_write_5m_tokens
+    if usage.cache_write_1h_tokens is not None:
+        out["cache_write_1h_tokens"] = usage.cache_write_1h_tokens
+    return out
 
 
 def summarize_percentiles(values: Sequence[int | float]) -> dict[str, int]:

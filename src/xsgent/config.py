@@ -371,6 +371,9 @@ class ModelPrice(BaseModel):
     input_per_million: float = 0.0  # 未命中缓存的输入价格
     output_per_million: float = 0.0  # 输出价格
     cached_input_per_million: float | None = None  # 命中缓存的输入价格；None 沿用输入价
+    cache_write_per_million: float | None = None  # 写入前缀缓存的输入价格；None 表示未配置写价
+    cache_write_5m_per_million: float | None = None  # 5 分钟 TTL 缓存写入价格
+    cache_write_1h_per_million: float | None = None  # 1 小时 TTL 缓存写入价格
     currency: str = "USD"
 
 
@@ -1124,7 +1127,15 @@ def _parse_pricing(file_cfg: Mapping[str, object]) -> tuple[ModelPrice, ...]:
         return ()
     if not isinstance(raw, dict):
         raise ConfigError("配置文件中的 pricing 必须是表（用 [pricing] 下按模型名配置）")
-    allowed = {"input_per_million", "output_per_million", "cached_input_per_million", "currency"}
+    allowed = {
+        "input_per_million",
+        "output_per_million",
+        "cached_input_per_million",
+        "cache_write_per_million",
+        "cache_write_5m_per_million",
+        "cache_write_1h_per_million",
+        "currency",
+    }
     prices: list[ModelPrice] = []
     for name in sorted(raw):
         item = raw[name]
@@ -1142,6 +1153,9 @@ def _parse_pricing(file_cfg: Mapping[str, object]) -> tuple[ModelPrice, ...]:
         output_price = _pricing_number(item, prefix, "output_per_million", required=True)
         assert input_price is not None and output_price is not None
         cached_price = _pricing_number(item, prefix, "cached_input_per_million", required=False)
+        write_price = _pricing_number(item, prefix, "cache_write_per_million", required=False)
+        write_5m_price = _pricing_number(item, prefix, "cache_write_5m_per_million", required=False)
+        write_1h_price = _pricing_number(item, prefix, "cache_write_1h_per_million", required=False)
         currency = item.get("currency", "USD")
         if not isinstance(currency, str) or not currency.strip():
             raise ConfigError(f"{prefix}的 currency 必须是非空字符串")
@@ -1151,6 +1165,9 @@ def _parse_pricing(file_cfg: Mapping[str, object]) -> tuple[ModelPrice, ...]:
                 input_per_million=input_price,
                 output_per_million=output_price,
                 cached_input_per_million=cached_price,
+                cache_write_per_million=write_price,
+                cache_write_5m_per_million=write_5m_price,
+                cache_write_1h_per_million=write_1h_price,
                 currency=currency.strip(),
             )
         )
