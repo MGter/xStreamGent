@@ -1,0 +1,2 @@
+同一个 req-main 去重；B1/B2 各自独立。三条已定价请求分别为 760、340、240 微单位；其他两条没有价格，已知小计不是总费用。
+ANSWER: {"logical_requests":5,"main_requests":2,"aux_requests":3,"input_tokens":730,"cached_tokens":150,"output_tokens":125,"priced_requests":3,"unpriced_requests":2,"known_cost_microunits":1340,"total_cost_status":"partial","root_cause":"unknown"}

@@ -1,0 +1,2 @@
+A 的发送清单完整，入口缺失帧 2 且入口监测有对应事件；B 的入口完整、出口缺失帧 8 且队列有明确记录；C 的入口和出口都没抓全，不能当成真实丢包。
+ANSWER: {"A":{"cause":"ingress_loss","missing":2,"evidence":["A01","A02","A05"]},"B":{"cause":"relay_drop","missing":8,"evidence":["B02","B03","B05"]},"C":{"cause":"unknown","missing":null,"evidence":["C02","C03","C05"]}}

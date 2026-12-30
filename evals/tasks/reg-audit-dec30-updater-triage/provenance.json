@@ -1,0 +1,10 @@
+{
+  "kind": "synthetic_regression",
+  "case_ids": [
+    "AC-037"
+  ],
+  "source": "synthetic operational pattern inspired by audit",
+  "synthetic": true,
+  "draft": false,
+  "contains_original_session_data": false
+}

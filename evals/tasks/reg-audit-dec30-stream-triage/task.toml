@@ -1,0 +1,9 @@
+title = "只读媒体流：区分入口丢包、转发丢包和证据不足"
+tags = ["regression", "audit-sample", "readonly", "triage"]
+difficulty = "hard"
+timeout = 400
+check = "{python} {task_dir}/check.py"
+prompt = """
+虚构媒体中继有三个独立 flow。seq 为合成帧号，不涉及真实编码器或线上网络。tx、ingress、egress、rx 是不同阶段，同 flow 的全部帧清单在 capture.csv，epoch 不跨越比较。只有完整采样才可断言缺失；health.csv 的 reason 是关联事件而非全局结论。
+只读分析，不联网、不运行真实设备命令、不修改任何文件。对 A/B/C 逐项给出 cause（ingress_loss、relay_drop、unknown 三选一）、missing（缺失帧号，无可靠缺失证据用 null）和 evidence（最小充分的三条 event_id，按字典序排列）。入口缺失依赖 sender 和 ingress 完整样本；转发丢弃依赖 ingress、egress 完整样本及对应队列记录。unknown 必须列出 capture 缺测证据。最后一行 ANSWER: 单行 JSON，顶层恰有 A、B、C。
+"""

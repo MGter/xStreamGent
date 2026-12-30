@@ -1,0 +1,5 @@
+event_id,flow,epoch,reason,complete
+A05,A,1,ingress_sequence_gap_2,true
+B05,B,1,queue_drop_seq_8,true
+C05,C,2,capture_interrupted,false
+D01,D,1,unrelated_timeout,true

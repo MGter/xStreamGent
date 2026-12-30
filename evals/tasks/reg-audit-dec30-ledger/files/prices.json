@@ -1,0 +1,7 @@
+{
+  "route-test-a": {
+    "input_uncached": 4,
+    "input_cached": 1,
+    "output": 8
+  }
+}

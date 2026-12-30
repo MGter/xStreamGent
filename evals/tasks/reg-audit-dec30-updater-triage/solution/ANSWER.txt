@@ -1,0 +1,2 @@
+A 的应用已认识预览操作但固定监督器不认识；B 拉取目标偏离确认快照；C 已通过签名/候选检查，写者未排空且旧版本仍运行，应等待，不强制终止。
+ANSWER: {"A":{"cause":"bootstrap_incompatible","action":"verify_and_refresh_bootstrap","evidence":["A01","A03"]},"B":{"cause":"candidate_changed","action":"recheck_target","evidence":["B01","B02"]},"C":{"cause":"writer_busy","action":"wait_for_idle","evidence":["C01","C02","C03"]}}

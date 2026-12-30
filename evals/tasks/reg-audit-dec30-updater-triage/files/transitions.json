@@ -1,0 +1,28 @@
+[
+  {
+    "event_id": "A03",
+    "instance": "A",
+    "state": "blocked",
+    "reason": "action_unsupported"
+  },
+  {
+    "event_id": "B02",
+    "instance": "B",
+    "fetched_target": "bbbbbbbbbbbb",
+    "state": "blocked",
+    "reason": "candidate_mismatch"
+  },
+  {
+    "event_id": "C02",
+    "instance": "C",
+    "active_writers": 2,
+    "exclusive_writer_lease": "unavailable",
+    "state": "staged"
+  },
+  {
+    "event_id": "C03",
+    "instance": "C",
+    "old_service": "healthy",
+    "pointer": "unchanged"
+  }
+]

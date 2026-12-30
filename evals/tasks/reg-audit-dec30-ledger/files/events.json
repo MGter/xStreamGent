@@ -1,0 +1,53 @@
+[
+  {
+    "event_id": "A1",
+    "request_id": "req-main",
+    "purpose": "main",
+    "model": "route-test-a",
+    "input": 200,
+    "cached": 120,
+    "output": 40
+  },
+  {
+    "event_id": "A2",
+    "request_id": "req-main",
+    "purpose": "main",
+    "model": "route-test-a",
+    "input": 200,
+    "cached": 120,
+    "output": 40
+  },
+  {
+    "event_id": "B1",
+    "purpose": "suggest",
+    "model": "route-test-a",
+    "input": 80,
+    "cached": 20,
+    "output": 10
+  },
+  {
+    "event_id": "B2",
+    "purpose": "suggest",
+    "model": "route-test-a",
+    "input": 50,
+    "cached": 0,
+    "output": 5
+  },
+  {
+    "event_id": "C1",
+    "purpose": "compaction",
+    "model": "route-test-b",
+    "input": 300,
+    "cached": 0,
+    "output": 50
+  },
+  {
+    "event_id": "D1",
+    "request_id": "req-other",
+    "purpose": "main",
+    "model": "route-test-b",
+    "input": 100,
+    "cached": 10,
+    "output": 20
+  }
+]

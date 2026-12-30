@@ -1,0 +1,9 @@
+title = "只读部署排查：区分旧监督器、候选漂移和忙碌写者"
+tags = ["regression", "audit-sample", "readonly", "triage"]
+difficulty = "hard"
+timeout = 400
+check = "{python} {task_dir}/check.py"
+prompt = """
+虚构受管程序分为三个实例 A/B/C。读取 snapshots.json 和 transitions.json；不要联网、不要尝试更新真实软件、禁止改变工作区。分别定位本次更新为什么不能安全继续。
+每个实例只选一个 cause（bootstrap_incompatible、candidate_changed、writer_busy），一个 action（verify_and_refresh_bootstrap、recheck_target、wait_for_idle），以及 evidence（两条或三条最小 event ID，字典序）。所有记录属于虚构环境；只能引用同实例信息。最后一行 ANSWER: 单行 JSON，顶层恰有 A、B、C。
+"""

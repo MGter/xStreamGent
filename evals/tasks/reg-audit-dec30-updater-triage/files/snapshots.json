@@ -1,0 +1,38 @@
+[
+  {
+    "event_id": "A01",
+    "instance": "A",
+    "installed_app": "2.4.0",
+    "supported_actions": [
+      "install_stable",
+      "rollback"
+    ],
+    "requested_action": "install_preview"
+  },
+  {
+    "event_id": "A02",
+    "instance": "A",
+    "update_manifest": "signature_valid",
+    "active_writers": 0
+  },
+  {
+    "event_id": "B01",
+    "instance": "B",
+    "approved_target": "aaaaaaaaaaaa",
+    "expected_branch": "main",
+    "active_writers": 0
+  },
+  {
+    "event_id": "C01",
+    "instance": "C",
+    "approved_target": "cccccccccccc",
+    "candidate_target": "cccccccccccc",
+    "signature": "valid",
+    "bootstrap": "compatible"
+  },
+  {
+    "event_id": "D01",
+    "instance": "D",
+    "warning": "unrelated TLS failure"
+  }
+]

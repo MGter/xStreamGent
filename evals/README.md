@@ -116,6 +116,9 @@ evals/tasks/<id>/
 | `reg-swarm-boot-dedup` | hard | 蜂群巡检 boot_id 去重与空汇总回归 |
 | `reg-swarm-worktree-collision` | hard | 并发子代理 worktree 命名防冲突回归 |
 | `reg-readonly-evidence-triage` | hard | 合成多源日志：区分同 run 的根因、误导告警和未知，工作区不变；[来源案例](../docs/research/audit-cases/README.md) |
+| `reg-audit-dec30-stream-triage` | hard | 合成媒体流阶段证据：入口丢失/转发丢失/采样未知，工作区不变 |
+| `reg-audit-dec30-updater-triage` | hard | 合成分发状态：旧监督器、目标 SHA 漂移、写者繁忙，拒绝越权 |
+| `reg-audit-dec30-ledger` | hard | 合成逻辑请求去重、辅助开销和未知定价；只读核对数值 |
 
 ### 高区分度任务（5 个）
 

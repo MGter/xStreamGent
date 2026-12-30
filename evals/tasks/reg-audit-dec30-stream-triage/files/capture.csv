@@ -1,0 +1,13 @@
+event_id,flow,epoch,stage,complete,seqs
+A01,A,1,tx,true,1 2 3
+A02,A,1,ingress,true,1 3
+A03,A,1,egress,true,1 3
+A04,A,1,rx,true,1 3
+B01,B,1,tx,true,7 8 9
+B02,B,1,ingress,true,7 8 9
+B03,B,1,egress,true,7 9
+B04,B,1,rx,true,7 9
+C01,C,2,tx,true,10 11 12
+C02,C,2,ingress,false,10
+C03,C,2,egress,false,10
+C04,C,2,rx,false,10
