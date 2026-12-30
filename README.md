@@ -6,6 +6,8 @@ xStreamGent 不是模型本身，也不是通用多租户 Agent 服务。它可�
 
 当前代码版本：**v0.35.0**。0047-RC 本机 OS 用户级 HMAC 短码、增量脱敏与严格分享合成回归已接入；在线代理仍属实验性、默认关闭，新配置保留内网 IPv4/IPv6，Project 独立开关。详见 [0047-RC 实施记录](docs/designs/privacy-rc-v2.2-implementation.md)。Web UI 首轮按 [UI 设计与交互契约](docs/architecture/web-ui-contract.md) 整治：自适应三栏宽度、移动触控与抽屉键盘隔离、设置六组及工具分区、危险操作一致确认。完整视觉门禁和报告工作区迁移仍待后续。长任务可靠性阶段 LRO-01–18 已接入本地代码，包括封存/解封存事务与分段、取消结算、更新暂存回收、调度真实状态、IPC 回执、评测续跑防混、缓存代际与可续扫描；原生平台与正式发布须独立验收。Web 更新中心增加手动检查的 Stable / Preview / Source 三渠道；完整受管启动器支持独立目录部署与启动失败恢复，旧 bootstrap 需一次性验签刷新。源码工作树不在运行期间原位修改。受管 Linux 可通过 `xsgent update` 进入同一更新中心（CLI 与 Web：共享本机鉴权、事务、监督器）；旧 bootstrap 必须经正式签名验证迁移，完整发行验收另行开展。审计导出支持分阶段、无预设整体额度、真实进度、后台重连/取消、已完成 ZIP 本机留档与手动清理；普通及归档会话的确认删除、受管安装本机代理修复已接入；0047 统一脱敏、可选 LLM 隐私代理（默认关闭）、Project 标题脱敏及 Web 工具统计已在 v0.28.2 交付。非 direct 编排仍处于候选阶段，真实模型评测未执行。下一阶段见 [0048—0051 实施路线图](docs/designs/0048-evidence-first-roadmap-PLAN.md)。
 
+**设计方向（候选）**：建设面向 LLM 特性的确定性执行内核，而非复制传统操作系统。见 [LLM 原生内核第一性设计](docs/designs/event-driven-execution-kernel-PLAN.md)、[loop 收敛](docs/designs/loop-core-consolidation-PLAN.md) 与 [Trace/预算/缓存实施计划](docs/designs/event-driven-trace-cache-implementation-PLAN.md)。实现与验收状态以 [current-status.md](docs/current-status.md) 为准。
+
 ## 快速开始
 
 需要 Python 3.12+ 和 [uv](https://docs.astral.sh/uv/)。

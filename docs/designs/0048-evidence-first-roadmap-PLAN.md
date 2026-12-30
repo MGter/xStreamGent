@@ -181,3 +181,8 @@ ACP 为 Agent 与编辑器，非 A2A；先确认用户常用编辑器及其 ACP 
 - 待作者决定：E1 主力模型/线路/真实费率/额度、试点与总预算；是否开源以及许可选择；Node 预览是否仍有实际用户；首个 MCP 服务和 ACP 编辑器；是否有真正 Windows/macOS strict 需求。没有回答不阻塞 0048 离线测试、发布代理修复和文档整理。
 
 **结论：此周期不是复刻行业最全特性，而是先让每一份复杂性付得起自己的成本。该保留的安全边界保持，存在真实需求再加外部适配。**
+
+
+### 后续深入设计（候选，非已交付）
+
+[loop 收敛实施手册](loop-core-consolidation-PLAN.md)明确 48-D / 51-C1 的渐进状态所有权与 direct 隔离；[LLM 原生内核第一性设计](event-driven-execution-kernel-PLAN.md)汇总事件、生命周期、预算/cache、Trace 观测。优先实施切片由[审定实施手册](event-driven-trace-cache-implementation-PLAN.md)统一定义：M0 基线修复 → P-TRACE-0/C0 → 冻结 E1 基线与受控 A/B → 逐机制证据裁决。该手册不更改本页预注册 E1 任务与预算授权门禁，也不将所有候选状态视为已完成。

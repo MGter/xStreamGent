@@ -6,6 +6,7 @@
 ## 架构红线与改动对应表
 - **稳定契约、内部务实演进**：遵循 `docs/architecture/kernel-contract.md`；公开工具语义、权限及持久化/事件契约保持兼容，内部普通类可重构。以明确状态归属、安全不变量和配对评测约束优化，不为形式正交引入框架。
 - **模型可见接口以 LLM 的理解与执行为出发点**：脱敏短码、工具 schema/返回、错误提示、上下文快照与协议反馈均优先使用可验证的清晰语义并保留安全语法骨架，优化 token 与工具参数复述准确率，而非按人类缩写习惯设计；隐私、安全权限、协议合法性与 Core 确定性是不可突破的前置约束。
+- **LLM 原生内核而非复制 OS**：设计须从模型的不确定性、有效上下文、缓存前缀、Token/USD 成本、远程流式 I/O 和工具副作用等真实规律推导；安全、正确性及任务通过率是硬门禁，预算与缓存是性能裁判。参见 [第一性设计](docs/designs/event-driven-execution-kernel-PLAN.md) 和 [审定实施手册](docs/designs/event-driven-trace-cache-implementation-PLAN.md)；候选设计不自动获得实施授权。
 - **分层单向依赖（L0 → L1 → L2 → L3 → L4）**：L0（`paths`/`config`/`llm` 等）不得 import L1+；`agent/`（L1）不得 import `app/`/`extensions/`/`cli`/`tui`/`web`；`app/`（L3）不得 import UI 层；`tui/` 与 `web/` 不得互相导入。
 - **UI 设计契约（必读）**：新增或修改 Web/Desktop 界面前必须阅读 [Web UI 设计与交互契约](docs/architecture/web-ui-contract.md)，先选择正确入口、容器与操作层级，复用组件/语义 token，验证桌面与移动、键盘、皮肤及异步状态；PR 按第 10 节验收，禁止新增无依据的样式和交互例外。
 - **单一数据源**：核心会话/命令/设置/权限/分支逻辑归属 L1/L3，CLI / TUI / Web / Desktop 四端不各自实现平行业务逻辑。
