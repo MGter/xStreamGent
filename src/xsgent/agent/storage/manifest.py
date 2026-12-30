@@ -105,9 +105,7 @@ class LogManifest:
     summaries: dict[str, dict[str, Any]] = field(default_factory=dict)
     updated_at: str = ""
 
-    def put_summary(
-        self, key: str, version: int, covered_bytes: int, data: dict[str, Any]
-    ) -> None:
+    def put_summary(self, key: str, version: int, covered_bytes: int, data: dict[str, Any]) -> None:
         """写入一个摘要快照；同版本旧快照覆盖更多时保留旧快照。"""
         existing = self.summaries.get(key)
         if isinstance(existing, dict):
@@ -162,9 +160,7 @@ class LogManifest:
         segments = [SegmentEntry.from_dict(item) for item in raw_segments]
         total = sum(seg.plain_bytes for seg in segments)
         if total != sealed_bytes:
-            raise ManifestError(
-                f"封存段明文总字节 {total} 与 sealed_bytes {sealed_bytes} 不一致"
-            )
+            raise ManifestError(f"封存段明文总字节 {total} 与 sealed_bytes {sealed_bytes} 不一致")
         if sealed_bytes < 0 or active_base < 0 or active_base > sealed_bytes:
             raise ManifestError("封存清单偏移越界")
         pending = data.get("pending_head_sha256", "")
@@ -239,7 +235,11 @@ def write_file_durable(path: Path, data: bytes, *, mode: int = 0o600) -> None:
     """把 bytes 原子写入 ``path``：同目录临时文件 + fsync + os.replace。"""
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        # Windows CRT text mode translates LF bytes to CRLF even in compressed
+        # segments written with os.write. These are byte-exact, hashed data.
+        fd = os.open(
+            tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), mode
+        )
         try:
             written = 0
             while written < len(data):
@@ -258,9 +258,7 @@ def save_manifest(directory: Path, session_id: str, manifest: LogManifest) -> No
     """原子提交封存清单。"""
     path = manifest_path(directory, session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(manifest.to_dict(), ensure_ascii=False, separators=(",", ":")).encode(
-        "utf-8"
-    )
+    data = json.dumps(manifest.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     write_file_durable(path, data)
 
 

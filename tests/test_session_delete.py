@@ -3,6 +3,26 @@ from pathlib import Path
 import pytest
 
 from xsgent.agent.session import SessionBusyError, SessionError, SessionStore
+from xsgent.agent.storage.manifest import write_file_durable
+
+
+def test_storage_durable_write_is_byte_exact(tmp_path: Path) -> None:
+    # Binary payload deliberately includes LF, CRLF and DOS EOF bytes; must
+    # not be translated by the Windows CRT before manifest/hash verification.
+    data = bytes(range(256)) * 5
+    target = tmp_path / "segment.bin"
+    write_file_durable(target, data)
+    assert target.read_bytes() == data
+
+
+def test_session_jsonl_append_is_byte_exact(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    session.append_message({"role": "user", "content": "line 1\nline 2"})
+    raw = store.path_for(session.id).read_bytes()
+    assert b"\r\n" not in raw
+    assert raw.endswith(b"\n")
+    assert store.load(session.id).messages[-1]["content"] == "line 1\nline 2"
 
 
 @pytest.mark.parametrize("archived", [False, True])

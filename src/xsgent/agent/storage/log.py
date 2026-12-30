@@ -325,7 +325,10 @@ class LocalSessionLog:
             if self.is_deleted(session_id):
                 raise StorageError("会话已删除，禁止追加")
             path.parent.mkdir(parents=True, exist_ok=True)  # 目录不存在就创建
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            # JSONL fingerprints/offsets use bytes, not platform text mode.
+            fd = os.open(
+                path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600
+            )
             try:
                 written = os.write(fd, data)
                 while written < len(data):  # 极少见的部分写：补完剩余字节

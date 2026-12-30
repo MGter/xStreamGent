@@ -135,6 +135,7 @@ jobs:
             tests/test_pytest_workflow_hygiene.py `
             tests/test_web_presets.py `
             tests/test_session_delete.py `
+            tests/test_session_storage_compression.py `
             tests/test_38_x1_ipc_diagnostics.py `
             tests/test_38_a1_agent_runtime_inversion.py `
             tests/test_agent_runtime.py::test_session_ipc_roundtrip `
