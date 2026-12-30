@@ -869,6 +869,7 @@ class Hub:
             "archived": session.archived,
             "title": session.title,
             "model": model_with_effort(model_display(self.settings, model_name), effort_value),
+            "modelTarget": model_name,
             "modelConfigured": is_model_configured(self.settings, model_name),
             "modelProvider": resolve_model(self.settings, model_name).provider.id,
             "vision": model_catalog.model_supports_vision(self.settings, model_name),

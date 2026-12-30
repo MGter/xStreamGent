@@ -35,6 +35,7 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run check:web
+          node --test tests/js/preview_server.integration.mjs
 
   eval-smoke:
     runs-on: ubuntu-latest

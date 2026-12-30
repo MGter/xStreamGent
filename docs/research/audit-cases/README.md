@@ -57,6 +57,9 @@
 | AC-021 P1 TUI 滚动迟到事件 | CI 首轮发现布局刷新时序不稳定；复现旧的嵌套 after-refresh 滚动回调在用户已离开底部后仍将其拖回 | `test_tui_sessions.py::test_scrolled_up_transcript_is_not_dragged_down` 等待真实状态（不放宽断言）；回调执行时检查当前视图及跟随意图，单次立即滚动，丢弃过期 FollowChanged。|
 | AC-022 P1 后台 stdout 读取与进程启动竞态 | CI 测试观察到 child.pid 已写出，但异步 stdout reader 尚未写入 deque；直接索引报错，不表示进程树未清理 | `test_swarm_background.py::test_swarm_auto_background_timeout_marks_job_and_kills_tree` 同时等待有界 PID 文件及 stdout 信号，仍断言 timed_out、退出状态和两个进程已终止；不修改真实超时或跳过测试。|
 | AC-023 P1 主链上下文与缓存标签 | 辅助标题/摘要/建议等短请求覆盖主窗口统计；缓存未上报、零命中或仅辅助命中不得证明主链前缀稳定 | `test_stats_context_window.py`、`tests/js/metrics_state.test.mjs`：主链最近正输入样本与 Web meta/metrics 一致；无主链样本回退估算，主辅请求及采样覆盖分开；真实命中、未上报、零命中、已观测变动分别显示。|
+| AC-024 P1 快捷上下文设置 | 局部画像保存被整表校验拒绝，或按显示名生成错误路由、旧会话响应落入新会话 | `test_web_settings_cas.py::test_context_only_save_preserves_other_current_settings`、真实浏览器画像用例：同一 CAS 保持其他字段、使用原始模型标识、旧响应不打开弹窗。 |
+| AC-025 P1 非流式 ASR | 连接测试误上传静音、录音异常超时上传缓存 | `test_deepseek_asr.py`：明确样本才上传，纯连接与超时无上传且并发租约释放；模拟服务，不宣称真实供应商兼容性。 |
+| AC-026 P0 独立 UI 预览访问边界 | 外部监听时无认证的 HTTP/WS 可触及文件及终端；跨站浏览器连接 | `tests/js/preview_access.test.mjs`：回环默认、非回环必须令牌、拒绝跨站 Origin、所有入口验证认证；预览不等同正式沙箱。 |
 
 ## 3. 每次遇到新案例如何沉淀
 

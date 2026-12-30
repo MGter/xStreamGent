@@ -13,9 +13,9 @@ from xsgent.app.sources import (
     DEEPSEEK_ASR_PROTOCOL,
     DOUBAO_REALTIME_PROTOCOL,
     speech_presets,
-    test_speech_source,
     validate_speech_sources,
 )
+from xsgent.app.sources import test_speech_source as probe_speech_source
 from xsgent.app.speech_transport import (
     DEEPSEEK_ASR_DEFAULT_MODEL,
     DEEPSEEK_ASR_OFFICIAL_HOST,
@@ -151,7 +151,19 @@ async def test_deepseek_asr_draft_probe_and_auth_error() -> None:
         captured["timeout"] = timeout
         return 200, json.dumps({"request_id": "req-1", "text": "", "duration_ms": 100}).encode()
 
-    result = await test_speech_source(
+    denied_connect = await probe_speech_source(
+        {
+            "protocol": DEEPSEEK_ASR_PROTOCOL,
+            "endpoint": DEEPSEEK_ASR_URL,
+            "apiKey": "example-test-key",
+        },
+        mode="connect",
+        http_post=fake_ok,
+    )
+    assert not denied_connect.ok and not denied_connect.billed
+    assert not captured
+
+    result = await probe_speech_source(
         {
             "id": "ds-1",
             "protocol": DEEPSEEK_ASR_PROTOCOL,
@@ -173,7 +185,7 @@ async def test_deepseek_asr_draft_probe_and_auth_error() -> None:
     def fake_401(url: str, *, headers: dict[str, str], body: bytes, timeout: float):
         raise SpeechHttpStatusError(401)
 
-    denied = await test_speech_source(
+    denied = await probe_speech_source(
         {
             "id": "ds-1",
             "protocol": DEEPSEEK_ASR_PROTOCOL,
@@ -239,3 +251,35 @@ async def test_deepseek_asr_bridge_buffers_wav_transcribes_and_redacts() -> None
     assert socket.sent[2]["type"] == "closed"
     assert socket.sent[2]["reason"] == "completed"
     assert secret not in json.dumps(socket.sent, ensure_ascii=False)
+
+
+async def test_deepseek_idle_timeout_does_not_upload_buffered_audio() -> None:
+    socket = _FakeWebSocket(
+        [{"type": "websocket.receive", "bytes": b"\x01\x02" * 160}]
+    )
+    uploaded = False
+
+    async def fake_post(*args: Any, **kwargs: Any):
+        nonlocal uploaded
+        uploaded = True
+        return 200, b'{"text":"unexpected"}'
+
+    registry = SpeechSessionRegistry()
+    await run_speech_bridge(
+        socket,  # type: ignore[arg-type]
+        session_id="sess-timeout",
+        recording_id="rec-timeout",
+        source_snapshot={
+            "protocol": DEEPSEEK_ASR_PROTOCOL,
+            "endpoint": DEEPSEEK_ASR_URL,
+            "model": DEEPSEEK_ASR_DEFAULT_MODEL,
+            "api_key": "example-key",
+        },
+        registry=registry,
+        limits=SpeechBridgeLimits(idle_timeout_seconds=0.01),
+        http_post=fake_post,
+    )
+    assert not uploaded
+    assert socket.sent[-1]["code"] == "RECORDING_TIMEOUT"
+    assert registry.acquire("sess-timeout", "rec-next")
+    registry.release("sess-timeout", "rec-next")

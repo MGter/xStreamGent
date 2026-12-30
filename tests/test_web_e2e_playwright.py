@@ -433,7 +433,8 @@ def test_web_e2e_permission_popover_real_state_and_stale_confirmation(
             ) == "true"
             net_switch = pop.get_by_role("switch", name="允许沙箱内联网", exact=False)
             strict_switch = pop.get_by_role("switch", name="请求严格隔离", exact=False)
-            assert net_switch.is_disabled()
+            assert pop.locator("button.perm-sub-switch").is_disabled()
+            assert pop.locator(".perm-sub-switch-wrap").get_attribute("aria-hidden") == "true"
             strict_switch.click()
             pop.locator('[role="switch"][aria-checked="true"]').filter(
                 has_text="请求严格隔离"
@@ -589,12 +590,22 @@ def test_web_e2e_preset_catalog_skin_and_avatars(tmp_path: Path, isolated_home: 
             )
             page.get_by_role("button", name="当前对话操作").click()
             page.get_by_text("设置头像与角色身份…", exact=True).click()
-            custom = dialog.get_by_role("button", name="使用预设 Local Test Test Picture")
+            custom = dialog.get_by_role("button", name="预览预设 Local Test Test Picture")
             custom.wait_for(state="visible")
             assert dialog.locator(".avatar-preset").count() == 33
+            selected = isolated_home / "avatars" / "user.png"
             custom.click()
-            dialog.get_by_text("当前使用自定义头像", exact=True).wait_for(state="visible")
-            assert (isolated_home / "avatars" / "user.png").is_file()
+            dialog.get_by_text("待保存：", exact=False).wait_for(state="visible")
+            assert not selected.exists()
+            dialog.get_by_role("button", name="取消", exact=True).click()
+            assert not selected.exists()
+            page.get_by_role("button", name="当前对话操作").click()
+            page.get_by_text("设置头像与角色身份…", exact=True).click()
+            custom.click()
+            dialog.get_by_text("待保存：", exact=False).wait_for(state="visible")
+            dialog.get_by_role("button", name="保存设定", exact=True).click()
+            dialog.wait_for(state="detached")
+            assert selected.is_file()
             assert console_errors == []
             assert page_errors == []
             context.close()
@@ -756,11 +767,16 @@ def test_web_e2e_manage_presets_import_export_delete(
             page.get_by_role("button", name="当前对话操作").click()
             page.get_by_text("设置头像与角色身份…", exact=True).click()
             avatar = page.locator(".avatar-dialog")
-            avatar.get_by_role("button", name="使用预设 My Cats joker-mask").click()
-            avatar.get_by_text("当前使用自定义头像", exact=True).wait_for(state="visible")
+            avatar.get_by_role("button", name="预览预设 My Cats joker-mask").click()
+            avatar.get_by_text("待保存：", exact=False).wait_for(state="visible")
             selected = isolated_home / "avatars/user.png"
+            assert not selected.exists()
+            avatar.get_by_role("button", name="保存设定", exact=True).click()
+            avatar.wait_for(state="detached")
             assert selected.is_file()
             avatar_bytes = selected.read_bytes()
+            page.get_by_role("button", name="当前对话操作").click()
+            page.get_by_text("设置头像与角色身份…", exact=True).click()
             avatar.get_by_role("button", name="管理预设…").click()
             page.set_viewport_size({"width": 390, "height": 844})
             assert dialog.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
@@ -773,7 +789,7 @@ def test_web_e2e_manage_presets_import_export_delete(
             group.wait_for(state="visible")
             playwright_sync.expect(refresh).to_be_enabled()
             dialog.get_by_role("button", name="关闭", exact=True).click()
-            avatar.get_by_role("button", name="使用预设 My Cats joker-mask").wait_for(
+            avatar.get_by_role("button", name="预览预设 My Cats joker-mask").wait_for(
                 state="visible"
             )
             assert console_errors == []
@@ -1008,7 +1024,7 @@ def test_web_e2e_source_cards_revision_bound_draft_tests_and_cas(
             assert speech_modes == ["sample"]
             assert not load_speech_sources_store().get("sources")
             voice.get_by_role("button", name="设为默认", exact=True).click()
-            box.get_by_label("启用实时语音听写", exact=True).check()
+            box.get_by_label("启用语音听写", exact=True).check()
             box.get_by_role("button", name="保存", exact=True).click()
             box.wait_for(state="hidden", timeout=10000)
 
@@ -1086,7 +1102,8 @@ def test_web_e2e_model_context_profiles_real_cas_and_fake_turn(
     (isolated_home / "config.toml").write_text(
         'model = "e2e-fake-model"\napi_key = "e2e-only"\n'
         'base_url = "http://127.0.0.1:1/v1"\nsuggest_next = false\n'
-        '[model_context_profiles."e2e-fake-model"]\nwindow_tokens = 64000\n',
+        '[model_context_profiles."e2e-fake-model"]\nwindow_tokens = 64000\n'
+        '[[model_picker]]\nmodel = "e2e-fake-model"\nlabel = "测试模型"\n',
         encoding="utf-8",
     )
     server = LiveWebE2EServer(
@@ -1094,6 +1111,8 @@ def test_web_e2e_model_context_profiles_real_cas_and_fake_turn(
     )
     session = server.store.create(server.root)
     session.set_title("Context profiles E2E")
+    other = server.store.create(server.root)
+    other.set_title("Context profiles other")
     server.start()
     prefs_path = isolated_home / "tui-settings.json"
     try:
@@ -1234,6 +1253,44 @@ def test_web_e2e_model_context_profiles_real_cas_and_fake_turn(
                 .window_tokens
                 == 64000
             )
+            # The composer shortcut uses the same route CAS and decimal token units.
+            page.locator("button.ctx-meter").click()
+            quick = page.get_by_role("dialog", name="调整上下文窗口长度")
+            quick.wait_for(state="visible")
+            quick.get_by_role("button", name="256K", exact=True).click()
+            quick.wait_for(state="detached")
+            assert (
+                load_tui_settings(load_settings())
+                .model_context_profiles["default/e2e-fake-model"]
+                .window_tokens
+                == 256000
+            )
+            # Hold the reply while the user navigates to a different session.
+            # The old popup must neither open nor write a profile on the new session.
+            page.evaluate(
+                """async () => {
+                    const {api} = await import('/static/js/api.js');
+                    const original = api.call.bind(api);
+                    window.releaseContextReply = null;
+                    api.call = async (op, args, opts) => {
+                        const reply = await original(op, args, opts);
+                        if (op !== 'settings.get') return reply;
+                        await new Promise(resolve => { window.releaseContextReply = resolve; });
+                        api.call = original;
+                        return reply;
+                    };
+                }"""
+            )
+            page.locator("button.ctx-meter").click()
+            page.wait_for_function("() => typeof window.releaseContextReply === 'function'")
+            page.evaluate("(sid) => location.hash = sid", other.id)
+            page.wait_for_function(
+                "(sid) => import('/static/js/api.js').then(m => m.state.meta?.id === sid)",
+                arg=other.id,
+            )
+            page.evaluate("() => window.releaseContextReply()")
+            page.wait_for_function("() => !document.querySelector('.ctx-popover')")
+            assert not quick.is_visible()
             for context in contexts:
                 context.close()
             browser.close()

@@ -150,12 +150,12 @@ class SettingsSaveRequest:
     """一次设置保存的完整输入（未传的可选字段保持原样、不写入对应文件）。"""
 
     base: Settings
-    model: str
-    base_url: str
-    proxy: str
-    judge_model: str
-    user_name: str
-    agent_name: str
+    model: str | None
+    base_url: str | None
+    proxy: str | None
+    judge_model: str | None
+    user_name: str | None
+    agent_name: str | None
     current: Settings | None = None
     api: Any = _SENTINEL
     reasoning_effort: Any = _SENTINEL
@@ -914,11 +914,11 @@ def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], Setting
 
     # ---- 阶段 1：纯内存校验（零磁盘写入） --------------------------------------
     settings = edited_settings(
-        base,
-        request.model,
-        request.base_url,
-        request.proxy,
-        request.judge_model,
+        current,
+        current.model if request.model is None else request.model,
+        current.base_url if request.base_url is None else request.base_url,
+        (current.proxy or "") if request.proxy is None else request.proxy,
+        (current.judge_model or "") if request.judge_model is None else request.judge_model,
     )
     api_key = SecretStr(request.api_key.strip()) if request.api_key.strip() else None
     api_key_name = request.api_key_name.strip()
@@ -963,8 +963,12 @@ def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], Setting
         )
         managed = provider_service.parse_providers(request.providers, existing)
 
-    user_name = normalize_display_name(request.user_name, "用户名称")
-    agent_name = normalize_display_name(request.agent_name, "助手名称")
+    user_name = normalize_display_name(
+        current.user_name if request.user_name is None else request.user_name, "用户名称"
+    )
+    agent_name = normalize_display_name(
+        current.agent_name if request.agent_name is None else request.agent_name, "助手名称"
+    )
     choices["user_name"] = user_name
     choices["agent_name"] = agent_name
 

@@ -274,7 +274,6 @@ async def _run_deepseek_asr_bridge(
 
     pcm = bytearray()
     started = time.monotonic()
-    stopped_by_client = False
     try:
         await _send_json(
             socket,
@@ -291,13 +290,13 @@ async def _run_deepseek_asr_bridge(
         while True:
             remaining = max_duration - (time.monotonic() - started)
             if remaining <= 0:
-                break
+                raise _BridgeError("RECORDING_TIMEOUT", "录音超时，未上传音频")
             try:
                 async with asyncio.timeout(min(remaining, limits.idle_timeout_seconds)):
                     msg = await socket.receive()
             except TimeoutError:
                 if pcm:
-                    break
+                    raise _BridgeError("RECORDING_TIMEOUT", "录音超时，未上传音频") from None
                 raise _BridgeError("EMPTY_RECORDING", "本次录音未收到音频") from None
             except (RuntimeError, WebSocketDisconnect, OSError) as exc:
                 raise _ClientGone from exc
@@ -340,7 +339,6 @@ async def _run_deepseek_asr_bridge(
                     limits.io_timeout_seconds,
                 )
                 return
-            stopped_by_client = True
             break
 
         if not pcm:
@@ -450,7 +448,7 @@ async def _run_deepseek_asr_bridge(
             {
                 "type": "closed",
                 "recordingId": recording_id,
-                "reason": "completed" if stopped_by_client else "timeout",
+                "reason": "completed",
                 "finalText": final_text,
             },
             limits.io_timeout_seconds,

@@ -578,14 +578,14 @@ async def _settings_save(hub: Any, req: SettingsSaveRequest) -> Any:
         "expected_revision": expected,
         "request_payload": payload,
         "operation_id": req.operation_id,
-        "model": text_arg(args, "model"),
-        "base_url": text_arg(args, "baseUrl"),
+        "model": text_arg(args, "model") if "model" in args else None,
+        "base_url": text_arg(args, "baseUrl") if "baseUrl" in args else None,
         "api_key": text_arg(args, "apiKey"),
         "api_key_name": text_arg(args, "apiKeyName"),
-        "proxy": text_arg(args, "proxy"),
-        "judge_model": text_arg(args, "judgeModel"),
-        "user_name": text_arg(args, "userName"),
-        "agent_name": text_arg(args, "agentName"),
+        "proxy": text_arg(args, "proxy") if "proxy" in args else None,
+        "judge_model": text_arg(args, "judgeModel") if "judgeModel" in args else None,
+        "user_name": text_arg(args, "userName") if "userName" in args else None,
+        "agent_name": text_arg(args, "agentName") if "agentName" in args else None,
         "suggest_next": bool(args["suggestNext"]) if "suggestNext" in args else None,
         "experts": args.get("experts"),
         "hooks": args.get("hooks"),
@@ -635,7 +635,7 @@ async def _settings_save(hub: Any, req: SettingsSaveRequest) -> Any:
         request_kwargs["worktree_post_apply_cmd"] = text_arg(args, "worktreePostApplyCmd")
     if "policyModes" in args and isinstance(args["policyModes"], dict):
         request_kwargs["policy_modes"] = args["policyModes"]
-    if not isinstance(request_kwargs["keys"], dict):
+    if "keys" in args and not isinstance(request_kwargs["keys"], dict):
         raise HubError("快捷键设置不合法")
     validated_network = None
     if "webNetwork" in args and args["webNetwork"] is not None:

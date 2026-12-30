@@ -9,14 +9,17 @@ import { promisify } from "node:util";
 import express from "express";
 import { WebSocketServer } from "ws";
 import { GoogleGenAI } from "@google/genai";
+import { createPreviewAccess } from "./preview_access.mjs";
 
 const execFileAsync = promisify(execFile);
 
 const PORT = Number(process.env.PORT || 3000);
-const HOST = process.env.HOST || "0.0.0.0";
+const HOST = process.env.HOST || "127.0.0.1";
+const PREVIEW_TOKEN = process.env.XSGENT_PREVIEW_TOKEN || "";
+const { previewOriginAllowed, previewTokenMatches, previewAuthorized } = createPreviewAccess(HOST, PREVIEW_TOKEN);
 const WORKSPACE_ROOT = path.resolve(process.env.XSGENT_ROOT || process.cwd());
 const STATIC_DIR = path.resolve(WORKSPACE_ROOT, "src/xsgent/web/static");
-const APP_VERSION = "0.24.2";
+const APP_VERSION = "0.25.0";
 const PREVIEW_LIMIT = 256 * 1024;
 
 // ---- Actions, Keymap & Slash Commands ---------------------------------------
@@ -649,15 +652,21 @@ async function transcribeDeepSeekAsr(apiKey, wavBuffer, { signal, timeoutMs = 35
       err.errorKind = "protocol";
       throw err;
     }
-    const raw = await response.text();
-    if (Buffer.byteLength(raw, "utf8") > DEEPSEEK_ASR_MAX_RESPONSE_BYTES) {
-      const err = new Error("response_too_large");
-      err.errorKind = "protocol";
-      throw err;
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.body || []) {
+      size += chunk.byteLength;
+      if (size > DEEPSEEK_ASR_MAX_RESPONSE_BYTES) {
+        controller.abort();
+        const err = new Error("response_too_large");
+        err.errorKind = "protocol";
+        throw err;
+      }
+      chunks.push(Buffer.from(chunk));
     }
     let payload;
     try {
-      payload = JSON.parse(raw);
+      payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
     } catch {
       const err = new Error("invalid_json");
       err.errorKind = "protocol";
@@ -952,7 +961,7 @@ function resolveContextWindowTokens(modelName) {
       if (Number.isInteger(w) && w >= 4096) return w;
     }
   }
-  return 128_000;
+  return Number(runtimeSettings.modelContextGlobalWindow) || 256_000;
 }
 
 function buildMeta(session) {
@@ -961,16 +970,18 @@ function buildMeta(session) {
   const resolvedTarget = resolveModelTarget(modelName);
   const effortKey = session.reasoningEffort || runtimeSettings.reasoningEffort || "auto";
   const maxCtx = resolveContextWindowTokens(modelName);
-  const usedCtx = session.usage.prompt || session.messages.reduce((sum, m) => sum + Math.ceil((m.content?.length || 0) / 4), 0);
+  const usedCtx = session.series.at(-1)?.prompt || session.messages.reduce((sum, m) => sum + Math.ceil((m.content?.length || 0) / 4), 0);
   const ratio = Math.min(1, Number((usedCtx / maxCtx).toFixed(4)));
   const lastRate = session.series.length ? session.series[session.series.length - 1].tokPerSec : null;
-  const cacheRate = session.usage.prompt > 0 ? Number((session.usage.cached / session.usage.prompt).toFixed(4)) : null;
+  // Preview requests currently estimate usage, rather than sampling provider cache usage.
+  const cacheRate = null;
 
   return {
     id: session.id,
     archived: session.archived,
     title: session.title,
     model: modelName,
+    modelTarget: modelName,
     modelConfigured: Boolean(resolvedTarget.apiKey),
     modelProvider: resolvedTarget.providerLabel,
     vision: true,
@@ -996,7 +1007,7 @@ function buildMeta(session) {
       used: usedCtx,
       max: maxCtx,
       ratio,
-      estimated: session.series.length === 0,
+      estimated: true,
       label: `${formatCount(usedCtx)}/${formatCount(maxCtx)}`,
     },
     metrics: {
@@ -1046,8 +1057,8 @@ function buildMetrics(session) {
   const sortedTtft = [...ttfts].sort((a, b) => a - b);
   const p95TtftMs = sortedTtft.length ? sortedTtft[Math.floor(sortedTtft.length * 0.95)] : null;
   const maxCtx = resolveContextWindowTokens(session.model || runtimeSettings.model);
-  const currentCtx = session.usage.prompt || session.messages.reduce((sum, m) => sum + Math.ceil((m.content?.length || 0) / 4), 0);
-  const hitRate = session.usage.prompt > 0 ? Number((session.usage.cached / session.usage.prompt).toFixed(4)) : null;
+  const currentCtx = series.at(-1)?.prompt || session.messages.reduce((sum, m) => sum + Math.ceil((m.content?.length || 0) / 4), 0);
+  const hitRate = null;
 
   return {
     usage: {
@@ -1065,7 +1076,7 @@ function buildMetrics(session) {
       uncachedTokens: Math.max(0, session.usage.prompt - session.usage.cached),
       mainCachedTokens: session.usage.cached,
       mainPromptTokens: session.usage.prompt,
-      mainObservedPromptTokens: session.usage.prompt,
+      mainObservedPromptTokens: 0,
       breakCount: 0,
       breaks: [],
     },
@@ -1937,7 +1948,7 @@ async function runChatTurn(session, text, attachments = []) {
       prompt: promptTokens,
       completion: completionTokens,
       cached: 0,
-      cacheRate: 0,
+      cacheRate: null,
       ttftMs,
       durationMs,
       tokPerSec,
@@ -2753,6 +2764,7 @@ async function handleRpc(client, op, args = {}) {
     }
 
     case "settings.save": {
+      if (args.expectedRevision !== settingsRevision) throw new Error("设置已变更，请重新加载后保存");
       if (typeof args.api === "string" && args.api.trim()) runtimeSettings.api = normalizeApiKind(args.api);
       if (typeof args.model === "string" && args.model.trim()) runtimeSettings.model = args.model.trim();
       if (typeof args.baseUrl === "string") runtimeSettings.baseUrl = args.baseUrl.trim();
@@ -2865,6 +2877,7 @@ async function handleRpc(client, op, args = {}) {
       };
 
     case "identity.save": {
+      if (args.expectedRevision !== settingsRevision) throw new Error("设置已变更，请重新加载后保存");
       if (typeof args.userName === "string" && args.userName.trim()) runtimeSettings.userName = args.userName.trim();
       if (typeof args.agentName === "string" && args.agentName.trim()) runtimeSettings.agentName = args.agentName.trim();
       if (typeof args.userProfile === "string") runtimeSettings.userProfile = args.userProfile;
@@ -2971,6 +2984,10 @@ async function handleRpc(client, op, args = {}) {
       const draft = args.draft && typeof args.draft === "object" ? args.draft : {};
       const mode = args.mode === "sample" ? "sample" : "connect";
       if (draft.protocol === "deepseek-asr") {
+        if (mode !== "sample") return {
+          ok: false, kind: "speech", mode, targetHost: DEEPSEEK_ASR_HOST,
+          billed: false, errorKind: "protocol", message: "请明确选择静音样本测试",
+        };
         const endpoint = String(draft.endpoint || "").trim() || DEEPSEEK_ASR_URL;
         if (endpoint !== DEEPSEEK_ASR_URL) {
           return {
@@ -3082,6 +3099,22 @@ async function handleRpc(client, op, args = {}) {
 // ---- Express HTTP App -------------------------------------------------------
 
 const app = express();
+app.use((req, res, next) => {
+  res.setHeader("Referrer-Policy", "no-referrer");
+  if (!previewOriginAllowed(req)) return res.status(403).send("Forbidden origin");
+  if (!previewAuthorized(req)) {
+    // Only the entry page exchanges the explicitly configured preview token for
+    // an HttpOnly same-site cookie; the redirect removes it from the URL.
+    if (req.method === "GET" && req.path === "/" && previewTokenMatches(req.query.token)) {
+      res.cookie("xsgent_preview", PREVIEW_TOKEN, {
+        httpOnly: true, sameSite: "strict", secure: req.secure || req.headers["x-forwarded-proto"] === "https",
+      });
+      return res.redirect(303, "/");
+    }
+    return res.status(401).send("Preview authentication required");
+  }
+  next();
+});
 app.use(express.json({ limit: "2mb" }));
 
 // Allow embedding inside AI Studio preview iframe while keeping basic safety headers.
@@ -3278,9 +3311,14 @@ app.get("/health", (req, res) => {
 const server = http.createServer(app);
 const wssControl = new WebSocketServer({ noServer: true });
 const wssTerminal = new WebSocketServer({ noServer: true });
-const wssSpeech = new WebSocketServer({ noServer: true });
+const wssSpeech = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
 server.on("upgrade", (request, socket, head) => {
+  if (!previewOriginAllowed(request, true) || !previewAuthorized(request)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
   const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
   if (url.pathname === "/ws") {
     wssControl.handleUpgrade(request, socket, head, (ws) => {
@@ -3346,7 +3384,7 @@ wssTerminal.on("connection", (ws, request) => {
   const proc = spawn(shellBin, ["-i"], {
     cwd,
     env: {
-      ...process.env,
+      ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "XSGENT_PREVIEW_TOKEN")),
       TERM: "xterm-256color",
       PS1: "xsgent:\\w$ ",
     },
@@ -3400,6 +3438,7 @@ wssTerminal.on("connection", (ws, request) => {
   });
 });
 
+const activePreviewSpeech = new Set();
 wssSpeech.on("connection", (ws) => {
   let state = "init";
   let recordingId = "";
@@ -3407,6 +3446,7 @@ wssSpeech.on("connection", (ws) => {
   let chunks = [];
   let totalBytes = 0;
   let uploadAbort = null;
+  let deadline = setTimeout(() => sendError("START_TIMEOUT", "录音初始化超时"), 10_000);
 
   const sendJson = (payload) => {
     if (ws.readyState === ws.OPEN) {
@@ -3414,6 +3454,9 @@ wssSpeech.on("connection", (ws) => {
     }
   };
   const sendError = (code, message) => {
+    state = "done";
+    clearTimeout(deadline);
+    uploadAbort?.abort();
     sendJson({
       type: "error",
       code,
@@ -3426,6 +3469,7 @@ wssSpeech.on("connection", (ws) => {
   const finishUpload = async () => {
     if (state !== "recording") return;
     state = "uploading";
+    clearTimeout(deadline);
     if (!totalBytes) {
       sendError("EMPTY_RECORDING", "本次录音未收到音频");
       return;
@@ -3505,7 +3549,8 @@ wssSpeech.on("connection", (ws) => {
     }
     if (state === "init") {
       recordingId = typeof msg?.recordingId === "string" ? msg.recordingId : "";
-      if (msg?.type !== "start" || !recordingId) {
+      if (msg?.type !== "start" || !/^[A-Za-z0-9_-]{1,128}$/.test(recordingId) ||
+          typeof msg.session !== "string" || !sessions.has(msg.session)) {
         sendError("INVALID_START_FRAME", "首帧必须为 start 控制消息");
         return;
       }
@@ -3514,12 +3559,19 @@ wssSpeech.on("connection", (ws) => {
         sendError("SPEECH_NOT_CONFIGURED", "尚未启用或配置默认语音来源");
         return;
       }
-      if (source.protocol !== "deepseek-asr") {
+      if (source.protocol !== "deepseek-asr" || source.endpoint !== DEEPSEEK_ASR_URL) {
         sendError("SPEECH_NOT_CONFIGURED", "当前轻量预览环境支持 DeepSeek ASR；豆包实时 WSS 请运行 xsgent web");
         return;
       }
+      if (activePreviewSpeech.size >= 8) {
+        sendError("CONCURRENT_RECORDING_LIMIT", "语音服务并发已满");
+        return;
+      }
+      activePreviewSpeech.add(ws);
       activeSource = source;
       state = "recording";
+      clearTimeout(deadline);
+      deadline = setTimeout(() => sendError("RECORDING_TIMEOUT", "录音超时，未上传音频"), DEEPSEEK_ASR_MAX_SECONDS * 1000);
       sendJson({
         type: "ready",
         recordingId,
@@ -3549,8 +3601,11 @@ wssSpeech.on("connection", (ws) => {
     sendError("INVALID_CONTROL_FRAME", "非法语音控制消息");
   });
 
+  ws.on("error", () => ws.terminate());
   ws.on("close", () => {
     state = "closed";
+    clearTimeout(deadline);
+    activePreviewSpeech.delete(ws);
     chunks = [];
     totalBytes = 0;
     uploadAbort?.abort();
@@ -3560,5 +3615,5 @@ wssSpeech.on("connection", (ws) => {
 ensureDefaultSession();
 
 server.listen(PORT, HOST, () => {
-  console.log(`xSgent Web server listening on http://${HOST}:${PORT}`);
+  console.log(`xSgent Web server listening on http://${HOST}:${server.address().port}`);
 });

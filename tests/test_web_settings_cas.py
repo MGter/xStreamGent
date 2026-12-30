@@ -206,3 +206,39 @@ def test_process_death_does_not_clear_pending_intent(tmp_path: Path):
         compute_settings_revision(tmp_path)
     target.write_text("initial")
     assert compute_settings_revision(tmp_path) == rev
+
+
+async def test_context_only_save_preserves_other_current_settings(
+    two_hubs: tuple[Hub, Hub],
+) -> None:
+    a, b = two_hubs
+    client = Client()
+    snapshot = await a.handle(client, "settings.get", {})
+    await a.handle(
+        client,
+        "settings.save",
+        dict(
+            snapshot,
+            model="current-model",
+            userName="Current User",
+            suggestNext=False,
+            orchestrationPreset="planner_executor",
+            operationId="full-before-context",
+        ),
+    )
+    fresh = await b.handle(client, "settings.get", {})
+    await b.handle(
+        client,
+        "settings.save",
+        {
+            "expectedRevision": fresh["settingsRevision"],
+            "operationId": "context-only",
+            "modelContextProfiles": {"default/current-model": {"window_tokens": 256000}},
+        },
+    )
+    after = await a.handle(client, "settings.get", {})
+    assert after["model"] == "current-model"
+    assert after["userName"] == "Current User"
+    assert after["suggestNext"] is False
+    assert after["orchestrationPreset"] == "planner_executor"
+    assert after["modelContextProfiles"]["default/current-model"]["window_tokens"] == 256000

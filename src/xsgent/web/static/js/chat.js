@@ -1856,6 +1856,10 @@ export class ChatPane {
 
   applyMeta(meta, finished) {
     const same = this.meta?.id === meta.id;
+    if ((this.meta?.modelTarget ?? this.meta?.model) !== (meta.modelTarget ?? meta.model) || meta.archived) {
+      this._closeEffortPopover?.();
+      this._closeContextPopover?.();
+    }
     this.meta = meta;
     this.refreshChat();
     if (same) this.refreshWelcome();
@@ -2879,10 +2883,16 @@ export class ChatPane {
       return;
     }
     if (this.picking || !this.session || this.meta?.archived) return;
+    const session = this.session;
+    const openSeq = this.openSeq;
+    const epoch = api.epoch;
+    const model = this.meta?.modelTarget ?? this.meta?.model;
+    const current = () => this.session === session && this.openSeq === openSeq &&
+      api.epoch === epoch && (this.meta?.modelTarget ?? this.meta?.model) === model && !this.meta?.archived && anchor?.isConnected;
     this.picking = true;
-    const rawItems = await attempt(this.call("complete", { line: "/effort " }));
+    const rawItems = await attempt(this.call("complete", { line: "/effort ", session }));
     this.picking = false;
-    if (!rawItems) return;
+    if (!rawItems || !current()) return;
     if (!rawItems.length) return toast("没有可选项");
     if (!anchor?.isConnected) return;
 
@@ -3075,16 +3085,16 @@ export class ChatPane {
 
     const commitIdx = async (idx) => {
       const target = stops[idx];
-      if (!target || busy || closed) return;
+      if (!target || busy || closed || !current()) return;
       if (idx === committedIdx && !this.meta?.effort?.override && target.key === currentKey) return;
       busy = true;
       pop.setAttribute("aria-busy", "true");
-      const ok = await attempt(this.call("input", { text: target.value }));
+      const ok = await attempt(this.call("input", { text: target.value, session }));
       busy = false;
-      if (!closed) pop.removeAttribute("aria-busy");
-      if (ok !== undefined) {
-        committedIdx = idx;
-      }
+      if (closed || !current()) return;
+      pop.removeAttribute("aria-busy");
+      if (ok !== undefined) committedIdx = idx;
+      setPreview(committedIdx, false);
     };
 
     slider.addEventListener("input", () => setPreview(Number(slider.value), true));
@@ -3115,6 +3125,10 @@ export class ChatPane {
         svg.removeEventListener("pointermove", onMove);
         svg.removeEventListener("pointerup", finish);
         svg.removeEventListener("pointercancel", finish);
+        if (up.type === "pointercancel") {
+          setPreview(committedIdx, false);
+          return;
+        }
         const idx = idxFromPointer(up);
         setPreview(idx, false);
         void commitIdx(idx);
@@ -3129,13 +3143,17 @@ export class ChatPane {
           type: "button",
           title: defaultItem.text || "恢复全局默认",
           onclick: async () => {
-            if (busy || closed) return;
+            if (busy || closed || !current()) return;
             busy = true;
             pop.setAttribute("aria-busy", "true");
-            await attempt(this.call("input", { text: defaultItem.value }));
+            const result = await attempt(this.call("input", { text: defaultItem.value, session }));
             busy = false;
-            close();
-            this.prompt.focus();
+            if (closed || !current()) return;
+            pop.removeAttribute("aria-busy");
+            if (result !== undefined) {
+              close();
+              this.prompt.focus();
+            }
           },
         }, "恢复默认")
       : null;
@@ -3217,14 +3235,22 @@ export class ChatPane {
       this._closeContextPopover();
       return;
     }
-    if (this.picking || !this.session) return;
+    if (this.picking || !this.session || this.meta?.archived) return;
+    const session = this.session;
+    const openSeq = this.openSeq;
+    const epoch = api.epoch;
+    const model = this.meta?.modelTarget ?? this.meta?.model;
+    const current = () => this.session === session && this.openSeq === openSeq &&
+      api.epoch === epoch && (this.meta?.modelTarget ?? this.meta?.model) === model && !this.meta?.archived && anchor?.isConnected;
     this.picking = true;
-    const data = await attempt(api.call("settings.get", { session: this.session }));
+    const data = await attempt(api.call("settings.get", { session }));
     this.picking = false;
-    if (!data || !anchor?.isConnected) return;
+    if (!data?.settingsRevision || !current()) return;
 
     const providers = Array.isArray(data.providers) ? data.providers : [];
-    const activeModel = String(this.meta?.model || data.model || "").split(" · ")[0].trim();
+    // The raw model route is authoritative; the display string can contain a
+    // user-defined label or an effort suffix and is not a settings key.
+    const activeModel = String(this.meta?.modelTarget || data.model || "").trim();
     const route = resolveContextProfileRoute(activeModel, providers);
     const profiles = data.modelContextProfiles && typeof data.modelContextProfiles === "object" && !Array.isArray(data.modelContextProfiles)
       ? structuredClone(data.modelContextProfiles)
@@ -3235,11 +3261,11 @@ export class ChatPane {
     let busy = false;
 
     const PRESETS = [
-      { label: "32K", tokens: 32_768 },
-      { label: "64K", tokens: 65_536 },
-      { label: "128K", tokens: 131_072 },
+      { label: "32K", tokens: 32_000 },
+      { label: "64K", tokens: 64_000 },
+      { label: "128K", tokens: 128_000 },
       { label: "200K", tokens: 200_000 },
-      { label: "256K", tokens: 262_144 },
+      { label: "256K", tokens: 256_000 },
       { label: "1M", tokens: 1_000_000 },
     ];
     const fmtTok = (n) => {
@@ -3282,7 +3308,8 @@ export class ChatPane {
     };
 
     const saveWindow = async (rawValue) => {
-      if (busy || closed) return;
+      if (busy || closed || !current()) return;
+      if (!revision) return toast("设置版本已失效，请重新打开后核对", "warning");
       if (!route) return toast("当前未选定模型，无法设置上下文窗口", "warning");
       const trimmed = String(rawValue ?? "").trim();
       const parsed = trimmed === "" ? null : parseProfileWindow(trimmed);
@@ -3298,20 +3325,24 @@ export class ChatPane {
       const nextProfiles = editContextProfile(profiles, route, nextEntry, providers);
       busy = true;
       pop.setAttribute("aria-busy", "true");
-      const operationId = `ctx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const operationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
       const reply = await attempt(api.call("settings.save", {
         modelContextProfiles: nextProfiles,
         expectedRevision: revision,
         operationId,
       }));
       busy = false;
-      if (!closed) pop.removeAttribute("aria-busy");
-      if (!reply) return;
-      if (reply.settingsRevision) revision = reply.settingsRevision;
+      if (closed || !current()) return;
+      pop.removeAttribute("aria-busy");
+      if (!reply?.settingsRevision || reply.operationId !== operationId) {
+        revision = "";
+        return toast("设置保存未确认，请重新打开核对", "warning");
+      }
+      revision = reply.settingsRevision;
       Object.keys(profiles).forEach((k) => delete profiles[k]);
       Object.assign(profiles, nextProfiles);
       currentProfile = nextEntry;
-      toast(parsed ? `上下文窗口已调整为 ${fmtTok(parsed)}（${parsed.toLocaleString()} tokens）` : "上下文窗口已恢复跟随默认");
+      toast(parsed ? `已保存配置上限 ${fmtTok(parsed)}（${parsed.toLocaleString()} tokens），实际窗口受模型能力限制` : "上下文窗口已恢复跟随默认");
       close();
     };
 
@@ -3512,6 +3543,7 @@ export class ChatPane {
       const strictRow = h("button.perm-switch-row", {
         type: "button",
         role: "switch",
+        ariaLabel: "请求严格隔离",
         ariaChecked: String(view.strict),
         disabled: busy || view.strictDisabled,
         onclick: () => runPermCommand(view.strict ? "strict-off" : "strict-on", permission, view.strict ? ["关闭严格隔离后，兼容模式不保证禁网或敏感文件读隔离。", "关闭严格隔离"] : null),
@@ -3527,6 +3559,7 @@ export class ChatPane {
       const netSwitchRow = h("button.perm-switch-row.perm-sub-switch", {
         type: "button",
         role: "switch",
+        ariaLabel: "允许沙箱内联网",
         ariaChecked: String(netAllowed),
         disabled: busy || view.networkDisabled,
         onclick: () => (netAllowed

@@ -900,6 +900,9 @@ async def test_speech_source(
         key_label = "DeepSeek API Key" if protocol == DEEPSEEK_ASR_PROTOCOL else "豆包语音 API Key"
         return fail("missing_key", f"请先填写{key_label}")
 
+    if protocol == DEEPSEEK_ASR_PROTOCOL and mode != "sample":
+        return fail("protocol", "DeepSeek ASR 不支持无音频握手，请明确选择静音样本测试")
+
     if not SPEECH_UPSTREAM_SLOTS.acquire():
         return fail("rate_limit", "语音服务并发已满，请稍后重试")
     try:
@@ -921,7 +924,10 @@ async def test_speech_source(
                 mode=mode,
                 target_host=DEEPSEEK_ASR_OFFICIAL_HOST,
                 billed=billed,
-                message="已向 DeepSeek ASR 上传 0.1 秒固定静音 WAV 并收到合法响应，不表示识别准确率",
+                message=(
+                    "已向 DeepSeek ASR 上传 0.1 秒固定静音 WAV 并收到合法响应，"
+                    "不表示识别准确率"
+                ),
             )
 
         async with asyncio.timeout(_TEST_TIMEOUT_SECONDS):
