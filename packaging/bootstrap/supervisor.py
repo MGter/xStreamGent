@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import ipaddress
 import os
 import re
 import secrets
@@ -18,6 +19,7 @@ import time
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # This script is installed in the private, fixed bootstrap directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -176,9 +178,36 @@ def verified_candidate(root: Path, tx: dict[str, Any]) -> tuple[dict, dict, Path
     return manifest, asset, old, installed
 
 
+def _local_install_proxy(value: str) -> str | None:
+    """Accept only explicit, credential-free HTTP(S) proxies on numeric loopback.
+
+    Do not resolve hostnames, forward arbitrary URL components or accept a
+    remote proxy. An invalid inherited setting is ignored, not logged.
+    """
+    if (
+        not value
+        or len(value) > 256
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+        or any(ch in value for ch in ("@", "?", "#", "%", "\\"))
+    ):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or parsed.path not in {"", "/"}:
+            return None
+        host = ipaddress.ip_address(parsed.hostname or "")
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host.is_loopback or port is None or port == 0:
+        return None
+    authority = f"[{host}]" if host.version == 6 else str(host)
+    return f"{parsed.scheme}://{authority}:{port}"
+
+
 def clean_install_env(root: Path, scratch: Path) -> dict[str, str]:
     # Use the recorded absolute uv executable; don't inherit model/API keys or workspace indexes.
-    return {
+    env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": str(scratch),
         "XDG_CACHE_HOME": str(root / "update/cache"),
@@ -189,6 +218,13 @@ def clean_install_env(root: Path, scratch: Path) -> dict[str, str]:
         "XSGENT_HOME": str(scratch / "data"),
         "LANG": "C.UTF-8",
     }
+    # Respect lowercase proxy precedence, but mirror only the one validated
+    # value to both spellings. No ALL_PROXY, NO_PROXY, credentials or TLS overrides.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY"):
+        proxy = _local_install_proxy(os.environ.get(name.lower(), os.environ.get(name, "")))
+        if proxy is not None:
+            env[name] = env[name.lower()] = proxy
+    return env
 
 
 def stage(root: Path, tx: dict[str, Any], *, fetch=download_asset) -> tuple[dict, Path]:

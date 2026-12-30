@@ -2026,7 +2026,7 @@ wheels = [
 
 [[package]]
 name = "xsgent"
-version = "0.28.2"
+version = "0.28.3"
 source = { editable = "." }
 dependencies = [
     { name = "click" },

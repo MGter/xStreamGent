@@ -62,6 +62,8 @@ systemctl --user start xsgent-web
 Web 底部或设置中的版本号 → 检查更新 → 安装更新。受管 launcher 的父进程独立于 Web 子进程，进行有签名的发布清单和包摘要校验，准备独立候选环境，等待任务/终端退出、其他受管 CLI 写者释放后切换，重新启动相同监听参数的 Web；新版本探活失败则恢复上一完整程序。旧版和新版必须声明数据向后兼容。更新过程中不切换模型、不向发布源上传会话或凭据，数据根维持原址。
 本阶段以真实本地双版本安装包、合成签名密钥和测试下载源进行端到端验证；生产公钥已注册，正式安装包以 [GitHub Releases](https://github.com/MGter/xStreamGent/releases/latest) 的已签名资产为准。支持宿主机已有 HTTPS 代理（只访问受信发布域名）；首次客户环境验收须独立完成。已有 v0.26.x managed 骨架需一次性升级 bootstrap，不可覆盖旧目录。Windows/macOS 仍手动升级。
 
+v0.28.3 起，可信更新器依赖准备允许从监督器启动环境取得无账号密码的 HTTP_PROXY/HTTPS_PROXY（明确数值回环 IP 和端口，例如 http://127.0.0.1:8080 或 http://[::1]:8080）。小写变量优先；不继承远端代理、带认证代理、ALL_PROXY/NO_PROXY、索引、TLS 覆盖及模型凭据。此能力与 Agent sandbox 网络模式完全独立。已有受管安装的固定 bootstrap 不会通过 wheel 升级自动替换，须在正式 v0.28.3 签名发布后按 [0046 维护说明](designs/0046-release-distribution-and-self-update-PLAN.md#15-v0283-受管安装代理修订) 停止服务并验签刷新 supervisor。
+
 ### Windows 桌面端（exe 安装包）
 
 在 Windows 上构建（建议使用 PowerShell 7；只有系统自带的 5.1 也能构建，脚本开头会提示升级）：

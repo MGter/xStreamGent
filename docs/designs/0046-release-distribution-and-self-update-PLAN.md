@@ -419,3 +419,81 @@ U1 可独立先上线供手动下载；U2 可先通过 CLI 在全部写者进程
 实现采用更简单的稳定 launcher → supervisor 父进程 → Web 子进程机制。systemd 仍可以管理稳定父进程，但不要求额外 user bus 或在 unit 间交接：监督器从已验证签名清单下载固定 GitHub 资产、校验大小/摘要、在最终不可移动的版本目录中安装锁定 wheel/profile，旧环境保持不变。监督器与 CLI 共用跨进程 lease 和更新事务锁，Web admission gate 跟踪 RPC、HTTP、其他 WS 流和活跃任务/终端/调度，排空后正常结束子进程；新子进程进入维护态，使用每次启动的随机标记和实际 PID/版本确认启动，再解除维护；失败切回旧版本。用户本机必须完成一次受管迁移；远端更新由安装者明确开启。
 
 阶段性验证须区分真实安装/进程/WebSocket 与合成下载传输、公钥：`scripts/managed_upgrade_smoke.py` 用两个真实本地 bundle、合成 Ed25519 密钥和受控下载路径，实际通过 Web RPC 执行升级、显式回滚、活跃受管写者阻断、模拟探活失败恢复旧 Web。生产可信签名和首个真实 Release 不因本地演练而自动成立。生产公钥占位时只读查询。目标发行记录须声明已验证的回滚兼容版本，未声明不切换。未受管/旧 supervisor 不自动接管或更新 bootstrap。旧 oneshot 原型保留为停用兼容模板，不作为新生产执行入口。
+
+## 15. v0.28.3 受管安装代理修订
+
+真实公开升级 v0.27.1 → v0.28.2 的首次测试因隔离安装环境清除了宿主代理，与 PyPI DNS 不通相遇；准备候选失败，旧版本未替换。预热官方带哈希依赖缓存后二次升级及回滚成功。因此修复可信控制面依赖准备的代理传递，不改变模型工具网络边界。
+
+- 仅从启动监督器的环境读取 HTTP_PROXY/HTTPS_PROXY 及小写等价项（小写优先），解析并规范化纯 http/https、明确数值回环 IP、有效显式端口、无 userinfo/query/fragment/复杂路径的 URL。拒绝非回环、域名（包括 localhost，使用明确 127.0.0.1 或 [::1]）、SOCKS、空/畸形端口与控制字符。
+- 不继承 ALL_PROXY/NO_PROXY、UV/PIP 自定义索引、代理认证与模型/API key、TLS 证书覆盖或用户 PATH。代理不可用时原事务失败路径照常回滚/保留旧版本，无自动联网升权、无哈希校验降级。
+- 定向测试使用真实 uv 子进程连接合成回环 CONNECT 代理（不转发外网），证实代理地址到达 UV 且无 Proxy-Authorization；安全输入矩阵、环境白名单与既有更新事务继续回归。正式 Release 仍独立签发。
+
+**已经安装 v0.27.1 / v0.28.2 的用户必须注意：** 固定 bootstrap 不在轮子版本环境中，Web 应用更新不会自动替换它。这次不引入自动 bootstrap 自更新，也不替换 trusted_keys.json、launcher 或 updater.py。正式 v0.28.3 发布后，旧安装可以先在可信网络完成已锁定依赖缓存预热，或按下面的一次性维护步骤刷新单个 supervisor.py。不要将未验签的 GitHub 源码直接覆盖生产启动器。
+
+手动维护安全步骤（仅在 v0.28.3 正式签名资产可下载后）：
+
+1. 等当前任务/终端结束、没有活跃升级，停止所有受管 xsgent 进程（使用 systemd 时 `systemctl --user stop xsgent-web`）。非 systemd 正常关闭正在运行的 Web/CLI/TUI。以下为当前用户自己的安装，不使用 sudo。
+2. 下载正式 Release 的三个文件（release-manifest.json、release-manifest.json.sig、xsgent-0.28.3.tar.gz）到私有临时目录，不执行包内脚本；以**已安装的受信任 updater.py**验签，使用已安装 trusted_keys.json；显式检查仓库 ID、版本/tag、发布序号、包大小/SHA-256，然后安全解包。以下示例假定文件已经下载到当前目录，且是默认 managed 根目录；若自定义安装，设置真实 XSGENT_MANAGED_ROOT。
+
+```bash
+ROOT="${XSGENT_MANAGED_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/xsgent}"
+"$ROOT/current/.venv/bin/python" -I - "$ROOT" "$PWD" <<'PY'
+import fcntl, json, os, pathlib, sys, tempfile
+from contextlib import ExitStack
+root, folder = map(pathlib.Path, sys.argv[1:])
+assert root.is_absolute() and root.stat().st_uid == os.getuid()
+sys.path.insert(0, str(root / "bootstrap"))
+import updater
+manifest = json.loads((folder / "release-manifest.json").read_text())
+sig = json.loads((folder / "release-manifest.json.sig").read_text())
+keys = json.loads((root / "bootstrap/trusted_keys.json").read_text())
+assert keys["repository_id"] == manifest["repository_id"] == 1511464444
+assert manifest["version"] == "0.28.3" and manifest["tag"] == "v0.28.3"
+receipt = updater.read_json_file(root / "current/install-receipt.json") or {}
+assert receipt.get("install_mode") == "managed"
+assert tuple(map(int, receipt["version"].split("."))) <= (0, 28, 3)
+high = updater.read_json_file(root / "update/high-water.json") or {}
+updater.verify_manifest_offline(manifest, sig, keys,
+    expected_repository="MGter/xStreamGent", expected_channel="stable",
+    min_release_sequence=max(int(high.get("sequence", 0)), int(receipt.get("release_sequence", 0))))
+asset, = [a for a in manifest["assets"] if a["kind"] == "linux-bundle" and a["supported"]]
+assert asset["name"] == "xsgent-0.28.3.tar.gz"
+bundle = folder / asset["name"]
+assert bundle.stat().st_size == asset["size_bytes"]
+assert updater.sha256_file(bundle) == asset["sha256"]
+with ExitStack() as stack:
+    web_lock = stack.enter_context(open(root / "update/web.lock", "a+b"))
+    fcntl.flock(web_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    stack.enter_context(updater.exclusive_updater_lock(root))
+    writer_lock = stack.enter_context(open(root / "update/writer.lock", "a+b"))
+    fcntl.flock(writer_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    tx = updater.read_json_file(root / "update/transaction.json") or {}
+    assert not tx.get("pending_action")
+    scratch = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    verified = updater.safe_extract_bundle(bundle, scratch / "unpack")
+    target = root / "bootstrap/supervisor.py"
+    assert target.is_file() and not target.is_symlink()
+    replacement = (verified / "bootstrap/supervisor.py").read_bytes()
+    if target.read_bytes() != replacement:
+        for payload, dest in [(target.read_bytes(), None), (replacement, target)]:
+            fd, path = tempfile.mkstemp(prefix="supervisor-before-" if dest is None else "supervisor-new-",
+                                        suffix=".py", dir=target.parent)
+            with os.fdopen(fd, "wb") as out:
+                out.write(payload)
+                out.flush()
+                os.fsync(out.fileno())
+            os.chmod(path, 0o700)
+            if dest is None:
+                print("保留旧监督器备份：", pathlib.Path(path).name)
+            else:
+                os.replace(path, dest)
+        fd = os.open(target.parent, os.O_DIRECTORY | os.O_RDONLY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+    print("已验签并刷新 supervisor；未修改数据、版本指针或信任公钥。")
+PY
+```
+
+3. 在启动环境中明确配置无凭据回环代理 URI，例如 `HTTPS_PROXY=http://127.0.0.1:8080`（以实际本机监听端口为准），systemd 可使用用户 service drop-in 的 Environment 项。确认代理服务已经启动；正常启动原 Web 再检查更新。若维护命令未全部成功，不启动新代码或尝试强行覆盖；旧程序和备份仍保留。已使用新版签名包全新安装者无需刷新。
+
+这是一份显式、停机、基于原信任根验证的 maintenance procedure，不是支持自动 bootstrap 替换的承诺。

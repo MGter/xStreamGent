@@ -1,8 +1,12 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[1dcca3a](https://github.com/MGter/xStreamGent/commit/1dcca3a2a79395f6bad205e34b298da222067ffa)（v0.28.1，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52705419301)）。当前代码版本为 v0.28.2（0047 展示及契约修订，官方新版本 CI 另行核验）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
+> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[7c340ce](https://github.com/MGter/xStreamGent/commit/7c340cec878dc1e4ed25587e64a3bc56604fa997)（v0.28.2，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52708120045)，[正式签名发行](https://github.com/MGter/xStreamGent/releases/tag/v0.28.2)）。当前代码版本为 v0.28.3（受管依赖安装的本机代理修复，官方新版本 CI 与签名发行另行核验）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
 
 ## 最新验证基准
+
+v0.28.2：Linux 3196 passed / 25 skipped、Windows 485 passed / 21 skipped、Chromium 22 passed、JS 96 passed，五项 CI 全绿；签名发行序号 2，实际公开 Web 升级 v0.27.1 → v0.28.2 → v0.27.1，合成会话、配置及登录保留。云环境直连 PyPI DNS 失败时安全中止，预热带哈希依赖缓存后成功。
+
+[0048—0051 PLAN](designs/0048-evidence-first-roadmap-PLAN.md) 为下一阶段执行索引，真实模型 E1 优先、记忆/网络/生态适配有准入条件；计划不是已交付功能。
 
 [9e495fd / GitHub Actions 52541278236](https://github.com/MGter/xStreamGent/actions/runs/52541278236) 五项全绿：Linux 3000 passed / 25 skipped（4 collection warnings），Windows 440 passed / 17 skipped，Linux 原生严格 bwrap 1 passed，真实 Chromium 18 passed；Ruff、Pyright（0 errors）、JS 单测、局部 checkJs、协议生成及 eval fake/dry-run 均通过。实际 wheel 安装态验证见 41-E/F 记录。**不代表真实模型评测或 Windows Desktop 实机安装已完成。**
 
@@ -180,3 +184,7 @@ token 与 comic 迁移、41-D/E/F 导入导出删除、分发与安全事务仍�
 - 普通 Markdown 代码块及后续正文与最终历史使用同一展示还原规则；显式结构化输出、以 JSON 对象/数组或 JSON/JSONC fence 开头的保守兼容路径仍保持原文语法。不可逆占位符与预览白名单有跨语言契约守卫。
 - 普通 run_command 支持 command 与 argv 严格二选一。启用代理后，含别名的静态命令可编译为 argv；未验证断网时只自动恢复经可信本地程序和路径验证的受支持命令，其他调用拒绝。未验证 Windows 复杂 shell、远端和插件目的地不得自动恢复。隐私代理不是通用外发防火墙。
 - 无原文映射公开，工具面板提供近期安全统计；自动 hooks 在启用模式下不运行。非文本未覆盖输入拒绝，真实付费模型评测、原生平台复杂脚本及长期统计仍需独立验收。详见 [0047 设计](designs/0047-unified-redaction-engine-and-llm-privacy-proxy-PLAN.md)。
+
+### v0.28.3 受管安装代理修订
+
+- 启动监督器的依赖准备进程仅继承已验证的无凭据数值回环 HTTP(S) 代理 URL，保持环境白名单和哈希锁定；其他代理、索引、认证字段、TLS 覆盖仍不继承。非受管/模型工具的网络策略不改变。已有 managed 安装的固定 bootstrap 不随 wheel 自动升级；参见 [0046 维护说明](designs/0046-release-distribution-and-self-update-PLAN.md#15-v0283-受管安装代理修订)。
