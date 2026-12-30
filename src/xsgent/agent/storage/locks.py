@@ -1,4 +1,4 @@
-"""会话日志读写锁：追加取共享锁，封存取独占锁；跨进程、跨平台。"""
+"""会话日志读写锁：POSIX 追加取共享锁，Windows 追加与封存取独占锁。"""
 
 from __future__ import annotations
 

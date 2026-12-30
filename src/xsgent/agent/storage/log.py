@@ -319,7 +319,12 @@ class LocalSessionLog:
         path = self.active_path(session_id)
         data = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
         st_after: os.stat_result | None = None
-        with hold_io_lock(self._io_lock_path(session_id), exclusive=False, blocking=True) as locked:
+        # Windows CRT O_APPEND may seek then write on separate handles. Serialize
+        # Windows appenders so they cannot overwrite one another's events. POSIX
+        # keeps the existing O_APPEND shared-lock behavior.
+        with hold_io_lock(
+            self._io_lock_path(session_id), exclusive=os.name == "nt", blocking=True
+        ) as locked:
             if not locked:
                 raise StorageError("无法获取会话日志写锁")
             if self.is_deleted(session_id):

@@ -22,7 +22,7 @@ def test_session_jsonl_append_is_byte_exact(tmp_path: Path) -> None:
     raw = store.path_for(session.id).read_bytes()
     assert b"\r\n" not in raw
     assert raw.endswith(b"\n")
-    assert store.load(session.id).messages[-1]["content"] == "line 1\nline 2"
+    assert store.load(session.id).messages[-1].get("content") == "line 1\nline 2"
 
 
 @pytest.mark.parametrize("archived", [False, True])
