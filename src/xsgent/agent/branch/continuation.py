@@ -75,6 +75,7 @@ class Continuation(BaseModel):
     messages: list[InboxEnvelope]
     goal: str
     external_tokens: int = Field(ge=0)
+    token_usage_unknown: bool = False
     budget: int | None = Field(default=None, ge=1)
     workers: int = Field(ge=1)
     mode_default_context: ContextMode | None = None

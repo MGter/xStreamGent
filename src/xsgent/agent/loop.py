@@ -465,6 +465,7 @@ def _session_has_branch_recovery_state(
         state.session_id != session.id
         or bool(state.branches or state.signals or state.messages)
         or state.external_tokens > 0
+        or state.token_usage_unknown
         or state.budget is not None
         or state.mode_default_context is not None
         or expected_workers is None

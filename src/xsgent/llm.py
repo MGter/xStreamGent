@@ -857,9 +857,22 @@ class BudgetLimitError(LLMError):
     error_code = "BUDGET_EXCEEDED"
 
 
+@dataclass(frozen=True)
+class SpendReservation:
+    """An opaque, single-use quote for a verified worst-case request cost."""
+
+    reservation_id: str
+    upper_cost_usd: float
+    price: ModelPrice
+
+
 @dataclass
 class SpendBudget:
-    """同一委派树共享的事后美元熔断账本；串行准入避免并发超额承诺。"""
+    """单账本：默认串行事后熔断；可信上界的预留/对账原语仅供受控调用方接入。
+
+    这里不把字符估算或默认输出 token 数当作硬上界。所有预留、发送标志及结算
+    属于同一事件循环；未证明路线/逐次价格/输出上限前，正常 LLM 请求保持串行。
+    """
 
     limit: float
     cost_of: Callable[[TokenUsage, ModelPrice], float]
@@ -867,6 +880,99 @@ class SpendBudget:
     spent: float = 0.0
     unknown: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _outstanding: dict[str, tuple[SpendReservation, bool]] = field(
+        default_factory=dict, init=False, repr=False,
+    )
+    _changed: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+
+    @property
+    def reserved(self) -> float:
+        return sum(quote.upper_cost_usd for quote, _sent in self._outstanding.values())
+
+    def _wake_waiters(self) -> None:
+        # Rotate the event synchronously: no notification tasks or lost wake-up
+        # when a reconcile/finalizer runs while another task is waiting.
+        wake, self._changed = self._changed, asyncio.Event()
+        wake.set()
+
+    @contextlib.asynccontextmanager
+    async def serial_admission(self) -> AsyncIterator[None]:
+        """Unknown upper bound: preserve serialization even with future reserved calls."""
+        while True:
+            async with self.lock:
+                self.ensure_available()
+                if not self._outstanding:
+                    yield
+                    return
+                changed = self._changed
+            await changed.wait()
+
+    @contextlib.asynccontextmanager
+    async def verified_reservation(
+        self, *, upper_cost_usd: float, price: ModelPrice
+    ) -> AsyncIterator[SpendReservation]:
+        """Only for an internally verified bound covering all physical attempts.
+
+        Call mark_sent() immediately at the actual send boundary; settle() with
+        complete usage after the request. Leaving without settlement releases
+        the reservation, and a possibly sent request marks usage unknown.
+        A caller cannot infer such a bound from an estimated tokenizer count.
+        """
+        if not math.isfinite(upper_cost_usd) or upper_cost_usd < 0:
+            raise ValueError("费用预留必须为有限非负的已验证上限")
+        self.price_for(price.model, price)
+        while True:
+            async with self.lock:
+                self.ensure_available()
+                if self.spent + upper_cost_usd > self.limit:
+                    raise BudgetLimitError(self.message())
+                if self.spent + self.reserved + upper_cost_usd <= self.limit:
+                    quote = SpendReservation(uuid.uuid4().hex, upper_cost_usd, price)
+                    self._outstanding[quote.reservation_id] = (quote, False)
+                    break
+                changed = self._changed
+            await changed.wait()
+        try:
+            yield quote
+        finally:
+            self.settle(quote, usage=None)
+
+    def mark_sent(self, quote: SpendReservation) -> None:
+        """Recheck before a physical send; unknown/overcommitted budgets fail closed."""
+        current = self._outstanding.get(quote.reservation_id)
+        if current is None or current[0] is not quote or current[1]:
+            raise ValueError("费用预留不存在、已发出或已结算")
+        self.ensure_available()
+        if self.spent + self.reserved > self.limit:
+            raise BudgetLimitError(self.message())
+        self._outstanding[quote.reservation_id] = (quote, True)
+
+    def settle(self, quote: SpendReservation, *, usage: TokenUsage | None) -> bool:
+        """Idempotent settlement; a missing pre-send usage is not a billable unknown."""
+        current = self._outstanding.get(quote.reservation_id)
+        if current is None or current[0] is not quote:
+            return False
+        _, sent = current
+        if not sent and usage is not None:
+            raise ValueError("未发送请求不得提交真实计量")
+        del self._outstanding[quote.reservation_id]
+        try:
+            if sent:
+                pre = self.spent
+                if usage is not None and (
+                    min(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens,
+                        usage.cached_tokens, usage.reasoning_tokens) < 0
+                    or usage.cached_tokens > usage.prompt_tokens
+                ):
+                    usage = None
+                self.charge(usage, quote.price)
+                # Still account the actual bill when a supposed bound fails.
+                # Block new sends rather than claiming the reservation was sufficient.
+                if self.spent - pre > quote.upper_cost_usd + 1e-12:
+                    self.unknown = True
+        finally:
+            self._wake_waiters()
+        return True
 
     def price_for(self, model: str | None, candidate: ModelPrice | None) -> ModelPrice:
         price = candidate
@@ -889,6 +995,7 @@ class SpendBudget:
             )
         ):
             self.unknown = True
+            self._wake_waiters()
             raise BudgetLimitError(f"模型 {model or '未知'} 缺少有效 USD 价格，停止预算受控请求")
         return price
 
@@ -899,8 +1006,17 @@ class SpendBudget:
     def charge(self, usage: TokenUsage | None, price: ModelPrice) -> None:
         if usage is None:
             self.unknown = True
-        else:
-            self.spent += self.cost_of(usage, price)
+            self._wake_waiters()
+            return
+        try:
+            cost = self.cost_of(usage, price)
+            if not math.isfinite(cost) or cost < 0:
+                raise BudgetLimitError("模型费用无法可信结算")
+            self.spent += cost
+        except Exception:
+            self.unknown = True
+            self._wake_waiters()
+            raise
 
     def message(self) -> str:
         return f"本次运行费用熔断阈值 ${self.limit:.4f}（已知费用 ${self.spent:.4f}）" + (
@@ -1540,8 +1656,7 @@ class LLM:
             options = replace(options, preserve_model_text=True)
         budget = ACTIVE_SPEND_BUDGET.get()
         if budget is not None:
-            async with budget.lock:
-                budget.ensure_available()
+            async with budget.serial_admission():
                 price = budget.price_for(
                     self.model_name, find_model_price(options.settings, self.model_name)
                 )
@@ -1571,7 +1686,7 @@ class LLM:
                 finally:
                     if not completed:
                         # 失败或取消可能已产生服务端费用但没有 usage，不继续假装余额精确。
-                        budget.unknown = True
+                        budget.charge(None, price)
             return
         async with contextlib.aclosing(
             self._stream_turn_with_guard(

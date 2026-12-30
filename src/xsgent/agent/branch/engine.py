@@ -20,7 +20,7 @@ import os
 import secrets
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -551,6 +551,14 @@ class BranchHandle:
 # ---- BranchEngine（单一真相源运行时） ----------------------------------------------
 
 
+@dataclass(frozen=True)
+class BranchTokenReservation:
+    """Unique reservation for an externally accounted, verified request bound."""
+
+    reservation_id: str
+    upper_tokens: int
+
+
 class BranchEngine:
     """统一分支协作引擎：承载一次性委派、长线分支、DAG 依赖、验收闭环与信箱热注入。"""
 
@@ -601,6 +609,8 @@ class BranchEngine:
         self._root = bindings.root
         self.budget_exceeded = False
         self._external_tokens = 0
+        self._token_usage_unknown = False
+        self._token_reservations: dict[str, tuple[BranchTokenReservation, bool]] = {}
         self._closing = False
         self._closed = False
 
@@ -715,14 +725,85 @@ class BranchEngine:
         if tokens > 0:
             self._external_tokens += tokens
 
+    @property
+    def reserved_tokens(self) -> int:
+        return sum(ticket.upper_tokens for ticket, _sent in self._token_reservations.values())
+
+    @property
+    def token_usage_unknown(self) -> bool:
+        return self._token_usage_unknown
+
+    @contextlib.contextmanager
+    def verified_token_reservation(self, upper_tokens: int) -> Iterator[BranchTokenReservation]:
+        """Candidate for external (router) calls only with a verified all-attempt bound.
+
+        No estimated chars/token or arbitrary output allowance is a verified bound.
+        Callers must not separately add_external_tokens() for the same usage.
+        The existing live router/worker paths remain unchanged until C0 proves
+        all attempts and budgets can be reconciled without duplication.
+        """
+        if isinstance(upper_tokens, bool) or not isinstance(upper_tokens, int) or upper_tokens < 0:
+            raise ValueError("Token 预留必须为已验证的非负整数上限")
+        if self._token_usage_unknown or (
+            self.token_budget is not None
+            and self.total_tokens_used() + self.reserved_tokens + upper_tokens > self.token_budget
+        ):
+            raise BranchControlError(BRANCH_BUDGET_EXCEEDED, "Token 预算不足或使用量未知")
+        ticket = BranchTokenReservation(secrets.token_hex(16), upper_tokens)
+        self._token_reservations[ticket.reservation_id] = (ticket, False)
+        try:
+            yield ticket
+        finally:
+            self.reconcile_token_reservation(ticket, actual_tokens=None)
+
+    def mark_token_reservation_sent(self, ticket: BranchTokenReservation) -> None:
+        current = self._token_reservations.get(ticket.reservation_id)
+        if current is None or current[0] is not ticket or current[1]:
+            raise ValueError("Token 预留不存在、已发送或已结算")
+        if self._token_usage_unknown or (
+            self.token_budget is not None
+            and self.total_tokens_used() + self.reserved_tokens > self.token_budget
+        ):
+            raise BranchControlError(BRANCH_BUDGET_EXCEEDED, "Token 预算不足或使用量未知")
+        self._token_reservations[ticket.reservation_id] = (ticket, True)
+        # A possibly sent request survives a crash as unknown, never zero.
+        # If a durable snapshot is expected but the write fails, do not send.
+        if self.snapshot_dir is not None and not self.save_state():
+            self._token_reservations[ticket.reservation_id] = (ticket, False)
+            raise BranchControlError(BRANCH_BUDGET_EXCEEDED, "无法持久化在途 Token 预留，未发送")
+
+    def reconcile_token_reservation(
+        self, ticket: BranchTokenReservation, *, actual_tokens: int | None
+    ) -> bool:
+        current = self._token_reservations.get(ticket.reservation_id)
+        if current is None or current[0] is not ticket:
+            return False
+        _, sent = current
+        if not sent and actual_tokens is not None:
+            raise ValueError("未发送请求不得提交真实 Token 使用量")
+        del self._token_reservations[ticket.reservation_id]
+        if sent:
+            if (
+                actual_tokens is None or isinstance(actual_tokens, bool)
+                or not isinstance(actual_tokens, int) or actual_tokens < 0
+            ):
+                self._token_usage_unknown = True
+            else:
+                self.add_external_tokens(actual_tokens)
+                if actual_tokens > ticket.upper_tokens:
+                    self._token_usage_unknown = True
+            # If this fails, the pre-send unknown flag remains durable.
+            self.save_state()
+        return True
+
     def _state_path(self) -> Path | None:
         return self.snapshot_dir / "state.json" if self.snapshot_dir is not None else None
 
-    def save_state(self) -> None:
+    def save_state(self) -> bool:
         """原子保存可跨回合恢复的分支状态；渲染与旧 Agent 绑定不落盘。"""
         path = self._state_path()
         if path is None or self._closed:
-            return
+            return False
         from xsgent.agent.branch.continuation import Continuation, SavedBranch
 
         try:
@@ -733,6 +814,9 @@ class BranchEngine:
                 messages=list(self.trunk_inbox),
                 goal=self.trunk_goal,
                 external_tokens=self._external_tokens,
+                token_usage_unknown=self._token_usage_unknown or any(
+                    sent for _ticket, sent in self._token_reservations.values()
+                ),
                 budget=self.token_budget,
                 workers=self.max_active_branches,
                 mode_default_context=self.mode_default_context,
@@ -741,9 +825,12 @@ class BranchEngine:
             path.parent.mkdir(parents=True, exist_ok=True)
             from xsgent.agent.worktrees import atomic_write_json
 
-            atomic_write_json(path, state.model_dump(mode="json"))
+            # Ordinary existing snapshots remain byte-schema compatible.
+            exclude = None if state.token_usage_unknown else {"token_usage_unknown"}
+            atomic_write_json(path, state.model_dump(mode="json", exclude=exclude))
+            return True
         except (OSError, ValueError, TypeError):
-            return
+            return False
 
     def restore_state(self) -> bool:
         """从本会话快照恢复分支身份、上下文和验收关系；执行器由新 Agent 重新绑定。"""
@@ -760,6 +847,7 @@ class BranchEngine:
             return False
         self.trunk_goal = state.goal
         self._external_tokens = state.external_tokens
+        self._token_usage_unknown = state.token_usage_unknown
         self.token_budget = state.budget
         self.max_active_branches = state.workers
         self.mode_default_context = state.mode_default_context
@@ -861,6 +949,9 @@ class BranchEngine:
 
     def resume_after_restore(self) -> None:
         """自动续跑上次回合中断的活跃分支；用户显式暂停的分支保留 paused。"""
+        if self._token_usage_unknown and self.token_budget is not None:
+            self._check_budget()
+            return
         changed = False
         for handle in self._handles.values():
             snap = handle.snapshot
@@ -1203,16 +1294,20 @@ class BranchEngine:
         if self.token_budget is None:
             return False
         used = self.total_tokens_used()
-        if used < self.token_budget:
+        if used < self.token_budget and not self._token_usage_unknown:
             self.budget_exceeded = False
             return False
         if self.budget_exceeded:
             return True
         self.budget_exceeded = True
-        payload = {"budget": self.token_budget, "used": used}
+        payload: dict[str, Any] = {"budget": self.token_budget, "used": used}
+        if self._token_usage_unknown:
+            payload["usage_unknown"] = True
         self.graph.append("branch/budget_exceeded", **payload)
         self._emit_telemetry("branch/budget_exceeded", payload)
         self._on_notice(
+            "分支 Token 使用量未知，停止派发新分支，需核对账目。"
+            if self._token_usage_unknown else
             f"分支全局 token 预算已用尽（{used}/{self.token_budget}），停止派发新分支。"
         )
         return True
@@ -1221,6 +1316,8 @@ class BranchEngine:
         if self._check_budget():
             raise BranchControlError(
                 BRANCH_BUDGET_EXCEEDED,
+                "会话全局 Token 使用量未知"
+                if self._token_usage_unknown else
                 f"达到会话全局 token_budget 上限（{self.total_tokens_used()}/{self.token_budget}）",
                 next_action="停止派发新分支，基于现有结果收敛总结",
                 data={"used": self.total_tokens_used(), "budget": self.token_budget},

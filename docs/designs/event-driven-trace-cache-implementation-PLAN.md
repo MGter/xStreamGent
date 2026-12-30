@@ -210,9 +210,9 @@ uv run pytest -q \
 参考研究已核对原始摘要可访问：[The Physical Cost of Context](https://arxiv.org/abs/2610.34763)、[Residency Is Not Enough](https://arxiv.org/abs/2612.11419)。前者说明短 prompt 可能因破坏可复用前缀反而增加资源消耗，后者区分历史改写与缓存驱逐；论文报告并不等同于本仓实测收益。行业已有 [OpenHands metrics](https://docs.openhands.dev/sdk/guides/metrics)、[OpenAI Agents tracing](https://developers.openai.com/api/docs/guides/agents-api/tracing)、[LangSmith Engine](https://docs.langchain.com/langsmith/engine) 等可借鉴能力。本项目不声称首创，优先保证本地可复核、低侵入、与任务成功质量关联。
 
 
-### 并发预算 Reserve/Reconcile 候选 09（暂缓合并）
+### 并发预算 Reserve/Reconcile 候选 09（受限原语已实现 / 真实并发接线冻结）
 
-2026-12-31 收到的 09 补丁提出在途费用/Token 预留、释放及真实对账。方向符合 LLM 资源管理，但该实现**不进入 v0.36.0**：
+2026-12-31 收到的 09 补丁提出在途费用/Token 预留、释放及真实对账。方向符合 LLM 资源管理，但原始实现未合入；v0.36.1 仅采用以下安全收敛，保留当前实际消费的串行护栏：
 
 - 它以字符数/3 和固定 1024 输出 Token（测试设置 100）估算“最坏上限”，未绑定实际 provider 请求的输出 cap、重试/回退物理 attempt、缓存写计价和实际路由。隔离 fake 流实测：四个请求同时通过 $0.001 预算，真实合成对账 $0.0044，峰值并发 4，reserved 归零并不代表预算安全。无真实模型/真实费用发生。
 - 现有串行准入本身是事后熔断而非绝对账单上限（第一请求可能超出阈值）；在缺可信上限时必须保留串行护栏，不能把单请求的潜在超额扩大为多请求超额。
@@ -220,3 +220,5 @@ uv run pytest -q \
 - 同一 LLM 客户端复用时存在 last_attempts/last_request_id、协议缓存/隐私绑定共享的可变字段，解除串行前须先验证实际每请求隔离。一次请求未知后，不得让已经预留但尚未发包的其他请求绕过 fail-closed 检查。
 
 解锁前置：1B 的可信物理 attempt 计价账本、实际可证明的 provider/路由输出限制、有限重试预算、唯一 reservation ID 的幂等结算、取消前/后发包区别、同客户端并发隔离、跨分支预算所有权，且保持无可信估计时的旧串行退路；所有真实支出先入账再决定是否发下一个请求。验证四请求同时超预算负例（已扩充现有 `test_budget_is_shared_between_real_model_clients`）、工厂失败释放、重复/迟到 reconcile、未发包取消不产生未知费用、有发包无 usage 立即关闭后续授权，并在合成测试和真实 E1 授权下分别评测。不能仅凭请求并发时长或 reserved=0 宣称安全。
+
+**v0.36.1 执行记录：** 已补可信上界的费用 reservation/mark_sent/settle、唯一身份与取消安全释放，等待事件同步唤醒，真实不明使用量 fail-closed，旧串行 admission 与预留不可互相越过。Token 外部请求同样支持独立预留与对账；有活跃发送的持久状态先写未知标记，写失败禁止发送，崩溃恢复时不能自动认为消费为零。没有在正常模型请求或 SignalRouter 的候选估算路径启用这套并发能力；不改变默认预算行为。通过合成与既有预算/分支/提问专项 131 通过、终版预留与现有四路串行回归 14/14、修改范围 Pyright 零错误。真实接线仍依上面 C0 门禁，缺乏可信上界时不得靠任意 tokenizer 估算启用。
