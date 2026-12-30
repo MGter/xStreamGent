@@ -627,7 +627,12 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             selection.text_session_ids = None
             selection.include_sections = None
             cfg = await asyncio.to_thread(load_redact_rules_config)
-            result = await asyncio.to_thread(preview_export_selection, hub.store, selection)
+            result = await asyncio.to_thread(
+                preview_export_selection,
+                hub.store,
+                selection,
+                truncate_discovery=True,
+            )
             if (await asyncio.to_thread(load_redact_rules_config)).revision != cfg.revision:
                 return _stale()
             now = time.monotonic()

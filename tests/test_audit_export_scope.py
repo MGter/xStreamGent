@@ -401,3 +401,145 @@ def test_scoped_export_include_sections_filters_summary_files(tmp_path: Path) ->
             store,
             ExportSelection(session_ids=[sess.id], include_sections=("unknown",)),
         )
+
+
+def test_preview_skips_oversized_or_corrupt_sessions_and_explicit_still_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xsgent.app.audit import scoped_export
+
+    store = SessionStore(tmp_path / "sessions")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    at = datetime(2026, 12, 30, 10, 0, 0, tzinfo=UTC)
+
+    good_sid = _seed_session(store, ws, title="Good Session", ts_utc=at, user_text="ok")
+    oversized_sid = _seed_session(
+        store, ws, title="Oversized Line", ts_utc=at, user_text="x" * 2048
+    )
+    broken_sid = _seed_session(store, ws, title="Broken Tail", ts_utc=at, user_text="ok")
+    with store.path_for(broken_sid).open("ab") as fh:
+        fh.write(b'{"type": "message", "truncated": true')  # incomplete tail line
+
+    # Subagent session with a giant line must be pruned via meta peek before snapshot read.
+    sub = store.create(ws, parent_id=good_sid)
+    with store.path_for(sub.id).open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "type": "message",
+                    "at": at.isoformat(),
+                    "message": {"role": "user", "content": "y" * 2048},
+                }
+            )
+            + "\n"
+        )
+    store.invalidate_cache(sub.id)
+
+    monkeypatch.setattr(scoped_export, "MAX_SESSION_LINE_BYTES", 1024)
+
+    preview = preview_export_selection(
+        store,
+        ExportSelection(time_from="2026-12-30", time_to="2026-12-30", timezone_name="UTC"),
+    )
+    assert [c.session_id for c in preview.sessions] == [good_sid]
+    assert preview.skipped_count == 2
+    assert preview.truncated is False
+
+    # Explicit selection of bad/oversized sessions still fails closed.
+    with pytest.raises(ExportLimitError) as exc_info:
+        preview_export_selection(store, ExportSelection(session_ids=[oversized_sid]))
+    assert exc_info.value.code == "SESSION_LINE_TOO_LARGE"
+    with pytest.raises(ExportSelectionError):
+        preview_export_selection(store, ExportSelection(session_ids=[broken_sid]))
+
+
+def test_preview_truncate_discovery_and_mtime_prune_and_multi_megabyte_line(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    store = SessionStore(tmp_path / "sessions")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # Old session whose mtime is 5 days before the query window and has broken tail:
+    # mtime pre-filter should skip it without even reading or incrementing skipped_count.
+    old_sid = _seed_session(
+        store,
+        ws,
+        title="Very Old",
+        ts_utc=datetime(2026, 12, 20, 10, 0, 0, tzinfo=UTC),
+        user_text="old",
+    )
+    old_path = store.path_for(old_sid)
+    with old_path.open("ab") as fh:
+        fh.write(b"{broken-old-tail")
+    old_ts = datetime(2026, 12, 20, 10, 0, 0, tzinfo=UTC).timestamp()
+    os.utime(old_path, (old_ts, old_ts))
+
+    # Session with a 2.5 MiB message line (above old 2 MiB limit, within 8 MiB cap).
+    at = datetime(2026, 12, 30, 11, 0, 0, tzinfo=UTC)
+    big_sid = _seed_session(
+        store,
+        ws,
+        title="Big Message Line",
+        ts_utc=at,
+        user_text="A" * (2_500_000),
+    )
+    s2 = _seed_session(store, ws, title="Recent 2", ts_utc=at, user_text="hello 2")
+    s3 = _seed_session(store, ws, title="Recent 3", ts_utc=at, user_text="hello 3")
+
+    preview_all = preview_export_selection(
+        store,
+        ExportSelection(time_from="2026-12-30", time_to="2026-12-30", timezone_name="UTC"),
+    )
+    assert {c.session_id for c in preview_all.sessions} == {big_sid, s2, s3}
+    assert preview_all.skipped_count == 0
+
+    # Exporting the 2.5 MiB line session safely omits oversized message content in full_text mode.
+    zip_out = tmp_path / "big.zip"
+    build_scoped_export_bundle(
+        store,
+        ExportSelection(
+            session_ids=[big_sid],
+            content_mode="full_text",
+            text_session_ids=[big_sid],
+        ),
+        out_path=zip_out,
+        rules_config=RedactRulesConfig(),
+    )
+    with zipfile.ZipFile(zip_out) as zf:
+        transcript = next(
+            zf.read(name).decode("utf-8")
+            for name in zf.namelist()
+            if name.endswith("transcript.md")
+        )
+        assert "[结构化或超长内容已省略]" in transcript
+
+    # truncate_discovery caps preview cleanly instead of failing with MAX_SESSIONS_EXCEEDED.
+    truncated = preview_export_selection(
+        store,
+        ExportSelection(
+            time_from="2026-12-30",
+            time_to="2026-12-30",
+            timezone_name="UTC",
+            max_sessions=2,
+        ),
+        truncate_discovery=True,
+    )
+    assert len(truncated.sessions) == 2
+    assert truncated.truncated is True
+
+    with pytest.raises(ExportLimitError) as exc_info:
+        preview_export_selection(
+            store,
+            ExportSelection(
+                time_from="2026-12-30",
+                time_to="2026-12-30",
+                timezone_name="UTC",
+                max_sessions=2,
+            ),
+            truncate_discovery=False,
+        )
+    assert exc_info.value.code == "MAX_SESSIONS_EXCEEDED"

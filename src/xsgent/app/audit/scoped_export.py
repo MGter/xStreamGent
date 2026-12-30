@@ -52,8 +52,20 @@ VALID_EXPORT_SECTIONS: tuple[str, ...] = ("model", "harness", "user", "rsi")
 
 MAX_EXPORT_SESSIONS = 200
 MAX_READ_BYTES = 200 * 1024 * 1024  # 200 MiB
+MAX_SESSION_READ_BYTES = 32 * 1024 * 1024  # 32 MiB 单会话逻辑上限
+MAX_SESSION_LINE_BYTES = 8 * 1024 * 1024  # 8 MiB 单行事件上限
 MAX_ZIP_BYTES = 64 * 1024 * 1024  # 64 MiB
 DEFAULT_DEADLINE_SECONDS = 60.0
+
+_PREVIEW_MTIME_SKEW_SECONDS = 86_400.0
+_SINGLE_SESSION_SKIP_CODES = frozenset(
+    {
+        "SESSION_TOO_LARGE",
+        "SESSION_LINE_TOO_LARGE",
+        "SESSION_EVENTS_EXCEEDED",
+        "SESSION_DEPTH_EXCEEDED",
+    }
+)
 
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -145,6 +157,8 @@ class ExportPreviewResult:
     by_workspace: dict[str, int]
     by_model: dict[str, int]
     selection_fingerprint: str
+    skipped_count: int = 0
+    truncated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -154,6 +168,8 @@ class ExportPreviewResult:
                 "timezone": self.timezone,
             },
             "total_matched": self.total_matched,
+            "skipped_count": self.skipped_count,
+            "truncated": self.truncated,
             "sessions": [s.to_dict() for s in self.sessions],
             "hierarchy_counts": {
                 "by_day": dict(self.by_day),
@@ -314,7 +330,9 @@ def _read_snapshot(
         raise ExportSelectionError("选中会话不存在")
     try:
         size = store.logical_size(sid)
-        if size > min(remaining, 32 * 1024 * 1024):
+        if size > MAX_SESSION_READ_BYTES:
+            raise ExportLimitError("单会话逻辑大小超限", code="SESSION_TOO_LARGE")
+        if size > remaining:
             raise ExportLimitError("逻辑读取超限", code="MAX_READ_BYTES_EXCEEDED")
         if store.verify_session(sid):
             raise ExportSelectionError("会话封存完整性校验失败")
@@ -326,7 +344,9 @@ def _read_snapshot(
             if time.monotonic() > deadline:
                 raise ExportLimitError("读取超时", code="DEADLINE_EXCEEDED")
             consumed += len(line) + 1
-            if consumed > remaining or len(line) > 2 * 1024 * 1024:
+            if len(line) > MAX_SESSION_LINE_BYTES:
+                raise ExportLimitError("单条会话事件超过大小上限", code="SESSION_LINE_TOO_LARGE")
+            if consumed > remaining:
                 raise ExportLimitError("会话事件或累计读取超限", code="MAX_READ_BYTES_EXCEEDED")
             digest.update(len(line).to_bytes(8, "big"))
             digest.update(line)
@@ -342,7 +362,7 @@ def _read_snapshot(
             while pending:
                 value, depth = pending.pop()
                 if depth > 64:
-                    raise ExportLimitError("事件嵌套超限")
+                    raise ExportLimitError("事件嵌套超限", code="SESSION_DEPTH_EXCEEDED")
                 if isinstance(value, dict):
                     pending.extend((v, depth + 1) for v in value.values())
                 elif isinstance(value, list):
@@ -354,7 +374,7 @@ def _read_snapshot(
                 seen.add(eid)
             events.append(ev)
             if len(events) > 100_000:
-                raise ExportLimitError("单会话事件数量超限")
+                raise ExportLimitError("单会话事件数量超限", code="SESSION_EVENTS_EXCEEDED")
         active = store.path_for(sid)
         if active.is_file():
             with active.open("rb") as handle:
@@ -436,9 +456,27 @@ def _selection_fingerprint(
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+def _peek_session_meta(store: SessionStore, sid: str) -> dict[str, Any] | None:
+    """仅读取首行 meta 事件用于候选发现前置剪枝，避免为不匹配会话扫描整份日志。"""
+    from xsgent.agent.storage.types import StorageError
+
+    try:
+        first = next(store.iter_lines(sid), None)
+        if first is None or len(first) > 64 * 1024:
+            return None
+        ev = json.loads(first)
+        if isinstance(ev, dict) and ev.get("type") == "meta":
+            return ev
+        return None
+    except (OSError, StorageError, SessionError, UnicodeError, ValueError, RecursionError):
+        return None
+
+
 def preview_export_selection(
     store: SessionStore,
     selection: ExportSelection,
+    *,
+    truncate_discovery: bool = False,
 ) -> ExportPreviewResult:
     """阶段一：按时间窗与多维筛选返回命中会话列表与层级统计。"""
     _validate_selection_policy(selection)
@@ -472,18 +510,65 @@ def preview_export_selection(
     by_ws: dict[str, int] = {}
     by_model: dict[str, int] = {}
     scanned_bytes = 0
+    skipped_count = 0
+    truncated = False
     started = time.monotonic()
 
-    known_ids = set(store.list_ids())
+    ordered_ids = store.list_ids()
+    known_ids = set(ordered_ids)
     if explicit_ids is not None and not explicit_ids <= known_ids:
         raise ExportSelectionError("选中会话不存在")
-    for sid in sorted(known_ids if explicit_ids is None else explicit_ids):
-        events, fp_str, fsize = _read_snapshot(
-            store,
-            sid,
-            remaining=selection.max_read_bytes - scanned_bytes,
-            deadline=started + selection.deadline_seconds,
-        )
+    target_ids = ordered_ids if explicit_ids is None else sorted(explicit_ids)
+    for sid in target_ids:
+        if explicit_ids is None:
+            if time.monotonic() - started > selection.deadline_seconds:
+                if truncate_discovery:
+                    truncated = True
+                    break
+                raise ExportLimitError("预审耗时超限", code="DEADLINE_EXCEEDED")
+            if start_ts is not None:
+                fp_disk = store.fingerprint(sid)
+                if fp_disk is None:
+                    continue
+                effective_mtime = max(
+                    fp_disk.mtime,
+                    fp_disk.manifest_mtime_ns / 1_000_000_000 if fp_disk.manifest_mtime_ns else 0.0,
+                )
+                if effective_mtime > 0 and effective_mtime < start_ts - _PREVIEW_MTIME_SKEW_SECONDS:
+                    continue
+            peeked = _peek_session_meta(store, sid)
+            if peeked is not None:
+                if bool(peeked.get("parent_id")) and not selection.include_subagents:
+                    continue
+                if ws_filter is not None:
+                    peek_ws = str(peeked.get("cwd") or "").rstrip("/\\")
+                    if peek_ws not in ws_filter:
+                        continue
+            if truncate_discovery and selection.max_read_bytes - scanned_bytes <= 0:
+                truncated = True
+                break
+        try:
+            events, fp_str, fsize = _read_snapshot(
+                store,
+                sid,
+                remaining=selection.max_read_bytes - scanned_bytes,
+                deadline=started + selection.deadline_seconds,
+            )
+        except ExportSelectionError:
+            if explicit_ids is not None:
+                raise
+            skipped_count += 1
+            continue
+        except ExportLimitError as exc:
+            if explicit_ids is not None:
+                raise
+            if exc.code in _SINGLE_SESSION_SKIP_CODES:
+                skipped_count += 1
+                continue
+            if truncate_discovery and exc.code in ("MAX_READ_BYTES_EXCEEDED", "DEADLINE_EXCEEDED"):
+                truncated = True
+                break
+            raise
         scanned_bytes += fsize
         meta = events[0]
         is_sub = bool(meta.get("parent_id"))
@@ -597,9 +682,12 @@ def preview_export_selection(
             file_fingerprint=fp_str,
             is_subagent=is_sub,
         )
-        candidates.append(cand)
-        if len(candidates) > selection.max_sessions:
+        if len(candidates) >= selection.max_sessions:
+            if truncate_discovery and explicit_ids is None:
+                truncated = True
+                break
             raise ExportLimitError("选中会话数超过上限", code="MAX_SESSIONS_EXCEEDED")
+        candidates.append(cand)
         by_day[day_str] = by_day.get(day_str, 0) + 1
         by_ws[ws_norm or "(unknown)"] = by_ws.get(ws_norm or "(unknown)", 0) + 1
         by_model[cand.model] = by_model.get(cand.model, 0) + 1
@@ -620,6 +708,8 @@ def preview_export_selection(
         by_workspace=dict(sorted(by_ws.items(), key=lambda kv: (-kv[1], kv[0]))),
         by_model=dict(sorted(by_model.items(), key=lambda kv: (-kv[1], kv[0]))),
         selection_fingerprint=sel_fp,
+        skipped_count=skipped_count,
+        truncated=truncated,
     )
 
 

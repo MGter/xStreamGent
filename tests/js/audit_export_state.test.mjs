@@ -126,3 +126,23 @@ test('refresh or new preflight cannot download the previous frozen plan', () => 
   state = auditExportReducer(state, { type: 'DRY_RUN_SUCCESS', requestId: 1, dryRun: { planId: 'late' } });
   assert.equal(state.dryRun, null);
 });
+
+test('toggling export options does not cancel an in-flight preview request', () => {
+  let state = createInitialAuditExportState('Asia/Shanghai');
+  state = auditExportReducer(state, { type: 'PREVIEW_START', requestId: 1 });
+  assert.equal(state.loading, 'preview');
+
+  state = auditExportReducer(state, { type: 'TOGGLE_SECTION', section: 'rsi' });
+  state = auditExportReducer(state, { type: 'SET_INCLUDE_COST', value: true });
+  state = auditExportReducer(state, { type: 'SET_REDACT_PROFILE', profile: 'standard' });
+  assert.equal(state.loading, 'preview');
+
+  state = auditExportReducer(state, {
+    type: 'PREVIEW_SUCCESS',
+    requestId: 1,
+    preview: { sessions: [{ session_id: 's-live' }], skipped_count: 1, truncated: false },
+  });
+  assert.equal(state.loading, false);
+  assert.equal(state.preview?.sessions?.length, 1);
+  assert.equal(state.preview?.skipped_count, 1);
+});

@@ -32,6 +32,7 @@ export function createInitialAuditExportState(defaultTz = 'UTC') {
     loading: false,
     error: null,
     activeRequestId: 0,
+    previewRequestId: 0,
     rules: {
       revision: 'empty',
       defaultProfile: 'strict',
@@ -67,6 +68,7 @@ export function auditExportReducer(state, action) {
         selectedSessionIds: [],
         textSessionIds: [],
         activeRequestId: state.activeRequestId + 1,
+        previewRequestId: (state.previewRequestId ?? state.activeRequestId) + 1,
         loading: false,
         dryRun: null,
         error: null,
@@ -75,8 +77,10 @@ export function auditExportReducer(state, action) {
 
     case 'SET_CONTENT_MODE': {
       const mode = action.mode === 'full_text' ? 'full_text' : 'stats_only';
-      return { ...state, contentMode: mode, textSessionIds: [], dryRun: null, error: null,
-        activeRequestId: state.activeRequestId + 1, loading: false };
+      return { ...state, contentMode: mode, textSessionIds: [], dryRun: null,
+        error: state.loading === 'preview' ? state.error : null,
+        activeRequestId: state.activeRequestId + 1,
+        loading: state.loading === 'preview' ? 'preview' : false };
     }
 
     case 'TOGGLE_SECTION': {
@@ -91,22 +95,26 @@ export function auditExportReducer(state, action) {
         ...state,
         includeSections: next,
         dryRun: null,
-        error: null,
+        error: state.loading === 'preview' ? state.error : null,
         activeRequestId: state.activeRequestId + 1,
-        loading: false,
+        loading: state.loading === 'preview' ? 'preview' : false,
       };
     }
 
     case 'SET_INCLUDE_COST': {
-      return { ...state, includeCost: action.value === true, dryRun: null, error: null,
-        activeRequestId: state.activeRequestId + 1, loading: false };
+      return { ...state, includeCost: action.value === true, dryRun: null,
+        error: state.loading === 'preview' ? state.error : null,
+        activeRequestId: state.activeRequestId + 1,
+        loading: state.loading === 'preview' ? 'preview' : false };
     }
 
     case 'SET_REDACT_PROFILE': {
       // Web 端永不允许 'none'
       const profile = action.profile === 'standard' ? 'standard' : 'strict';
-      return { ...state, redactProfile: profile, dryRun: null, error: null,
-        activeRequestId: state.activeRequestId + 1, loading: false };
+      return { ...state, redactProfile: profile, dryRun: null,
+        error: state.loading === 'preview' ? state.error : null,
+        activeRequestId: state.activeRequestId + 1,
+        loading: state.loading === 'preview' ? 'preview' : false };
     }
 
     case 'ADD_ADHOC_KEYWORD': {
@@ -116,7 +124,8 @@ export function auditExportReducer(state, action) {
       return {
         ...state,
         adhocKeywords: [...state.adhocKeywords, term],
-        activeRequestId: state.activeRequestId + 1, loading: false,
+        activeRequestId: state.activeRequestId + 1,
+        loading: state.loading === 'preview' ? 'preview' : false,
         dryRun: null,
       };
     }
@@ -126,16 +135,28 @@ export function auditExportReducer(state, action) {
       return {
         ...state,
         adhocKeywords: state.adhocKeywords.filter((k) => k !== term),
-        activeRequestId: state.activeRequestId + 1, loading: false,
+        activeRequestId: state.activeRequestId + 1,
+        loading: state.loading === 'preview' ? 'preview' : false,
         dryRun: null,
       };
     }
 
-    case 'DRY_RUN_START':
     case 'PREVIEW_START': {
+      const nextPreviewId = action.requestId ?? (state.previewRequestId ?? state.activeRequestId) + 1;
       return {
         ...state,
-        loading: action.type === 'PREVIEW_START' ? 'preview' : 'dry_run',
+        loading: 'preview',
+        dryRun: null,
+        error: null,
+        previewRequestId: nextPreviewId,
+        activeRequestId: state.activeRequestId + 1,
+      };
+    }
+
+    case 'DRY_RUN_START': {
+      return {
+        ...state,
+        loading: 'dry_run',
         dryRun: null,
         error: null,
         activeRequestId: action.requestId ?? state.activeRequestId + 1,
@@ -144,7 +165,8 @@ export function auditExportReducer(state, action) {
 
     case 'PREVIEW_SUCCESS': {
       // 丢弃迟到响应
-      if (action.requestId !== undefined && action.requestId !== state.activeRequestId) {
+      const curPreviewId = state.previewRequestId ?? state.activeRequestId;
+      if (action.requestId !== undefined && action.requestId !== curPreviewId) {
         return state;
       }
       return {
@@ -159,8 +181,19 @@ export function auditExportReducer(state, action) {
       };
     }
 
-    case 'DRY_RUN_ERROR':
     case 'PREVIEW_ERROR': {
+      const curPreviewId = state.previewRequestId ?? state.activeRequestId;
+      if (action.requestId !== undefined && action.requestId !== curPreviewId) {
+        return state;
+      }
+      return {
+        ...state,
+        loading: false,
+        error: String(action.error || '预览失败'),
+      };
+    }
+
+    case 'DRY_RUN_ERROR': {
       if (action.requestId !== undefined && action.requestId !== state.activeRequestId) {
         return state;
       }
@@ -180,7 +213,8 @@ export function auditExportReducer(state, action) {
         : [...state.selectedSessionIds, sid];
       return { ...state, selectedSessionIds: next,
         textSessionIds: state.textSessionIds.filter((id) => next.includes(id)),
-        activeRequestId: state.activeRequestId + 1, loading: false, dryRun: null };
+        activeRequestId: state.activeRequestId + 1,
+        loading: state.loading === 'preview' ? 'preview' : false, dryRun: null };
     }
 
     case 'TOGGLE_TEXT_SESSION': {
@@ -189,7 +223,8 @@ export function auditExportReducer(state, action) {
       const next = state.textSessionIds.includes(sid)
         ? state.textSessionIds.filter((id) => id !== sid) : [...state.textSessionIds, sid];
       return { ...state, textSessionIds: next, dryRun: null,
-        activeRequestId: state.activeRequestId + 1, loading: false };
+        activeRequestId: state.activeRequestId + 1,
+        loading: state.loading === 'preview' ? 'preview' : false };
     }
 
     case 'SELECT_ALL_SESSIONS': {
@@ -198,7 +233,8 @@ export function auditExportReducer(state, action) {
         ...state,
         selectedSessionIds: action.selected ? sessions.map((s) => s.session_id) : [],
         textSessionIds: action.selected ? state.textSessionIds : [],
-        activeRequestId: state.activeRequestId + 1, loading: false, dryRun: null,
+        activeRequestId: state.activeRequestId + 1,
+        loading: state.loading === 'preview' ? 'preview' : false, dryRun: null,
       };
     }
 

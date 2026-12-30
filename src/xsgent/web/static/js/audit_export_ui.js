@@ -205,14 +205,14 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
 
   async function preview() {
     if (disposed) return;
-    const id = state.activeRequestId + 1;
+    const id = (state.previewRequestId ?? state.activeRequestId) + 1;
     const payload = buildExportPayload({ ...state, preview: null });
     const unfilteredWs = !state.filters.workspace;
     const unfilteredModel = !state.filters.model;
     dispatch({ type: "PREVIEW_START", requestId: id });
     try {
       const data = await (await auditRequest("/api/audit/export/preview", payload)).json();
-      if (disposed || id !== state.activeRequestId) return;
+      if (disposed || id !== (state.previewRequestId ?? state.activeRequestId)) return;
       const counts = data?.hierarchy_counts || {};
       if (unfilteredWs && counts.by_workspace && typeof counts.by_workspace === "object") {
         windowWorkspaces = { ...counts.by_workspace };
@@ -226,7 +226,7 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
       }
       dispatch({ type: "PREVIEW_SUCCESS", requestId: id, preview: data });
     } catch (err) {
-      if (disposed || id !== state.activeRequestId) return;
+      if (disposed || id !== (state.previewRequestId ?? state.activeRequestId)) return;
       dispatch({ type: "PREVIEW_ERROR", requestId: id, error: err.message });
     }
   }
@@ -406,12 +406,19 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     );
 
     const matchedSessions = state.preview?.sessions || [];
+    const skippedCount = Number(state.preview?.skipped_count || 0);
+    const previewTruncated = Boolean(state.preview?.truncated);
+    const previewSummaryParts = [`共找到 ${matchedSessions.length} 个会话，已选 ${state.selectedSessionIds.length} 个`];
+    if (previewTruncated) previewSummaryParts.push("仅显示最近部分，可缩小时间范围");
+    if (skippedCount > 0) previewSummaryParts.push(`已跳过 ${skippedCount} 个暂不可读或超限会话`);
     const sessionHeader = h("div.audit-export-list-head", {},
       h("span.dim", {}, state.loading === "preview"
         ? "正在加载会话…"
         : state.preview
-          ? `共找到 ${matchedSessions.length} 个会话，已选 ${state.selectedSessionIds.length} 个`
-          : "尚未加载会话列表"),
+          ? previewSummaryParts.join(" · ")
+          : state.error
+            ? `加载失败：${state.error}`
+            : "尚未加载会话列表"),
       h("div.audit-export-actions", {},
         button("全选当前结果", () => dispatch({ type: "SELECT_ALL_SESSIONS", selected: true }), !state.preview || !matchedSessions.length),
         button("取消全选", () => dispatch({ type: "SELECT_ALL_SESSIONS", selected: false }), !state.preview || !state.selectedSessionIds.length),
@@ -421,7 +428,9 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     if (state.loading === "preview" && !matchedSessions.length) {
       listing.append(h("div.dim.audit-export-empty", {}, "正在读取该时间范围内的会话…"));
     } else if (!state.preview) {
-      listing.append(h("div.dim.audit-export-empty", {}, "点击「刷新列表」加载该时间范围内的会话。"));
+      listing.append(h("div.dim.audit-export-empty", {}, state.error
+        ? `会话列表加载失败（${state.error}），请缩小时间范围或点击「刷新列表」重试。`
+        : "点击「刷新列表」加载该时间范围内的会话。"));
     } else if (!matchedSessions.length) {
       listing.append(h("div.dim.audit-export-empty", {}, "当前筛选条件下没有会话，可点击上方「近 7 天」或「全部」。"));
     } else {
@@ -485,7 +494,7 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
                 adhocKeywords: e.target.value.split("\n").map((v) => v.trim()).filter(Boolean),
                 dryRun: null,
                 activeRequestId: state.activeRequestId + 1,
-                loading: false,
+                loading: state.loading === "preview" ? "preview" : false,
               };
               confirmation = false;
               render();
@@ -591,7 +600,7 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     const statusBanner = statusText ? h(`p.${statusCls}`, { role: "status" }, statusText) : null;
 
     const nodes = activeTab === "export" ? renderExportTab(locked) : renderRulesTab(locked);
-    root.replaceChildren(tabs, statusBanner, ...nodes);
+    root.replaceChildren(...[tabs, statusBanner, ...nodes].filter(Boolean));
   }
 
   render();

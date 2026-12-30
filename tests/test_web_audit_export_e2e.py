@@ -57,6 +57,12 @@ def test_web_audit_export_preflight_and_download(tmp_path: Path) -> None:
             choose = export_view.get_by_role("checkbox", name="Synthetic audit selection")
             choose.wait_for(state="visible", timeout=10_000)
             assert not choose.is_checked()
+            # Ensure null statusBanner never leaks literal "null" text into the DOM.
+            null_text_nodes = export_view.evaluate(
+                "el => Array.from(el.childNodes)"
+                ".filter(n => n.nodeType === 3 && n.textContent.trim() === 'null').length"
+            )
+            assert null_text_nodes == 0
             export_overflow = panel.evaluate(
                 "el => { const s = el.querySelector('.audit-scroll'); "
                 "return s ? s.scrollWidth - s.clientWidth : 0; }"
