@@ -1,6 +1,6 @@
 # 0047-RC 通用脱敏规则契约（供审查）
 
-**状态：规则评审稿，未实施本轮生产改动。** 基线 v0.32.1 / 9e8c3fe；关联 [0047 上位设计](0047-unified-redaction-engine-and-llm-privacy-proxy-PLAN.md)、[0047-RP 8 组缺陷与合成测试](../research/audit-cases/1230-strict-sharing-canaries-PLAN.md)。
+**状态：规则评审稿，未实施本轮生产改动。** 基线 v0.32.1 / 9e8c3fe；关联 [0047 上位设计](../../designs/0047-unified-redaction-engine-and-llm-privacy-proxy-PLAN.md)、[0047-RP 8 组缺陷与合成测试](1230-strict-sharing-canaries-PLAN.md)。
 
 目标：统一识别机制，分清 **LLM 在线排障** 与 **审计对外分享** 的不同需求。保护真实凭据、身份及设备标识，同时不破坏拓扑、时间序列、版本、端口、协议语义和文件/代码的诊断价值。以下均是虚构示例，不含真实日志。
 
@@ -106,3 +106,20 @@ IEEE 注册机构分配 MA-L、MA-M、MA-S，分别涉及 24/28/36 bit 的地址
 - MAC 厂商是否显示真实公开注册组织名称？我建议在线可选开启、strict 分享关闭，优先全设备别名 + 厂商名称，而非直接暴露 MAC 前缀。
 
 本稿只供审查：尚未改变生产规则、配置、版本或 Release。
+
+## 附录 A：性能实测与优化约束（待评审）
+
+在 v0.32.1 源码的真实 `transform_outbound_request` 上，以约 4 KiB/条的合成技术消息、一个工具 schema、同一接收方 scope、3 次重复跑 strict；未请求模型、未网络传输。以下为开发环境耗时中位数（非实际模型 SLA、非 token 换算）：
+
+| 原文本体积 | 低命中日志（仅 schema 命中 2） | 混合敏感日志 |
+|---|---:|---:|
+| 约 35 KiB | 70.7 ms | 81.1 ms |
+| 约 130 KiB | 297.0 ms | 248.1 ms |
+| 约 513 KiB | 868.4 ms | 1,143.8 ms |
+| 约 1 MiB | 2,730.6 ms | 2,401.1 ms |
+
+本机样本说明重复扫描完整消息的成本比短码命中数更值得测量；实际工具数量、语言、敏感词规则、消息分布、CPU 与上下文长度均影响结果。不能把 256K tokens 固定换算成字节或宣称真实用户延迟等于此基准。
+
+建议安全增量优化：保留已脱敏的稳定历史段/工具 schema 结果和精确的依赖标记，新增/变更段按规则扫描。缓存键纳入内容身份、完整 policy/规则 revision、已知凭据值集合的私有指纹、provider+credential+endpoint+protocol+session、scope generation；已知秘密扩展或规则/作用域变化必须使相关缓存失效，并且完成请求级 L1 确认及受控别名授予。优先复用现有上下文快照，缓存有界、不落盘明文、不保存凭据映射、无内容时序漂移，不改变真实发包才计量的口径。增量与全量对同输入做逐字节差异测试，分开记录扫描、HMAC/仲裁、序列化和还原耗时。MAC 厂商查询使用本地索引，不增加网络路径。先用现有 privacy/request_checked.processing_ms 采集 P50/P95，测出缓存收益后才决定是否上线；不可为提速放松 L1 或跳过变化后的重新校验。
+
+模型侧 prompt/KV cache 与本地脱敏计算缓存是两回事。启用/关闭代理、规则改变已发送的历史、切换 provider/credential/endpoint/protocol、scope 重置或 Web 重启，都会因前缀 token 变化可能触发模型冷缓存；已经外发的明文不会被事后开关撤回。正常绑定会话的同一 receiver/generation 稳定别名应使后续不变前缀稳定，而无显式会话上下文的独立请求不会保证跨请求相同 scope。优先新会话起手固定策略，如需修改安全策略必须接受缓存损失；不能为 cache 保留敏感明文。测试应比较相同策略新增消息前后的精确 wire 前缀、工具 schema 与 provider usage 的可用观测，分别测本地 processing_ms 和服务端缓存命中率，禁止把本地缓存命中当成模型缓存命中。

@@ -503,4 +503,4 @@ uv run pytest -q
 
 ## 0047-RC 通用规则审查（待审）
 
-[通用脱敏规则契约](0047-privacy-rule-contract-REVIEW.md) 区分在线排障和审计分享、IPv4/IPv6 私有地址保留与可选 MAC 厂商信息；标准/严格模式凭据统一强制保护。当前为评审稿，不代表代码已实施。
+[通用脱敏规则契约](../research/audit-cases/0047-privacy-rule-contract-REVIEW.md) 区分在线排障和审计分享、IPv4/IPv6 私有地址保留与可选 MAC 厂商信息；标准/严格模式凭据统一强制保护。当前为评审稿，不代表代码已实施。
