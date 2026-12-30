@@ -591,12 +591,14 @@ async def run_agent_turn_unlocked(
     """
     make_llm: LLMFactory = LLM if llm_cls is None else llm_cls
     stdin_interactive = _default_is_interactive if is_interactive is None else is_interactive
-    from xsgent.app.privacy import privacy_policy_for_session
+    from xsgent.app.privacy import privacy_policy_for_session_async
     from xsgent.privacy_proxy import PrivacyProxyError
 
     try:
-        privacy_policy = await asyncio.to_thread(
-            privacy_policy_for_session, settings, session, roots=(str(registry.root),)
+        privacy_policy = await privacy_policy_for_session_async(
+            settings,
+            session,
+            roots=(str(registry.root), *(str(path) for path in registry.additional_roots)),
         )
     except PrivacyProxyError as exc:
         from xsgent.llm import LLMError
@@ -1073,9 +1075,9 @@ async def compact_session_turn(
         try:
             try:
                 from xsgent.agent.privacy_context import bind_session_privacy
-                from xsgent.app.privacy import privacy_policy_for_session
+                from xsgent.app.privacy import privacy_policy_for_session_async
 
-                privacy_policy = privacy_policy_for_session(settings, session)
+                privacy_policy = await privacy_policy_for_session_async(settings, session)
                 with bind_session_privacy(
                     session,
                     privacy_policy,

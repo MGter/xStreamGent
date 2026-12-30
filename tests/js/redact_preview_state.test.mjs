@@ -3,10 +3,14 @@ import test from "node:test";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
+const categoriesUrl = "data:text/javascript;base64," + Buffer.from(fs.readFileSync(
+  fileURLToPath(new URL("../../src/xsgent/web/static/js/redaction_categories.js", import.meta.url)),
+  "utf8"
+)).toString("base64");
 const stateSrc = fs.readFileSync(
   fileURLToPath(new URL("../../src/xsgent/web/static/js/redact_preview_state.js", import.meta.url)),
   "utf8"
-);
+).replace("./redaction_categories.js", categoriesUrl);
 const previewSrc = fs.readFileSync(
   fileURLToPath(new URL("../../src/xsgent/web/static/js/redact_preview.js", import.meta.url)),
   "utf8"
@@ -123,7 +127,7 @@ test("R19: formatCardBadge marks Project titles and irreversible L1 secrets dist
     irreversible: false,
   });
   assert.deepEqual(formatCardBadge({ kind: "irreversible", category: "api_key_sk" }), {
-    label: "凭据（不可逆）",
+    label: "API Key（不可逆）",
     tone: "secret",
     irreversible: true,
   });
@@ -168,4 +172,46 @@ test("Unicode code point offsets preserve alignment and irreversible data never 
     redactedText: "<REDACTED:secret>",
     segments: [{ kind: "irreversible", orig_start: 1, orig_end: 2, text: "<REDACTED:secret>" }],
   }));
+});
+
+test("canonical badges label engine categories, normalize old names, and hide arbitrary keys", () => {
+  const expected = {
+    aws_key: "AWS Key（不可逆）", url_secret_query: "URL 查询凭据（不可逆）",
+    private_ip: "私网 IPv4 / CIDR", public_ip: "公网 IPv4 / CIDR",
+    username: "用户名", path: "路径", home: "主目录", internal_host: "内部主机名",
+    custom_keyword: "你的词", custom_pattern: "自定义规则", custom_regex_9: "自定义规则",
+  };
+  for (const [category, label] of Object.entries(expected)) {
+    const kind = category === "aws_key" || category === "url_secret_query" ? "irreversible" : "alias";
+    assert.equal(formatCardBadge({ kind, category }).label, label);
+  }
+  assert.equal(formatCardBadge({ kind: "irreversible", category: "custom_regex_9" }).label, "自定义规则（不可逆）");
+  assert.equal(formatCardBadge({ kind: "alias", category: "unknown secret string" }).label, "内置规则");
+  const st = createPreviewState({
+    cards: [{ kind: "alias", category: "unknown secret string", id: "fake", count: 1 }],
+    counts: { private_ip: 1, custom_regex_8: 1, "unknown secret string": 99 },
+  });
+  assert.equal(st.cards[0].category, "");
+  assert.deepEqual(st.counts, { private_ip: 1, custom_pattern: 1 });
+  assert.equal(JSON.stringify(st).includes("unknown secret string"), false);
+});
+
+test("malformed secret category cannot turn into an alias and arbitrary card IDs are not preserved", () => {
+  const secret = "synthetic-secret";
+  assert.throws(() => createPreviewState({
+    originalText: secret,
+    redactedText: "{{TERM_abcdefghijkl}}",
+    segments: [{ kind: "alias", category: "aws_key", text: "{{TERM_abcdefghijkl}}", orig_start: 0, orig_end: secret.length }],
+  }));
+  const state = createPreviewState({
+    originalText: secret,
+    redactedText: "<REDACTED:secret>",
+    segments: [{ kind: "irreversible", category: "unknown secret label", source: "unknown", card_id: "secret:unknown secret label", text: "<REDACTED:secret>", orig_start: 0, orig_end: secret.length }],
+    cards: [{ kind: "irreversible", category: "unknown secret label", id: "secret:unknown secret label", count: 1 }],
+  });
+  assert.equal(state.cards[0].id, "secret:other");
+  assert.equal(state.blocks[0].cardId, "secret:other");
+  assert.equal(state.blocks[0].origText, "[不可逆内容已隐藏]");
+  assert.equal(JSON.stringify(state).includes(secret), false);
+  assert.equal(JSON.stringify(state).includes("unknown secret label"), false);
 });

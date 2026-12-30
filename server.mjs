@@ -19,7 +19,7 @@ const PREVIEW_TOKEN = process.env.XSGENT_PREVIEW_TOKEN || "";
 const { previewOriginAllowed, previewTokenMatches, previewAuthorized } = createPreviewAccess(HOST, PREVIEW_TOKEN);
 const WORKSPACE_ROOT = path.resolve(process.env.XSGENT_ROOT || process.cwd());
 const STATIC_DIR = path.resolve(WORKSPACE_ROOT, "src/xsgent/web/static");
-const APP_VERSION = "0.28.0";
+const APP_VERSION = "0.28.1";
 const PREVIEW_LIMIT = 256 * 1024;
 
 // ---- Actions, Keymap & Slash Commands ---------------------------------------

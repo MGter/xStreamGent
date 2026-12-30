@@ -324,18 +324,25 @@ async def clean_source(
     ]
     deltas: list[str] = []
     final: str | None = None
+    completed_turn = None
     finish_reason: str | None = None
     usage: TokenUsage | None = None
     async for event in llm.stream_turn(request):
         if isinstance(event, TextDelta):
             deltas.append(event.text)
         elif isinstance(event, TurnComplete):
-            final = event.turn.content
+            completed_turn = event.turn
+            final = event.turn.parser_content
             finish_reason = getattr(event, "finish_reason", None)
             usage = event.usage
     setattr(llm, "_last_cleaning_finish_reason", finish_reason)  # noqa: B010
     output = final if final is not None else "".join(deltas)
     keep, kept, index = parse_clean_output(output, sections)
+    if completed_turn is not None:
+        # Parse section markers first. An alias may expand to arbitrary local text,
+        # including marker-looking strings, but cannot modify the selected IDs.
+        keep = completed_turn.restore_text_value(keep)
+        index = {key: completed_turn.restore_text_value(value) for key, value in index.items()}
     return render_cleaned(source, sections, keep, kept, index, model=cleaning.model), usage
 
 

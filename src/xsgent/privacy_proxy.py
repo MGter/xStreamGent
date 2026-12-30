@@ -35,11 +35,12 @@ from xsgent.redact_engine import (
     normalize_field_name,
     redact,
 )
+from xsgent.redaction_categories import SECRET_REDACTION_CATEGORIES, canonical_redaction_category
 
 # 仅匹配可能的别名起始前缀，用于 StreamRehydrator 有限前瞻（最大长度 32 字符）
 _MAX_ALIAS_LEN = 36
 _RE_EXACT_ALIAS = re.compile(
-    r"(?:\{\{(?:(?:WS|PATH|USER|HOST|IP|EMAIL|URL|SSH|TERM|KEY)_[a-z2-7]{12}|Project_[a-z2-7]{12})\}\}|Project_[a-z2-7]{12})"
+    r"(?:\{\{(?:(?:WS|PATH|USER|HOST|IP|EMAIL|URL|SSH|TERM|KEY)_[a-z2-7]{12}|Project_[a-z2-7]{12})\}\}|(?<![A-Za-z0-9_])Project_[a-z2-7]{12}(?![A-Za-z0-9_]))"
 )
 _RE_DATA_BINARY_URL = re.compile(
     r"data:[^,\s]*;base64,",
@@ -296,27 +297,6 @@ class ActivePrivacyContext:
 
 ACTIVE_PRIVACY_CONTEXT: contextvars.ContextVar[ActivePrivacyContext | None] = (
     contextvars.ContextVar("xsgent_active_privacy_context", default=None)
-)
-
-_SECRET_COUNT_KEYS: frozenset[str] = frozenset(
-    {
-        "private_key",
-        "jwt",
-        "api_key_sk",
-        "github_token",
-        "slack_token",
-        "google_api_key",
-        "aws_access_key",
-        "aws_key",
-        "auth_header",
-        "cookie_header",
-        "bearer",
-        "url_credential",
-        "secret_kv",
-        "secret_kv_numeric",
-        "secret",
-        "url_secret",
-    }
 )
 
 
@@ -811,7 +791,11 @@ def transform_outbound_request(
         response_format, policy=red_policy, scope=engine_scope, counts=counts, issued=issued
     )
     total_hits = sum(counts.values())
-    secret_hits = sum(v for k, v in counts.items() if k in _SECRET_COUNT_KEYS)
+    secret_hits = sum(
+        v
+        for k, v in counts.items()
+        if canonical_redaction_category(k) in SECRET_REDACTION_CATEGORIES
+    )
     project_hits = counts.get("project", 0)
 
     # 仅保留聚合后的类别计数，严禁任何原文或秘密去重数
@@ -913,15 +897,25 @@ class StreamRehydrator:
         *,
         expected_generation: int | None = None,
         issued_aliases: AbstractSet[str] | None = None,
+        protect_structured: bool = False,
     ) -> None:
         self._scope = scope
         self._issued_aliases = issued_aliases
         self._expected_generation = expected_generation
         self._buf: str = ""
+        self._previous_char = ""
+        self._prefix: str = ""
+        self._structured_mode: bool | None = None if protect_structured else False
 
     def _replace_complete(self, text: str) -> str:
         def _sub(match: re.Match[str]) -> str:
             token = match.group(0)
+            if (
+                token.startswith("Project_")
+                and match.start() == 0
+                and re.fullmatch(r"[A-Za-z0-9_]", self._previous_char)
+            ):
+                return token
             resolved = self._scope.resolve_alias(
                 token,
                 expected_generation=self._expected_generation,
@@ -931,11 +925,50 @@ class StreamRehydrator:
                 return token
             return resolved
 
-        return _RE_EXACT_ALIAS.sub(_sub, text)
+        result = _RE_EXACT_ALIAS.sub(_sub, text)
+        if text:
+            self._previous_char = text[-1]
+        return result
+
+    def _classify_initial_text(self, chunk: str) -> str:
+        """Keep initial JSON/fenced responses opaque even without response_format.
+
+        The small bounded lookahead distinguishes braced aliases from JSON objects.
+        Do not guess which arbitrary JSON fields are free text or control values.
+        """
+        self._prefix += chunk
+        prefix = self._prefix.lstrip()
+        if not prefix:
+            if len(self._prefix) <= 64:
+                return ""
+            self._structured_mode = True
+        elif prefix.startswith("{"):
+            if len(prefix) == 1:
+                return ""
+            self._structured_mode = not prefix.startswith("{{")
+        elif prefix.startswith("["):
+            tail = prefix[1:].lstrip()
+            if not tail and len(self._prefix) <= 64:
+                return ""
+            self._structured_mode = not tail or tail[0] in '{["]-0123456789tfn'
+        elif prefix.startswith("`"):
+            if len(prefix) < 3 and "```".startswith(prefix):
+                return ""
+            self._structured_mode = prefix.startswith("```")
+        else:
+            self._structured_mode = False
+        ready, self._prefix = self._prefix, ""
+        return ready
 
     def feed(self, chunk: str) -> str:
         if not chunk:
             return ""
+        if self._structured_mode is None:
+            chunk = self._classify_initial_text(chunk)
+            if not chunk:
+                return ""
+        if self._structured_mode:
+            return chunk
         data = self._buf + chunk
         self._buf = ""
 
@@ -955,7 +988,7 @@ class StreamRehydrator:
         proj_idx = tail.rfind("Project_")
         if proj_idx != -1:
             rem = tail[proj_idx:]
-            if len(rem) < 20 and re.fullmatch(r"Project_[a-z2-7]*", rem):
+            if len(rem) <= 20 and re.fullmatch(r"Project_[a-z2-7]*", rem):
                 hold_from = min(hold_from, tail_start + proj_idx)
         else:
             for prefix in ("Project", "Projec", "Proje", "Proj", "Pro", "Pr", "P"):
@@ -968,6 +1001,9 @@ class StreamRehydrator:
         return self._replace_complete(emit_part)
 
     def flush(self) -> str:
+        if self._prefix:
+            prefix, self._prefix = self._prefix, ""
+            return prefix
         if not self._buf:
             return ""
         rem = self._buf

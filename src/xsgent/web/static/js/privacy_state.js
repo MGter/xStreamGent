@@ -1,14 +1,7 @@
 // 会话实时隐私统计，只保留计数与有界幂等键。不得保存原值、别名、提示词或工具参数。
 const MAX_SEEN_KEYS = 4096;
 
-const SAFE_CATEGORIES = new Set([
-  "project", "custom_term", "custom_keyword", "custom_regex", "workspace", "path",
-  "home", "home_user", "username", "unc_path", "email", "url", "ssh_target",
-  "host", "internal_host", "ip", "ipv4", "ipv6", "ip_cidr", "private_key", "jwt",
-  "api_key_sk", "github_token", "slack_token", "google_api_key", "aws_access_key",
-  "auth_header", "cookie_header", "bearer", "url_credential", "secret_kv",
-  "secret_kv_numeric", "secret", "url_secret", "overlap",
-]);
+import { projectRedactionCounts } from "./redaction_categories.js";
 
 function count(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : 0;
@@ -83,17 +76,14 @@ export function reducePrivacyEvent(state, event) {
     if (!next || next.saturated) return next || state;
     const field = requestTypes[event.type];
     next[field] = cappedAdd(state[field], 1);
-    if (event.type === "privacy/request_checked" && Number.isSafeInteger(event.processing_ms) && event.processing_ms >= 0) {
-      next.totalProcessingMs = cappedAdd(state.totalProcessingMs, event.processing_ms);
+    if (event.type === "privacy/request_checked" && Number.isFinite(event.processing_ms) && event.processing_ms >= 0) {
+      next.totalProcessingMs = cappedAdd(state.totalProcessingMs, Math.min(event.processing_ms, 2 ** 31 - 1));
       next.processingSamples = cappedAdd(state.processingSamples, 1);
     }
     if (event.type !== "privacy/request_sent") return next;
     const nextCats = { ...state.categoryCounts };
-    const counts = event.counts && typeof event.counts === "object" ? event.counts : {};
-    for (const [k, value] of Object.entries(counts)) {
-      // An unrecognized category, even if it resembles a label, is not UI data.
-      const n = count(value);
-      if (SAFE_CATEGORIES.has(k) && n > 0) nextCats[k] = cappedAdd(nextCats[k] || 0, n);
+    for (const [k, n] of Object.entries(projectRedactionCounts(event.counts))) {
+      if (n > 0) nextCats[k] = cappedAdd(nextCats[k] || 0, n);
     }
     return {
       ...next,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from xsgent.agent.choices import (
@@ -92,7 +93,9 @@ def _excerpt(session: Session) -> str:
     return "\n\n".join(reversed(picked))
 
 
-def parse_structured_suggestions(raw: str, limit: int = MAX_SUGGESTIONS) -> list[SuggestionItem]:
+def parse_structured_suggestions(
+    raw: str, limit: int = MAX_SUGGESTIONS, *, restore_text: Callable[[str], str] | None = None
+) -> list[SuggestionItem]:
     """把模型输出拆成带正交视角标签的建议列表：去编号/引号、去重，确保视角互不重复。"""
     limit = max(1, min(limit, MAX_SUGGESTIONS))
     result: list[SuggestionItem] = []
@@ -115,6 +118,10 @@ def parse_structured_suggestions(raw: str, limit: int = MAX_SUGGESTIONS) -> list
         text = cleaned.strip("\"'`“”‘’*_ ").strip()
         if not text or text.endswith((":", "：")):
             continue
+        # Direction tags and line boundaries are model-authored controls. Restore
+        # only the already selected suggestion body, and retain one-line behavior.
+        if restore_text is not None:
+            text = " ".join(restore_text(text).split())
         text = "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
         if len(text) > MAX_SUGGESTION_CHARS:
             text = text[: MAX_SUGGESTION_CHARS - 1].rstrip() + "…"
@@ -163,6 +170,7 @@ async def generate_structured_suggestions(
         },
     ]
     final_content: str | None = None
+    restore_text: Callable[[str], str] | None = None
     finish_reason: str | None = None
     deltas: list[str] = []
     usage = None
@@ -174,7 +182,8 @@ async def generate_structured_suggestions(
             if isinstance(event, TextDelta):
                 deltas.append(event.text)
             elif isinstance(event, TurnComplete):
-                final_content = event.turn.content
+                final_content = event.turn.parser_content
+                restore_text = event.turn.restore_text_value
                 finish_reason = getattr(event, "finish_reason", None)
                 usage = event.usage
     except Exception:
@@ -212,7 +221,9 @@ async def generate_structured_suggestions(
         session.record_usage(
             usage, model=model, purpose="suggest"
         )  # 建议调用也是真实模型调用，计入会话累计用量
-    return parse_structured_suggestions(final_content if final_content else "".join(deltas), limit)
+    return parse_structured_suggestions(
+        final_content if final_content else "".join(deltas), limit, restore_text=restore_text
+    )
 
 
 async def generate_suggestions(

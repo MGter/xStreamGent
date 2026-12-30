@@ -27,6 +27,7 @@ LAYER: tuple[tuple[str, int], ...] = (
     ("xsgent.attachments", 0),
     ("xsgent.protocols", 0),
     ("xsgent.redact_engine", 0),
+    ("xsgent.redaction_categories", 0),
     ("xsgent.privacy_proxy", 0),
     ("xsgent.agent", 1),
     ("xsgent.prompt", 1),

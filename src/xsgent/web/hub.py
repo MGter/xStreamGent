@@ -1602,14 +1602,19 @@ class Hub:
         structured: list[dict[str, Any]] = []
         try:
             from xsgent.agent.privacy_context import bind_session_privacy
-            from xsgent.app.privacy import privacy_policy_for_session
+            from xsgent.app.privacy import privacy_policy_for_session_async
 
-            pp = privacy_policy_for_session(self.settings, view.session)
+            settings = self.settings
+            pp = await privacy_policy_for_session_async(settings, view.session)
+            if view.suggest_gen != gen or view.running or not self._suggest_enabled(view):
+                if view.suggest_gen == gen:
+                    view.suggest_task = None
+                return
             with bind_session_privacy(
                 view.session, pp, call_site="suggest", event_sink=view.renderer.privacy_event
             ):
                 if suggest.suggest_followups is not suggest._DEFAULT_SUGGEST_FOLLOWUPS:
-                    raw_items = await suggest.suggest_followups(self.settings, view.session)
+                    raw_items = await suggest.suggest_followups(settings, view.session)
                     structured = [
                         {
                             "text": str(item),
@@ -1620,7 +1625,7 @@ class Hub:
                         if str(item).strip()
                     ]
                 else:
-                    items = await suggest.suggest_followup_items(self.settings, view.session)
+                    items = await suggest.suggest_followup_items(settings, view.session)
                     structured = [item.to_dict() for item in items]
         except Exception:  # 建议只是锦上添花
             _log.exception("生成下一问建议失败 session=%s", view.session.id)

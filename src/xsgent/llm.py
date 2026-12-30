@@ -450,6 +450,22 @@ class AssistantTurn:
     reasoning: str = ""
     # 服务端实际返回的模型标识。只用于展示，不回传到上下文。
     response_model: str = field(default="", compare=False)
+    # Ephemeral model text and capability for consumers of a formatted response.
+    # Kept off repr/equality, never serialized into canonical session messages.
+    _privacy_model_content: str | None = field(default=None, repr=False, compare=False)
+    _privacy_restore_text: Callable[[str], str] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    @property
+    def parser_content(self) -> str:
+        """Model-authored syntax for consumers which interpret control fields."""
+        return self.content if self._privacy_model_content is None else self._privacy_model_content
+
+    def restore_text_value(self, text: str) -> str:
+        """Restore a caller-validated local display value, not parser syntax or tool arguments."""
+        restore = self._privacy_restore_text
+        return text if restore is None else restore(text)
 
 
 @dataclass(frozen=True)
@@ -830,6 +846,8 @@ class _RequestOptions:
     route: ModelRoute
     effort: str | None
     sdk_retries_disabled: bool = False
+    request_id: str = field(default_factory=lambda: "req_" + uuid.uuid4().hex)
+    preserve_model_text: bool = False  # local schema validation; not a wire parameter
 
 
 class BudgetLimitError(LLMError):
@@ -1489,6 +1507,7 @@ class LLM:
         no_progress_seconds: float | None = None,
         absolute_cap_seconds: float | None = None,
         alternate_route: str | None = None,
+        preserve_model_text: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         """请求一轮回复；支持无状态单次 ``reasoning_effort`` 入参，不篡改客户端默认配置。
 
@@ -1498,6 +1517,8 @@ class LLM:
         options = self._request_options(
             reasoning_effort, sdk_retries_disabled=request_mode == "enforce"
         )
+        if preserve_model_text:
+            options = replace(options, preserve_model_text=True)
         budget = ACTIVE_SPEND_BUDGET.get()
         if budget is not None:
             async with budget.lock:
@@ -1567,13 +1588,17 @@ class LLM:
         options: _RequestOptions,
     ) -> AsyncGenerator[StreamEvent, None]:
         if request_mode not in ("observe", "enforce"):
-            async with contextlib.aclosing(
-                self._stream_turn_legacy(
-                    messages, tools, response_format=response_format, options=options
-                )
-            ) as stream:
-                async for event in stream:
-                    yield event
+            self._last_request_id = options.request_id
+            try:
+                async with contextlib.aclosing(
+                    self._stream_turn_legacy(
+                        messages, tools, response_format=response_format, options=options
+                    )
+                ) as stream:
+                    async for event in stream:
+                        yield event
+            finally:
+                self._last_request_id = options.request_id
             return
         guard = RequestGuard(
             mode=request_mode,
@@ -1584,6 +1609,7 @@ class LLM:
             clock=self._clock,
         )
         max_attempts = guard.attempt_budget if request_mode == "enforce" else STREAM_RETRIES + 1
+        self._last_request_id = guard.request_id
         try:
             async with contextlib.aclosing(
                 self._guarded_stream(
@@ -1594,7 +1620,7 @@ class LLM:
                     cancel_event=cancel_event,
                     alternate_route=alternate_route,
                     max_attempts=max_attempts,
-                    options=options,
+                    options=replace(options, request_id=guard.request_id),
                 )
             ) as stream:
                 async for event in stream:
@@ -1776,9 +1802,37 @@ class LLM:
     ) -> AsyncGenerator[StreamEvent, None]:
         """发一次流式请求并产出事件；读流时出错抛 _StreamInterrupted。"""
         self._last_privacy_view = None
+        active = ACTIVE_PRIVACY_CONTEXT.get()
+        session_id = active.session_id if active is not None else ""
+        request_id = options.request_id or "req_" + uuid.uuid4().hex
+        configured_policy = (
+            active.policy
+            if active is not None
+            else self._privacy_policy_override or options.settings.privacy_proxy
+        )
+        blocked_sink = (
+            (active.event_sink or self._privacy_event_sink)
+            if active is not None
+            else self._privacy_event_sink
+        )
+
+        def emit_blocked(code: str, attempt_id: str | None = None) -> None:
+            if blocked_sink is not None and configured_policy.keep_safe_stats:
+                blocked_sink(
+                    {
+                        "type": "privacy/request_blocked",
+                        "session_id": session_id,
+                        "request_id": request_id,
+                        "attempt_id": attempt_id or uuid.uuid4().hex,
+                        "outcome": "blocked",
+                        "reason_code": code,
+                    }
+                )
+
         try:
             privacy_runtime = self._resolve_privacy_runtime(options)
         except PrivacyProxyError as exc:
+            emit_blocked(exc.code)
             raise LLMError(str(exc), kind=exc.code, retryable=False, recoverable=False) from None
         if privacy_runtime is None:
             async with contextlib.aclosing(
@@ -1799,8 +1853,6 @@ class LLM:
 
         policy, scope, call_site, sink = privacy_runtime
         provider_name = options.route.provider.id
-        active = ACTIVE_PRIVACY_CONTEXT.get()
-        session_id = active.session_id if active is not None else ""
         sdk_path = options.route.provider.api == DEFAULT_API_KIND or not self._owns_client
         injected_reasoning = False
         if sdk_path:
@@ -1815,7 +1867,7 @@ class LLM:
                 tools,
                 policy=policy,
                 scope=scope,
-                request_id=self._last_request_id or None,
+                request_id=request_id,
                 call_site=call_site,
                 provider=provider_name,
                 protocol=options.route.provider.api,
@@ -1824,17 +1876,7 @@ class LLM:
             )
         except (PrivacyProxyError, RecursionError, UnicodeError, TypeError, ValueError) as exc:
             code = getattr(exc, "code", "PRIVACY_OUTBOUND_BLOCKED")
-            if sink is not None and policy.keep_safe_stats:
-                sink(
-                    {
-                        "type": "privacy/request_blocked",
-                        "session_id": session_id,
-                        "request_id": self._last_request_id,
-                        "attempt_id": uuid.uuid4().hex,
-                        "outcome": "blocked",
-                        "reason_code": code,
-                    }
-                )
+            emit_blocked(code)
             raise LLMError(
                 "Privacy request blocked", kind=code, retryable=False, recoverable=False
             ) from None
@@ -1870,11 +1912,19 @@ class LLM:
                     }
                 )
 
+        # Structured outputs can contain verdicts, IDs or enum controls. Their
+        # syntax stays as supplied by the model, even if a value resembles an alias.
+        structured = options.preserve_model_text or bool(
+            response_format and response_format.get("type") in {"json_object", "json_schema"}
+        )
         text_rehydrator = (
             StreamRehydrator(
-                scope, expected_generation=view.scope_generation, issued_aliases=accepted_aliases
+                scope,
+                expected_generation=view.scope_generation,
+                issued_aliases=accepted_aliases,
+                protect_structured=True,
             )
-            if policy.rehydrate_display_stream
+            if policy.rehydrate_display_stream and not structured
             else None
         )
         reason_rehydrator = (
@@ -1884,52 +1934,130 @@ class LLM:
             if policy.rehydrate_display_stream
             else None
         )
-        async with contextlib.aclosing(
-            self._stream_once_wire(
-                view.redacted_messages,  # type: ignore[arg-type]
-                view.redacted_tools,  # type: ignore[arg-type]
-                view.redacted_response_format,
-                retry_stats=retry_stats,
-                retry_reasons=retry_reasons,
-                strict_tool_json=strict_tool_json,
-                options=options,
-                attempt_tracker=attempt_tracker,
-                privacy_scope=scope,
-                privacy_reasoning_injected=injected_reasoning,
-                on_sent=on_sent,
-                privacy_policy=policy,
+        local_text: list[str] = []
+        local_reasoning: list[str] = []
+        raw_text: list[str] = []
+        raw_reasoning: list[str] = []
+
+        def restore_final(text: str, *, protect_structured: bool = False) -> str:
+            rehydrator = StreamRehydrator(
+                scope,
+                expected_generation=view.scope_generation,
+                issued_aliases=frozenset(accepted_aliases),
+                protect_structured=protect_structured,
             )
-        ) as stream:
-            async for event in stream:
-                if text_rehydrator is not None and isinstance(event, TextDelta):
-                    out_txt = text_rehydrator.feed(event.text)
-                    if out_txt:
-                        yield TextDelta(out_txt)
-                    continue
-                if reason_rehydrator is not None and isinstance(event, ReasoningDelta):
-                    out_rsn = reason_rehydrator.feed(event.text)
-                    if out_rsn:
-                        yield ReasoningDelta(out_rsn)
-                    continue
-                if isinstance(event, TurnComplete):
-                    if active is not None and sent_attempts:
-                        active.bind_calls(
-                            [call.id for call in event.turn.tool_calls],
-                            CallPrivacyBinding(
-                                scope, view.scope_generation, frozenset(accepted_aliases)
-                            ),
+            return rehydrator.feed(text) + rehydrator.flush()
+
+        try:
+            async with contextlib.aclosing(
+                self._stream_once_wire(
+                    view.redacted_messages,  # type: ignore[arg-type]
+                    view.redacted_tools,  # type: ignore[arg-type]
+                    view.redacted_response_format,
+                    retry_stats=retry_stats,
+                    retry_reasons=retry_reasons,
+                    strict_tool_json=strict_tool_json,
+                    options=options,
+                    attempt_tracker=attempt_tracker,
+                    privacy_scope=scope,
+                    privacy_reasoning_injected=injected_reasoning,
+                    on_sent=on_sent,
+                    privacy_policy=policy,
+                )
+            ) as stream:
+                async for event in stream:
+                    if isinstance(event, TextDelta):
+                        raw_text.append(event.text)
+                        out_txt = (
+                            text_rehydrator.feed(event.text) if text_rehydrator else event.text
                         )
-                    if reason_rehydrator is not None:
-                        rem_r = reason_rehydrator.flush()
-                        if rem_r:
-                            yield ReasoningDelta(rem_r)
-                    if text_rehydrator is not None:
-                        rem_t = text_rehydrator.flush()
-                        if rem_t:
-                            yield TextDelta(rem_t)
+                        if out_txt:
+                            local_text.append(out_txt)
+                            yield TextDelta(out_txt)
+                        continue
+                    if isinstance(event, ReasoningDelta):
+                        raw_reasoning.append(event.text)
+                        out_rsn = (
+                            reason_rehydrator.feed(event.text) if reason_rehydrator else event.text
+                        )
+                        if out_rsn:
+                            local_reasoning.append(out_rsn)
+                            yield ReasoningDelta(out_rsn)
+                        continue
+                    if isinstance(event, TurnComplete):
+                        binding = CallPrivacyBinding(
+                            scope, view.scope_generation, frozenset(accepted_aliases)
+                        )
+                        if active is not None and sent_attempts:
+                            active.bind_calls([call.id for call in event.turn.tool_calls], binding)
+                        if reason_rehydrator is not None:
+                            rem_r = reason_rehydrator.flush()
+                            if rem_r:
+                                local_reasoning.append(rem_r)
+                                yield ReasoningDelta(rem_r)
+                        if text_rehydrator is not None:
+                            rem_t = text_rehydrator.flush()
+                            if rem_t:
+                                local_text.append(rem_t)
+                                yield TextDelta(rem_t)
+                        # Do not modify vendor state/cache, IDs, or tool-call arguments.
+                        # TurnComplete is the canonical local text consumers persist.
+                        if policy.rehydrate_display_stream:
+                            visible_text, visible_reasoning = (
+                                "".join(local_text),
+                                "".join(local_reasoning),
+                            )
+                            full_text = (
+                                event.turn.content or visible_text
+                                if structured
+                                else visible_text
+                                if "".join(raw_text).startswith(event.turn.content)
+                                else restore_final(event.turn.content, protect_structured=True)
+                            )
+                            full_reasoning = (
+                                visible_reasoning
+                                if "".join(raw_reasoning).startswith(event.turn.reasoning)
+                                else restore_final(event.turn.reasoning)
+                            )
+                            # Some adapters deliver a final-only or extended result. Never
+                            # truncate canonical history to the emitted delta subset.
+                            if full_text.startswith(visible_text) and full_text != visible_text:
+                                yield TextDelta(full_text[len(visible_text) :])
+                            if (
+                                full_reasoning.startswith(visible_reasoning)
+                                and full_reasoning != visible_reasoning
+                            ):
+                                yield ReasoningDelta(full_reasoning[len(visible_reasoning) :])
+
+                            def restore_local_value(
+                                text: str, binding: CallPrivacyBinding = binding
+                            ) -> str:
+                                # Store only a private callable on AssistantTurn, not the scope
+                                # / lock itself (e.g. deepcopy of a turn stays safe).
+                                rehydrator = StreamRehydrator(
+                                    binding.scope,
+                                    expected_generation=binding.generation,
+                                    issued_aliases=binding.issued_aliases,
+                                )
+                                return rehydrator.feed(text) + rehydrator.flush()
+
+                            event = replace(
+                                event,
+                                turn=replace(
+                                    event.turn,
+                                    content=full_text,
+                                    reasoning=full_reasoning,
+                                    _privacy_model_content=event.turn.content,
+                                    _privacy_restore_text=restore_local_value,
+                                ),
+                            )
+                        yield event
+                        continue
                     yield event
-                    continue
-                yield event
+        except LLMError as exc:
+            if isinstance(exc.kind, str) and exc.kind.startswith("PRIVACY_"):
+                emit_blocked(exc.kind, view.attempt_id if not sent_attempts else None)
+            raise
 
     async def _stream_once_wire(
         self,

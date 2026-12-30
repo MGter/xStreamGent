@@ -8,20 +8,24 @@
  * - Project 标签与 L1 凭据不可逆标签格式化（绝不拼装 HTML）。
  */
 
-const CATEGORY_LABELS = Object.freeze({
-  project: { label: "Project", tone: "project" },
-  custom_term: { label: "你的词", tone: "term" },
-  custom_regex: { label: "自定义规则", tone: "term" },
-  workspace: { label: "工作区", tone: "path" },
-  home_user: { label: "用户名", tone: "path" },
-  unc_path: { label: "网络路径", tone: "path" },
-  email: { label: "邮箱", tone: "identity" },
-  url: { label: "URL", tone: "network" },
-  ssh_target: { label: "SSH", tone: "network" },
-  host: { label: "主机名", tone: "network" },
-  ip_cidr: { label: "IP / CIDR", tone: "network" },
-  ip: { label: "IP", tone: "network" },
-});
+import {
+  CATEGORY_LABELS, canonicalRedactionCategory, projectRedactionCounts,
+} from "./redaction_categories.js";
+
+const ALIAS_PATTERN = /^(?:\{\{(?:Project|[A-Z]+)_[a-z2-7]{12}\}\}|Project_[a-z2-7]{12})$/;
+const IRREVERSIBLE_PATTERN = /^<REDACTED:(?:private_key|jwt|api_key_sk|github_token|slack_token|google_api_key|aws_key|secret|url|url_secret|custom|overlap)>$/;
+
+function canonicalCardId(raw) {
+  if (typeof raw !== "string") return null;
+  if (raw.startsWith("alias:")) {
+    return ALIAS_PATTERN.test(raw.slice(6)) ? raw : null;
+  }
+  if (raw.startsWith("secret:")) {
+    const cat = canonicalRedactionCategory(raw.slice(7));
+    return cat ? `secret:${cat}` : "secret:other";
+  }
+  return null;
+}
 
 /**
  * 格式化右侧脱敏卡片徽章（纯数据，不含 HTML）。
@@ -32,14 +36,14 @@ export function formatCardBadge(card) {
   if (!card || typeof card !== "object") {
     return { label: "内置规则", tone: "neutral", irreversible: false };
   }
-  if (card.kind === "irreversible") {
-    return { label: "凭据（不可逆）", tone: "secret", irreversible: true };
-  }
-  const cat = String(card.category || "").toLowerCase();
-  if (CATEGORY_LABELS[cat]) {
-    return { ...CATEGORY_LABELS[cat], irreversible: false };
-  }
-  return { label: "内置规则", tone: "neutral", irreversible: false };
+  const category = canonicalRedactionCategory(card.category);
+  const spec = category ? CATEGORY_LABELS[category] : { label: "内置规则", tone: "neutral" };
+  const irreversible = card.kind === "irreversible" || spec.tone === "secret";
+  return {
+    label: irreversible ? `${spec.label}（不可逆）` : spec.label,
+    tone: spec.tone,
+    irreversible,
+  };
 }
 
 /**
@@ -70,15 +74,21 @@ export function createPreviewState({
   const orig = Array.from(String(originalText ?? ""));
   const red = String(redactedText ?? "");
   const safeSegments = Array.isArray(segments) ? segments : [];
-  const safeCards = Array.isArray(cards) ? cards.filter(c => c && typeof c === "object").map(c => ({
-    id: String(c.id || ""),
-    kind: c.kind === "irreversible" ? "irreversible" : "alias",
-    category: Object.hasOwn(CATEGORY_LABELS, String(c.category || "")) ? c.category : "",
-    count: Number.isSafeInteger(c.count) && c.count > 0 ? c.count : 0,
-    // Do not retain backend hints, locations or any arbitrary raw fields.
-    alias: /^(?:\{\{(?:Project|[A-Z]+)_[a-z2-7]{12}\}\}|Project_[a-z2-7]{12})$/.test(c.alias || "") ? c.alias : "",
-    placeholder: c.kind === "irreversible" ? "<REDACTED>" : "",
-  })) : [];
+  const safeCards = Array.isArray(cards) ? cards.filter(c => c && typeof c === "object").map(c => {
+    const category = canonicalRedactionCategory(c.category) || "";
+    const irreversible = c.kind === "irreversible" || CATEGORY_LABELS[category]?.tone === "secret";
+    return {
+      id: irreversible
+        ? `secret:${category || "other"}`
+        : canonicalCardId(c.id) || "",
+      kind: irreversible ? "irreversible" : "alias",
+      category,
+      count: Number.isSafeInteger(c.count) && c.count > 0 ? c.count : 0,
+      // Do not retain backend hints, locations, arbitrary IDs or any raw fields.
+      alias: !irreversible && typeof c.alias === "string" && ALIAS_PATTERN.test(c.alias) ? c.alias : "",
+      placeholder: irreversible ? "<REDACTED>" : "",
+    };
+  }) : [];
 
   const blocks = [];
   let collapsedIdx = 0;
@@ -87,6 +97,8 @@ export function createPreviewState({
   for (let i = 0; i < safeSegments.length; i += 1) {
     const seg = safeSegments[i] || {};
     const kind = String(seg.kind || "literal");
+    const category = canonicalRedactionCategory(seg.category) || "";
+    const irreversible = kind === "irreversible" || CATEGORY_LABELS[category]?.tone === "secret";
     const origStart = seg.orig_start;
     const origEnd = seg.orig_end;
     if (!["literal", "alias", "irreversible"].includes(kind)
@@ -95,8 +107,9 @@ export function createPreviewState({
         || typeof seg.text !== "string") throw new Error("invalid preview segments");
     cursor = origEnd;
     // Never reveal L1 or another irreversible interval in the left pane.
-    const origSlice = kind === "irreversible" ? "[不可逆内容已隐藏]" : orig.slice(origStart, origEnd).join("");
+    const origSlice = irreversible ? "[不可逆内容已隐藏]" : orig.slice(origStart, origEnd).join("");
     const redSlice = seg.text;
+    if (irreversible && !IRREVERSIBLE_PATTERN.test(redSlice)) throw new Error("invalid preview segments");
     if (kind === "literal" && redSlice !== origSlice) throw new Error("invalid preview segments");
 
     if (kind === "literal" && origSlice.length >= collapseLiteralMinChars) {
@@ -114,10 +127,12 @@ export function createPreviewState({
       blocks.push({
         type: "span",
         id: `span_${i}`,
-        kind,
-        category: String(seg.category || ""),
-        source: String(seg.source || ""),
-        cardId: seg.card_id ? String(seg.card_id) : null,
+        kind: irreversible ? "irreversible" : kind,
+        category,
+        source: ["builtin", "custom", "explicit-field", "project_title"].includes(seg.source) ? seg.source : "",
+        cardId: irreversible
+          ? `secret:${category || "other"}`
+          : canonicalCardId(seg.card_id),
         origText: origSlice,
         redText: redSlice,
       });
@@ -130,7 +145,7 @@ export function createPreviewState({
   return {
     blocks,
     cards: safeCards,
-    counts: counts && typeof counts === "object" ? { ...counts } : {},
+    counts: projectRedactionCounts(counts),
     revision: String(revision || ""),
     aliasScope: String(aliasScope || "per_export"),
     projectCount: Number.isFinite(projectCount) ? Number(projectCount) : 0,

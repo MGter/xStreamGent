@@ -3,10 +3,14 @@ import test from "node:test";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
+const categoriesUrl = "data:text/javascript;base64," + Buffer.from(fs.readFileSync(
+  fileURLToPath(new URL("../../src/xsgent/web/static/js/redaction_categories.js", import.meta.url)),
+  "utf8"
+)).toString("base64");
 const stateSrc = fs.readFileSync(
   fileURLToPath(new URL("../../src/xsgent/web/static/js/privacy_state.js", import.meta.url)),
   "utf8"
-);
+).replace("./redaction_categories.js", categoriesUrl);
 const panelSrc = fs.readFileSync(
   fileURLToPath(new URL("../../src/xsgent/web/static/js/privacy_panel.js", import.meta.url)),
   "utf8"
@@ -117,4 +121,26 @@ test("privacy sends are not counted at check time; rejects unbound and malformed
   st = reducePrivacyEvent(st, { type: "privacy/status", session: "a", enabled: false });
   assert.equal(st.enabled, false);
   assert.equal(st.statusKnown, true);
+});
+
+test("fractional processing latency and all canonical/legacy category names survive projection", () => {
+  let st = createPrivacyStatsState({ sessionId: "fraction" });
+  const base = { session: "fraction", request_id: "req_1", attempt_id: "a_1" };
+  st = reducePrivacyEvent(st, { ...base, type: "privacy/request_checked", processing_ms: 0.125 });
+  st = reducePrivacyEvent(st, { ...base, type: "privacy/request_checked", processing_ms: 0.125 });
+  st = reducePrivacyEvent(st, { ...base, attempt_id: "a_2", type: "privacy/request_checked", processing_ms: 1.5 });
+  st = reducePrivacyEvent(st, { ...base, attempt_id: "bad", type: "privacy/request_checked", processing_ms: Infinity });
+  assert.equal(st.totalProcessingMs, 1.625);
+  assert.equal(st.processingSamples, 2);
+  const all = {
+    aws_key: 1, aws_access_key: 2, url_secret_query: 1, private_ip: 1, public_ip: 1,
+    path: 1, username: 1, home: 1, internal_host: 1,
+    custom_keyword: 1, custom_term: 1, custom_pattern: 1, custom_regex_17: 1,
+    "raw private label": 5,
+  };
+  st = reducePrivacyEvent(st, { ...base, type: "privacy/request_sent", counts: all });
+  assert.deepEqual(st.categoryCounts, {
+    aws_key: 3, url_secret_query: 1, private_ip: 1, public_ip: 1,
+    path: 1, username: 1, home: 1, internal_host: 1, custom_keyword: 2, custom_pattern: 2,
+  });
 });

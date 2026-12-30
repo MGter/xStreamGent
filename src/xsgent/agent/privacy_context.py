@@ -13,6 +13,7 @@ from xsgent.privacy_proxy import (
     PrivacyPolicySnapshot,
     PrivacyScope,
 )
+from xsgent.redaction_categories import project_redaction_counts
 
 if TYPE_CHECKING:
     from xsgent.agent.session import Session
@@ -134,47 +135,5 @@ def safe_privacy_event(event: dict[str, Any]) -> dict[str, Any] | None:
             out[name] = value
     counts = event.get("counts")
     if isinstance(counts, dict):
-        safe_categories = {
-            "secret",
-            "private_key",
-            "jwt",
-            "api_key_sk",
-            "github_token",
-            "slack_token",
-            "google_api_key",
-            "aws_access_key",
-            "auth_header",
-            "cookie_header",
-            "bearer",
-            "url_credential",
-            "url_secret_query",
-            "secret_kv",
-            "secret_kv_numeric",
-            "url",
-            "host",
-            "ssh_target",
-            "email",
-            "workspace",
-            "home",
-            "path",
-            "username",
-            "internal_host",
-            "private_ip",
-            "public_ip",
-            "ipv6",
-            "project",
-            "custom_keyword",
-            "custom_pattern",
-            "overlap",
-            "secret_field",
-            "known_secret",
-        }
-        out["counts"] = {
-            name: min(value, 2**31 - 1)
-            for name, value in counts.items()
-            if name in safe_categories
-            and isinstance(value, int)
-            and not isinstance(value, bool)
-            and value >= 0
-        }
+        out["counts"] = project_redaction_counts(counts)
     return out

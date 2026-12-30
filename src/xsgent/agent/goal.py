@@ -490,6 +490,7 @@ async def _run_evaluation(
 ) -> GoalEvaluation:
     deltas: list[str] = []
     final_content: str | None = None
+    completed_turn = None
     finish_reason: str | None = None
     usage = None
     protocol = getattr(llm, "api_kind", None)
@@ -500,7 +501,8 @@ async def _run_evaluation(
                 deltas.append(event.text)
             elif isinstance(event, TurnComplete):
                 trace.response_model = event.turn.response_model
-                final_content = event.turn.content
+                completed_turn = event.turn
+                final_content = event.turn.parser_content
                 finish_reason = getattr(event, "finish_reason", None)
                 usage = event.usage
     except Exception as exc:  # 模型/网络失败都转成评估错误
@@ -542,7 +544,13 @@ async def _run_evaluation(
         # 评估调用也是真实模型调用，计入会话累计用量（因此也算进本目标的用量）
         session.record_usage(usage, model=model, purpose="goal_eval")
     raw = final_content if final_content is not None else "".join(deltas)
-    return parse_goal_evaluation(raw)
+    result = parse_goal_evaluation(raw)
+    if completed_turn is not None:
+        reason = completed_turn.restore_text_value(result.reason)
+        if len(reason) > MAX_GOAL_REASON_CHARS:
+            reason = reason[:MAX_GOAL_REASON_CHARS].rstrip() + "…"
+        result = replace(result, reason=reason)
+    return result
 
 
 def updated_goal(goal: GoalState, **changes: Any) -> GoalState:

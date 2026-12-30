@@ -107,3 +107,43 @@ def test_r16_audit_redact_test_enforces_auth_same_origin_and_8192_limit(
         headers={"origin": "http://testserver"},
     )
     assert too_long.status_code == 400
+
+
+def test_preview_category_names_match_runtime_and_hints_do_not_echo_prefixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xsgent.app.audit.redact import RedactRulesConfig, save_redact_rules_config
+
+    client = _make_authed_client(tmp_path, monkeypatch)
+    save_redact_rules_config(
+        RedactRulesConfig(legacy_regex_patterns=["trial-regex-value"]),
+        preserve_legacy_regex=False,
+    )
+    keyword = "SyntheticKeyword"
+    project = "SyntheticProject"
+    aws = "AKIA" + "A" * 16
+    sample = (
+        f"{keyword} {project}\n{aws}\n10.12.13.14\n240.1.2.3\n"
+        "https://example.invalid/path?token=test-query-value\ntrial-regex-value"
+    )
+    resp = client.post(
+        "/api/audit/redact-rules/test",
+        json={"sample": sample, "profile": "strict", "keywords": [keyword],
+              "project_titles": [project]},
+        headers={"origin": "http://testserver"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert set(body["counts"]) == {
+        "custom_keyword", "project", "aws_key", "private_ip", "public_ip",
+        "url_secret_query", "custom_pattern",
+    }
+    assert body["counts"] == body["redaction"]["by_kind"]
+    for name in (keyword, project, aws, "test-query-value", "trial-regex-value"):
+        assert name not in resp.text
+    for card in body["cards"]:
+        assert card["category"] in body["counts"]
+        if card["category"] in ("custom_keyword", "project"):
+            assert card["masked_hint"] == "•••"
+        if card["kind"] == "irreversible":
+            assert "masked_hint" not in card

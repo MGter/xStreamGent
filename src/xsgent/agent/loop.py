@@ -4692,6 +4692,10 @@ class Agent:
                 remaining = provider_fn()
                 if remaining is not None:
                     guard_kwargs["remaining_seconds"] = remaining
+        if isinstance(self._llm, LLM) and self._output_schema is not None:
+            # Local schema validation must see exact model text, including JSON
+            # scalars. Do not change the provider request's response_format.
+            guard_kwargs["preserve_model_text"] = True
         if enforce_effort or isinstance(self._llm, LLM):
             # 即使调频关闭也显式传入 Agent 的基准档位，避免共享模型池被其他 Agent 改档。
             guard_kwargs["reasoning_effort"] = (
@@ -4800,6 +4804,7 @@ class Agent:
         privacy_ctx = ACTIVE_PRIVACY_CONTEXT.get()
         prepared = None
         preparation_error: str | None = None
+        block_reason_code = "PRIVACY_INVALID_ARGS"
         if call.name == "run_command":
             try:
                 validate_run_command_payload(call.arguments)
@@ -4840,6 +4845,7 @@ class Agent:
                 if call.name == "run_command":
                     validate_run_command_payload(call.arguments)
             except PrivacyExecutionError as exc:
+                block_reason_code = exc.code
                 preparation_error = f"[{exc.code}] {exc}"
             except ValueError:
                 preparation_error = "[PRIVACY_INVALID_ARGS] 还原后参数不合法。"
@@ -4853,7 +4859,7 @@ class Agent:
                         "type": "privacy/tool_blocked",
                         "call_id": call.id,
                         "tool_name": call.name,
-                        "reason_code": "PRIVACY_INVALID_ARGS",
+                        "reason_code": block_reason_code,
                     }
                 )
             result = "错误：" + preparation_error

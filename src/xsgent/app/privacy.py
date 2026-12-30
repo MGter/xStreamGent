@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,7 +22,11 @@ def privacy_policy_for_session(
     cfg = settings.privacy_proxy
     if not cfg.enabled:
         return PrivacyPolicySnapshot()
-    workspaces = {root for root in (session.cwd, *roots) if root}
+    # Include configured additional writable directories for every model call
+    # (main turn, manual compaction and suggestions), not just the main root.
+    extra_roots = tuple(str(p) for p in settings.additional_dirs)
+    all_roots = tuple(dict.fromkeys((*roots, *extra_roots)))
+    workspaces = {root for root in (session.cwd, *all_roots) if root}
     titles = {project_title_from_workspace(session.cwd, session.remote)}
     # Existing inventory, no additional project database or raw mapping store.
     if cfg.mask_project_titles:
@@ -31,7 +36,7 @@ def privacy_policy_for_session(
                     entry.get("place") or entry.get("workspace"), entry.get("remote")
                 )
             )
-        titles.update(project_title_from_workspace(root) for root in roots)
+        titles.update(project_title_from_workspace(root) for root in all_roots)
     try:
         rules = load_redact_rules_config(strict_fail=True)
         terms = (
@@ -82,3 +87,12 @@ def privacy_policy_for_session(
         rehydrate_display_stream=cfg.rehydrate_display_stream,
         config_revision=rules.revision,
     )
+
+
+async def privacy_policy_for_session_async(
+    settings: Settings, session: Session, *, roots: tuple[str, ...] = ()
+) -> PrivacyPolicySnapshot:
+    """Keep rule-file reads and locks off the event loop; disabled path is a no-op."""
+    if not settings.privacy_proxy.enabled:
+        return PrivacyPolicySnapshot()
+    return await asyncio.to_thread(privacy_policy_for_session, settings, session, roots=roots)

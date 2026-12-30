@@ -18,6 +18,7 @@ from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, R
 from starlette.routing import Route
 
 from xsgent.app.audit.economics import effective_model_prices, price_snapshot_revision
+from xsgent.redaction_categories import canonical_redaction_category, project_redaction_counts
 from xsgent.web.hub import Hub, HubError, View
 from xsgent.web.read_cache import (
     sessions_dir_fingerprint,
@@ -1010,18 +1011,18 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 segments_out: list[dict[str, Any]] = []
                 for seg in result.segments:
                     card_id: str | None = None
+                    category = canonical_redaction_category(seg.category) or ""
                     if seg.kind == "alias":
                         card_id = f"alias:{seg.text}"
                         if card_id not in cards_by_id:
-                            orig_slice = sample[seg.orig_start : seg.orig_end]
-                            masked_hint = ""
-                            if seg.category in ("custom_term", "project") and len(orig_slice) >= 2:
-                                masked_hint = orig_slice[0] + ("•" * min(len(orig_slice) - 1, 8))
+                            # Never return an original prefix or length, even
+                            # for a caller-supplied Project/keyword test case.
+                            masked_hint = "•••" if category in ("custom_keyword", "project") else ""
                             cards_by_id[card_id] = {
                                 "id": card_id,
                                 "kind": "alias",
                                 "alias": seg.text,
-                                "category": seg.category,
+                                "category": category,
                                 "source": seg.source,
                                 "count": 0,
                                 "locations": ["$.sample"],
@@ -1029,13 +1030,13 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                             }
                         cards_by_id[card_id]["count"] += 1
                     elif seg.kind == "irreversible":
-                        card_id = f"secret:{seg.category}"
+                        card_id = f"secret:{category or 'other'}"
                         if card_id not in cards_by_id:
                             cards_by_id[card_id] = {
                                 "id": card_id,
                                 "kind": "irreversible",
                                 "placeholder": seg.text,
-                                "category": seg.category,
+                                "category": category,
                                 "source": "builtin",
                                 "count": 0,
                                 "locations": ["$.sample"],
@@ -1045,7 +1046,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                         {
                             "kind": seg.kind,
                             "text": seg.text,
-                            "category": seg.category,
+                            "category": category,
                             "source": seg.source,
                             "orig_start": seg.orig_start,
                             "orig_end": seg.orig_end,
@@ -1054,12 +1055,19 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                             "card_id": card_id,
                         }
                     )
+                report = rep.to_dict()
+                report["by_kind"] = project_redaction_counts(rep.by_kind)
+                report["sample_locations"] = [
+                    {"kind": category, "count": row["count"], "path": "$.sample"}
+                    for row in rep.locations[:20]
+                    if (category := canonical_redaction_category(row["kind"])) is not None
+                ]
                 return {
                     "redacted_text": result.text,
-                    "redaction": rep.to_dict(),
+                    "redaction": report,
                     "segments": segments_out,
                     "cards": list(cards_by_id.values()),
-                    "counts": dict(result.counts),
+                    "counts": project_redaction_counts(result.counts),
                     "revision": base_cfg.revision,
                     "alias_scope": test_cfg.alias_scope,
                     "mask_project_titles": test_cfg.mask_project_titles,

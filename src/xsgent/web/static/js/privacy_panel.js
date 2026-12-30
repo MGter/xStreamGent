@@ -4,6 +4,8 @@
  * 全部 DOM 写入仅使用 textContent，绝不展示任何原文、首字符或 L1 秘密去重数。
  */
 
+import { CATEGORY_LABELS, canonicalRedactionCategory } from "./redaction_categories.js";
+
 export function renderPrivacyStatsPanel(container, state) {
   if (!container || !state) return;
   container.replaceChildren();
@@ -38,7 +40,7 @@ export function renderPrivacyStatsPanel(container, state) {
     ["已检查请求", String(state.totalRequestsChecked || 0)],
     ["已发送请求", String(state.totalRequestsSent || 0)],
     ["已拦截请求", String(state.totalRequestsBlocked || 0)],
-    ["平均检查耗时", state.processingSamples ? `${Math.round(state.totalProcessingMs / state.processingSamples)} ms` : "—"],
+    ["平均检查耗时", state.processingSamples ? `${Number((state.totalProcessingMs / state.processingSamples).toFixed(3))} ms` : "—"],
     ["总脱敏命中", String(state.totalHits || 0)],
     ["Project 脱敏", String(state.projectHits || 0)],
     ["凭据遮盖（不可逆）", String(state.secretHits || 0)],
@@ -64,8 +66,10 @@ export function renderPrivacyStatsPanel(container, state) {
     const list = document.createElement("ul");
     list.className = "privacy-stats-categories";
     for (const [cat, count] of catEntries) {
+      const canonical = canonicalRedactionCategory(cat);
+      if (!canonical || !Number.isSafeInteger(count) || count <= 0) continue;
       const li = document.createElement("li");
-      li.textContent = `${cat}: ${count}`;
+      li.textContent = `${CATEGORY_LABELS[canonical].label}: ${count}`;
       list.appendChild(li);
     }
     wrap.appendChild(list);
