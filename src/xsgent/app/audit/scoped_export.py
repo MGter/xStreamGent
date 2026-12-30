@@ -51,7 +51,8 @@ from xsgent.config import ModelPrice
 ContentMode = Literal["stats_only", "full_text"]
 ExportProgress = Callable[[str, int, int], None]
 ExportCancelled = Callable[[], bool]
-VALID_EXPORT_SECTIONS: tuple[str, ...] = ("model", "harness", "user", "rsi")
+DEFAULT_EXPORT_SECTIONS: tuple[str, ...] = ("model", "harness", "user", "rsi")
+VALID_EXPORT_SECTIONS: tuple[str, ...] = (*DEFAULT_EXPORT_SECTIONS, "execution_trace")
 
 MAX_EXPORT_SESSIONS = 200
 MAX_READ_BYTES = 200 * 1024 * 1024  # 200 MiB
@@ -436,7 +437,7 @@ def _read_snapshot(
 
 def _normalized_sections(selection: ExportSelection) -> tuple[str, ...]:
     if selection.include_sections is None:
-        return VALID_EXPORT_SECTIONS
+        return DEFAULT_EXPORT_SECTIONS
     seen: list[str] = []
     for item in selection.include_sections:
         if item not in VALID_EXPORT_SECTIONS:
@@ -1055,6 +1056,7 @@ def build_scoped_artifacts(
         else {}
     )
     allowed_session_ids: set[str] = {cand.session_id for cand in preview.sessions}
+    trace_session_inputs: list[tuple[str, list[dict[str, Any]]]] = []
     for index, cand in enumerate(preview.sessions):
         _check_cancelled(cancelled)
         if progress is not None:
@@ -1115,6 +1117,8 @@ def build_scoped_artifacts(
         )
         ws_dir = red_session.alias("WS", cand.workspace or "unknown")
         sess_dir = red_session.alias("SESSION", cand.session_id)
+        if "execution_trace" in sections:
+            trace_session_inputs.append((sess_dir, selected_events))
         base_dir = f"hierarchy/{day_dir}/{ws_dir}/{sess_dir}"
         sess_files: list[str] = []
         if "model" in sections:
@@ -1296,6 +1300,20 @@ def build_scoped_artifacts(
         projections["choices"] = "summary/choices.json"
     if "harness" in sections:
         projections["traces"] = "summary/traces.json"
+    if "execution_trace" in sections:
+        from xsgent.app.audit.trace_export import project_execution_trace
+
+        chrome_trace_doc, trace_summary_doc = project_execution_trace(
+            trace_session_inputs,
+            alias_fn=red_session.alias,
+            include_cost=selection.include_cost,
+            prices=price_snapshot,
+            check_cancelled=lambda: _check_cancelled(cancelled),
+        )
+        put("traces/execution_trace.chrome.json", dump(chrome_trace_doc))
+        put("traces/trace_summary.json", dump(trace_summary_doc))
+        projections["execution_trace"] = "traces/execution_trace.chrome.json"
+        projections["trace_summary"] = "traces/trace_summary.json"
     summary = {
         "content_mode": "stats_only",
         "session_count": len(stats_rows),
@@ -1308,6 +1326,9 @@ def build_scoped_artifacts(
             "rsi": "projected_allowlist" if "rsi" in sections else "omitted",
             "choices": "projected_allowlist" if "user" in sections else "omitted",
             "traces": "projected_allowlist" if "harness" in sections else "omitted",
+            "execution_trace": (
+                "projected_allowlist" if "execution_trace" in sections else "omitted"
+            ),
             "cost": cost_cov,
         },
     }
@@ -1343,6 +1364,9 @@ def build_scoped_artifacts(
             "traces": ("observed" if trace_fp is not None else "unknown")
             if "harness" in sections
             else "omitted",
+            "execution_trace": (
+                "projected_allowlist" if "execution_trace" in sections else "omitted"
+            ),
             "cost": cost_cov,
         },
         "scope": {
