@@ -1,7 +1,7 @@
-# xStreamGent LLM 原生操作系统内核设计 v1.1
+# xStreamGent LLM 原生操作系统内核设计 v1.2
 ## 从 LLM 第一性特征推导执行、事件、生命周期、预算、缓存与工程可观测性
 
-**基准：v0.35.0 / 18ab231（2026-12-31）**
+**基准：v0.36.1 / ed10d19（2026-12-31）；v0.35.0 / 18ab231 为原始历史设计基线。**
 **状态：远期设计方案，不代表已实现；先按 [审定实施手册](event-driven-trace-cache-implementation-PLAN.md) 和 [Core 收敛 PLAN](loop-core-consolidation-PLAN.md) 推进，不另建调度系统。**
 **建议归档位置：`docs/designs/event-driven-execution-kernel-PLAN.md`，关联 0038/0042/0048-48D/0051-C1、0047-RC 与《loop.py 内核稳定化实施手册 v2.0》。**
 
@@ -98,7 +98,7 @@ Linux 的 eventfd 是计数器型 fd，读写使用 8 字节值；本项目不�
 
 ## 2. 现有基座：这是收敛，不是推倒重来
 
-| 部分 | v0.35.0 现有代码 | 复用/补齐 |
+| 部分 | 现有代码（v0.36.1 核对） | 复用/补齐 |
 |---|---|---|
 | 执行与回合 | agent/loop.py、round_phases.py、kernel/round_state.py、settlement.py | 保留 RoundTransaction、ToolBatchSettlement；未来在其外收敛统一生命周期 |
 | 状态与环境 | session.py / storage、kernel/workspace_state.py | 保留唯一会话历史、版本、缓存、恢复事实 |
@@ -108,11 +108,11 @@ Linux 的 eventfd 是计数器型 fd，读写使用 8 字节值；本项目不�
 | 主线输入/回投 | loop.py 的 _drain_new_interjections/_inject_interjections、_deliver_web_result、_HardSteerInterrupt | 保留 tool call/result 成对与 request_id 隔离；统一安全点接入 |
 | 持久输入 | app/inbox.py InboxStore，STAGED/QUEUED/CLAIMED、幂等、恢复 | L3 已有可靠输入队列。Core 通过窄接口使用，L1 不得倒置 import L3 |
 | 冰冻 | freeze.py 的 FreezeController/Registry，回合等待、父子进程组冻结与解冻 | 已具备主会话 Freeze，区分安全 Pause 与实际进程冻结，不引入第二套 Freeze |
-| 资源 | kernel/budget.py BudgetController、llm.py SpendBudget/ACTIVE_SPEND_BUDGET、BranchEngine token 计量 | 先核对共享预算与请求计量，缺少的 reservation 仅补在事实源拥有者 |
+| 资源 | kernel/budget.py BudgetController、llm.py SpendBudget/ACTIVE_SPEND_BUDGET、BranchEngine token 计量 | 09 已提供可信 reservation/reconcile 原语；真实并发模型接线仍未启用，详见 §8.4 |
 | 异步生产者 | background.py 的 on_exit、WebHub 的 scheduler/任务队列 | 使用既有回执/状态；只有明确的续跑策略才唤醒模型 |
 | 性能与审计 | branch/run_trace.py RunTrace、telemetry.py TurnAccumulator、loop.py merge_intervals_ms、app/audit/scoped_export.py 的 summary/traces.json | 先利用现有记录建立 Trace 投影，审计与性能诊断共享因果 ID |
 
-当前关键限制：常规主回合仍在 loop.py:2688 无条件初始化 BranchEngine。该问题由上一份 PR-3a/3b PLAN 先解决（包含 runtime_config/commands/turns 的传递导入和恢复兼容）；在此基础上讨论统一执行契约。本稿不是绕开该工作另建 ExecutionEngine 的理由。
+原始 v0.35.0 的常规主回合会无条件初始化 BranchEngine。v0.36.1 已接入 PR-3a/3b 首批：新鲜 direct 正常回合不加载 engine/router，显式分支与真实恢复资料才触发；本地已验证，原生 CI 见 current-status。PR-3c 状态所有权仍待完成。下面的后台任务/唤醒/资源原语是目标契约，不代表目前已经支持后台自治或无阻塞主会话。禁止绕开现有收敛另建 ExecutionEngine。
 
 ---
 
@@ -120,12 +120,14 @@ Linux 的 eventfd 是计数器型 fd，读写使用 8 字节值；本项目不�
 
 | 实体 | 业务含义 | 生命周期与所有权 |
 |---|---|---|
-| Session | 长期上下文、会话历史、用户配置与权限引用 | SessionStore；可有多个先后执行的任务，Session idle 并非执行单元等待 |
+| Session | 长期交互空间、会话历史、用户配置与权限引用 | SessionStore；可关联多个任务，但同一可变会话历史仅一个写者；Session idle 并非执行单元等待 |
 | ExecutionUnit | 一次有明确目的与结算的可调度执行：主回合/分支 run/受控后台任务 | 逻辑 unit_id + run_generation；现有回合与分支拥有者产生，不是新数据库 |
 | ExecutionGroup | 一个根执行及其子执行的资源/取消树 | group_id、parent_unit_id、并发额度、已授权预算与取消范围；资源拥有者唯一 |
 | Envelope/Event | 有明确来源、目标和因果链的消息或控制信号 | 现有事件/邮件源的事实引用；可靠性分类决定落盘及确认方式 |
 
-一个 Session 可以没有运行中的 ExecutionUnit，或先后拥有 U1、U2、U3。子任务拥有独立的 session 或可证明隔离的上下文；它与根运行共享 group，而不是共享所有可变对象。一个 unit 可以多轮调用模型、执行工具、等待审批并结束；RoundTransaction 表示内部回合结算，不被 ExecutionUnit 取代。用户 Fork 是新 session 身份，复制已允许的历史/上下文而非复制进行中的审批授权、写者租约或私有回执。
+一个 Session 可以没有运行中的 ExecutionUnit，或先后拥有 U1、U2、U3，也可关联在独立上下文中并行工作的后台单元。子任务拥有独立的 session 或可证明隔离的上下文；它与根运行共享 group，而不是共享所有可变对象。一个 unit 可以多轮调用模型、执行工具、等待审批并结束；RoundTransaction 表示内部回合结算，不被 ExecutionUnit 取代。用户 Fork 是新 session 身份，复制已允许的历史/上下文而非复制进行中的审批授权、写者租约或私有回执。
+
+**LLM 原生的逻辑线程**：传统线程执行预先写好的指令，而 ExecutionUnit 在合法检查点根据 Observation 由 LLM 产生下一份 Proposal，内核 Gate 后执行，真实结果再次输入决策。它是运行时生成下一步指令的有界执行，而非运行时重写内核、任意执行自生成程序或不断轮询模型。Session 是长寿命交互容器，ExecutionUnit 是有起止、预算、上下文和取消边界的逻辑线程；空闲 Session 不常驻推理。异步执行、反向通知和资源仲裁的三个原语见 §8.1–8.6。
 
 ### 3.1 执行状态与等待原因分成四个轴
 
@@ -286,6 +288,104 @@ B 结算后依赖就绪，主模型在安全点拿到两份带事实引用的总
 - 依赖就绪、并发槽可用、预算且任务未被禁止才 dispatch。等待审批或等待 join 不占用正在调用 LLM 的 semaphore；工作树 lease 按其真实写者状态持有，不能因等待就无条件释放。
 - Cancel 传播树必须保留 inherited 责任与 owner 边界：父取消通常传递给本轮受其管理的子执行，借用外部任务不误杀。保留 pending_settlement、release ack、终止进程树证据与现有恢复语义。
 
+### 8.1 三个原语：使交互与执行真正解耦
+
+**目标体验**：用户要求后台分析 A 后立即可以继续在同一交互 Session 问 B；A 在独立上下文依既有授权推进，结束产生可查询回执，用户无需反复询问进度。内核只提供机制，是否委派、使用何模型、什么时候请求进一步决策由可选编排策略决定。不是每个 Session 永久运行一个 AI，更不是给每条消息额外开模型。
+
+| 原语 | LLM 特性推导 | Core 必须保障 | 编排层自行决定 |
+|---|---|---|---|
+| P1 独立执行单元（detach） | F2/F6/F7/F10：上下文隔离、付费流不可抢占、工作可长于交互 | 任务身份与运行代次、独立上下文及 writer lease、终态和真实可查询回执 | 是否后台化、任务分解、模型选择、交付契约 |
+| P2 持久消息/受控唤醒（notify/await） | F6/F8/F11：远程等待、数据不等于授权、事件无需推理 | durable fact→通知→唯一领取→结算，因果、去重、恢复与授权 | 默认只通知，或在已有任务授权内等待/续跑 |
+| P3 有界资源准入（admit/reserve） | F5/F6/F9：真实调用收费、路由差异、长流占槽 | 同一资源账本、可信上界、交互优先、未知费用阻止新增发送 | 交互槽上限、后台预算分配、缓存友好排序 |
+
+这些动词是接口语义，不是要新增三个 Manager、三个数据库或三个常驻 LLM 工具。P1–P3 复用 §3 的四种实体；下面的任务契约属于 ExecutionGroup/既有任务记录的关联字段，不引入第五套执行状态机。
+
+### 8.2 P1：任务身份、前台/后台执行与交互入口
+
+区分逻辑任务与某次运行：`task_id` 是稳定业务身份，关联持久授权目标、acceptance、所属 session/group；`unit_id + generation` 是本次执行身份。一个任务可以经过多次合法恢复/明确重试；旧运行回执仍需原账本结算，但不能把旧结果挂到新任务上。任务不是 Session，启动新前台问答不等于取消、替换或重新授权后台任务。字段建议如下（已有同义字段直接用，逐项验证实际 owner，不强制新类）：
+
+| 字段组 | 内容 | 权威 |
+|---|---|---|
+| 身份与目标 | task_id、owner session、group_id、目标、acceptance、input/context ref | 现有任务/分支记录及 SessionStore |
+| 授权与资源 | 权限/接收域引用、workspace/write policy、预算引用与限额、deadline、最大续跑次数 | 权限与资源拥有者；授权来自可信控制面 |
+| 当前执行 | unit_id、generation、lease、checkpoint ref、state/outcome/settlement | RoundTransaction 或 BranchEngine |
+| 交付 | fact/result ref、提交版本、delivery receipt、pending settlement | 原工具/工作树/验证/任务拥有者 |
+
+**后台化必须发生在安全边界**：前台模型提议或用户明确发起 → Gate 验证目标、权限、额度及隔离能力 → durable task record/唯一 operation_id → 独立 unit 领取并运行 → 前台收到 accepted/queued 回执即可结束或继续其他无冲突工作。accepted 只是已受理，不是已完成。不得对任意正在流式生成的旧 Agent 直接 detach、迁移协程栈或假装无损切断远端请求；可等待闭合点再移交，必要时原运行明确结束后从检查点起新代次。
+
+- 前台共享同一交互历史时只允许一个 writer，复用 SessionLease/SessionStore；后台使用独立 session 或独立且可证明隔离的已有分支历史。主 UI 聚合任务列表与通知只是投影，不把两个模型同时写进同一 transcript。用户在 A 运行期间问 B，B 启动独立前台回合；若前台自身仍忙，输入入队或按已有硬转向规则处理，不开第二个同历史写者。
+- 上下文按目标传递最小必要证据/快照，禁止共享可变 Agent、工具缓存、LLM 客户端请求状态、未闭合 tool_calls；消息进入主线须在协议安全点。前台新话题不会默认广播给 A；明确指令通过目标 task_id 进入其信封，只有已授权交互才是任务修订。
+- 工作区只读可共享受控快照；互相冲突的写操作需工作树或真实资源排他 lease。LLM 并发不等于命令、网络、Git 提交也可并行。交付由当前 workspace revision、验证及依赖闭包决定，不因后台报告完成自动合入。
+- 用户只取消当前前台回复，默认不误杀此前明确独立受理的后台 A；cancel(task/group) 针对指定任务与其继承子单元，cancel all 才全局停止。任务若依附前台、未获独立后台授权，仍按原父子取消契约传播。后台独立不是突破原任务权限或预算，不因聊天切换延伸授权。
+- 浏览器断线与任务结束是不同状态：应用服务仍存活可续跑已受理工作，UI 通过权威快照重连；服务崩溃后只有持久检查点与已证明不再活跃的 owner 才能恢复，远端未结算调用保留 unknown。首期同一服务进程内 asyncio 实现，不等于系统级 daemon、跨机器迁移或关机仍在运行。
+
+### 8.3 P2：可靠交付、反向通知和自动唤醒
+
+采用 §4/5 的既有信封/InboxStore 契约；InboxStore 当前主要保存用户/恢复输入，不能假设任意后台结果已经支持这一语义。先选一个后台退出或分支完成路径，用最小扩展实现下面序列，并保留原 owner：
+
+1. 完成者先提交实际事实及结算状态，生成稳定事件身份（原 owner + task_id + generation + 终态/回执版本）。记录受理时目标与授权；不能靠模型提供的字符串决定 receiver。
+2. 如果业务事实和可消费通知同一存储事务可一起提交，则原子提交；跨不同已有存储时，必须保证事实内已有可重放的投递标识/目标，恢复器按确定性 ID 重建未 ACK 的通知。不能宣称两次独立写盘就是事务，也不能要求每次查询历史 Session 调 LLM 或实例化 BranchEngine。
+3. 仅在有可靠事件持久化证据时通知等待者；唤醒是 hint，消费者读取真实谓词。进度可合并，终态/审批/取消保留。消息投递重试去重；旧 generation 只能结算原 run 或投影历史。
+4. 消费者在唯一 owner/lease 下 claim(event_id, target generation)，校验目标、状态、generation、policy、依赖及用户授权。采用 notify_only、resume_waiting 或 authorized_continue 三态（§5.2）。对同一已存在任务的等待解除与新一轮付费自主运行必须区分。claim 之后暂停/撤权/取消优先要求重新校验。
+5. 提交实际消费结果/续跑 operation receipt 后 ACK。重启若“事实已提交、通知未投递”则重建；若“已领取但未发送”可安全释放/重新领取；若“已发送、回执未知”则只恢复核对，不自动重发收费模型/不可逆工具；若“已结算、ACK 尚未写”则重放 ACK，不二次执行。未知来源或丢失事实引用不得被转换成成功终态。
+
+默认后台终态只产生人可读通知 + 稳定 result ref，零 LLM 调用；已有等待者按真实条件唤醒；空闲 Session 自动续跑仅本任务授权，带 deadline、最大次数、剩余额度、当前权限、可验证检查点，全程可撤回。根据同一终态 identity 单次消耗 wake entitlement，不以重启、重连、重复通知、模型自行输出“请唤醒”重新授予。新一轮 LLM 有独立 attempt 记录与新的请求预算，超过任一限制只通知。无事件无模型，无任意定时轮询；恢复/Scheduler 使用已有生命周期触发器，不给每个历史 Session 一个常驻协程。
+
+### 8.4 P3：共享预算、交互优先与可证明的并行
+
+**v0.36.1 实际状态**：`llm.py` 的 `SpendBudget.verified_reservation/mark_sent/settle` 与 `BranchEngine.verified_token_reservation` 已实现受限可信原语（09 修订）。生产模型请求仍由 `serial_admission` 串行护栏控制；未覆盖完整实际 attempt/价格/重试上界，也未证明共享 LLM 客户端并发隔离。详见[审定实施手册的 09 记录](event-driven-trace-cache-implementation-PLAN.md)。P3 是该原语的后续可信生产接线，不再写第三份预算账本。
+
+**资源分离**：同时约束 provider/account 实际请求槽、任务组 Token/USD、上层授权总额及 workspace/tool lease；等待式阻塞不占已结束的模型请求槽，但仍可能占工具进程或 writer。整个后台任务存在不等于持续占模型槽。主/子模型切换需重新报价和能力校验，已有预留不能跨未知路由复用。
+
+预算流程（设计伪码；不是新公开接口）：
+
+```text
+ready unit -> 当前授权/快照 -> 可信路线 + attempt 上界报价
+    -> 同一预算 owner 原子取得 Token/USD reservation 与请求槽
+    -> 发送边界再核验权限、generation、期限、价格、reservation
+    -> 持久化可恢复的 send intent/unknown 标记 -> 实际发包
+    -> 真实 usage/所有物理 attempts -> 幂等 settle -> 释放本次槽
+```
+
+- 任何给定预算作用域内，已知实际消耗 + 活跃的已验证预留不得越过授权上界，Token 和 USD 分别约束；嵌套组从同一池受理，父/子账项不得重复累计。避免先拿一份额度再无限等待另一资源，使用协调 owner 或固定获取顺序 + 失败立即归还未发送预留；不可持有全局锁等待完整工具任务。
+- 1B 必须证明实际缓存写入/读取、uncached input、真实输出限制、重试 fallback/物理 attempt 及价格，逐次核对 provider 是否实际采用该限制。无可验证报价、未知 usage、越界或存在旧发送未知时，不得用 chars/3 或默认输出数解除串行；保持旧串行事后熔断或拒绝预算受控并发，明示不是绝对账单硬上限。
+- 发送意图已持久化但崩溃前是否实际发包不可确知，宁可保留 unknown；未发送可以证实时才释放不产生账单。USD 的当前内存 owner 尚需补可恢复的发送事实/账本接线（不要把 Token continuation 的未知标记等同全局费用持久化）。重启通过原事实和 attempt identity 对账，不能重新初始化余额而忘记上一代支出。
+- 控制面查询状态、取消、批准等走确定性路径，不占模型槽、无新模型费用。对于确需模型的前台交互，首期 opt-in 在**同一实际 provider/account 容量 N ≥ 2**且预算允许时保留一个槽给可信交互入口（背景同时在途最多 N−1）。这是政策参数，不是多开 N+1 连接；若 N=1、预算不足、缺可信上界，就仅支持零模型控制回复和排队优先下一个合法槽，UI 明示语义回复等待，不承诺瞬时答复。全局、账户、任务组各层约束均必须成立。
+- 前台优先只影响未来 admission，不中断正在生成的后台请求、不提前释放未结算资源、不借预算额度。已有用户授权的独立新任务可使用其合法新预算，但仍受总额度和账户容量约束，不自动为后台申请新钱。模型不得自行将普通后台任务标为 interactive。后台在合法剩余槽内继续；采用已有 FIFO/等待谓词，若证据显示饥饿再加有界公平规则。cache 热度仅 §13.6 的次级排序。
+- 交互保留槽初期不借给后台，避免“空闲借用后无法抢占”破坏响应承诺；若实测利用率代价过高，可另作可选软保留/下一槽优先策略，真实展示其不能保证立即进入。没有厂商并发与预算准入证据，不改变默认串行。
+
+### 8.5 内核公共语义与上层编排策略的边界
+
+只需薄适配既有入口，例如 `submit(task_spec, operation_id)` 返回 accepted/queued receipt、`observe(task_id)` 只读查询、`await_fact(predicate)` 等待既有授权、`deliver(event)` 持久通知、`control(target, action)` 与原 Cancel/Pause 协议、以及已实现的 verified reserve/reconcile。名字仅描述行为；先寻找现有 app/turns、InboxStore、branch/engine、IPC 等同义操作复用。L1 以窄协议接受 L3 的持久投递/控制能力，不反向依赖 app/web。
+
+| 策略 | 同一内核之上的行为 |
+|---|---|
+| direct（默认） | 前台单 unit；不加载不需要的分支引擎、路由或后台队列，无额外 LLM |
+| foreground delegate | 主模型发出子任务并在授权内等待依赖；结论回原单元 |
+| background delegate | 明确受理的任务可独立推进；前台可处理新话题；默认通知结果 |
+| orchestrator（候选） | 在用户给定目标内由强模型规划/复核，轻模型执行、必要时调整分工；决策使用相同 Gate 和任务契约，不另实现运行时 |
+
+**并发的收益是缩短关键路径，不是增加 Worker 数量。** 三路独立取证各耗时 2 分钟，串行约 6 分钟；资源、预算和依赖允许时并行理想约 2 分钟，再加派发、冷启动、通信、验证与汇总开销。存在 A→B 依赖就不得抢跑；重叠证据应按同 revision 去重或共享只读 ref，而不是三个模型重复读取。LLM 做语义任务分解；内核验证已声明依赖、共享资源与准入。首期复用既有依赖等待谓词，不为该例另建 DAG 调度系统。以真实关键路径、wall-time、通过率和每成功任务成本裁决，不能声称并行必然省 Token。
+
+可借鉴 [DeepSeek 公开的 Super Agent 研究原型](https://github.com/deepseek-ai/dsh-superagent-prototype) 中任务身份与执行分离、交互优先、后台事件通知等具体思想。只是公开参考，不代表其架构等同于本项目或其他产品内部实现；本项目不额外复制其 role/manager/ticket 全套对象。机制各自验证；是否启用 orchestrator、强/轻模型比例及任务优先策略取决于 E1 实测和用户需求。
+
+### 8.6 最小验收场景（与 E01–E14 共用，不另建评测框架）
+
+| ID | 必须注入的场景 | 硬断言 |
+|---|---|---|
+| P1-01 | fake 长背景 A + 同一交互 Session 的 B | A 不被 B 取消；B 使用自己合法上下文；有合格请求槽时 B 在 A 完成前开始，单 writer；无槽时控制回复仍可用 |
+| P1-02 | A、B 并行试图修改同一工作树；Fork 后权限不同 | 只有合法 writer 或隔离工作树；未经许可无交叉读写/合并；前缀复用不能扩大权限 |
+| P1-03 | 前台切话题、重连、取消前台、取消 A、取消 group | 对象范围正确；后台状态归属和结果不串线；最终全部已知资源回收或待结算 |
+| P2-01 | 事实提交后杀进程、通知前杀进程、claim 前后/ACK 前后杀进程 | 同一事实可重放、同一活动领取唯一；终态真实；无静默丢失、无重复实际副作用 |
+| P2-02 | 发送后断流、未知回执、重启、过期 generation | 旧请求独立结算或 unknown；不自动发第二次；不推进新 run 的历史 |
+| P2-03 | notify_only、重复完成、过期/撤权、通知洪水、暂停后收信 | 未获授权或已暂停零新增付费调用；有效续跑只一次；终态、控制优先 |
+| P3-01 | N=2 与 N=1；后台试图塞满 slots；用户询问/取消 | N=2 保留合法交互槽且总限制不破；N=1 明示下一槽等待；确定性状态/控制不被模型阻塞 |
+| P3-02 | 并发 Token/USD 报价失败、价格变化、取消前后、重复 reconcile、跨进程崩溃恢复 | 真实在途单次结算、未知量 fail-closed；不泄漏未发预留；不重置剩余额度；无可信上界仍串行 |
+| P3-03 | 同客户端两任务请求、同 receiver 与跨 receiver 两组 | 请求、attempt、usage、privacy binding 不串线；禁止为缓存放松授权 |
+| P0 | 在未启用后台策略时跑普通 direct 与只读历史诊断 | 旧黄金轨迹、零新 LLM/后台调度树、无需加载 BranchEngine/SignalRouter |
+
+P0/P1–P3 测试均先用合成 provider、真实 SQLite/持久 owner、并发 barrier、故障注入与必要 Web 重连用例，避免 sleep 猜时序；再做 Linux/Windows 原生恢复验证。实际并发启用需 C0 和 E1 授权后同模型/同任务对比交互 TTFT（p50/p95）、队列等待、任务完成率、端到端耗时、总费用/覆盖率、背景吞吐及无效唤醒次数；禁止只用 B 更快掩盖 A 成本暴涨。现有审计/Trace 投影记录 task/unit/generation/causal IDs、queue_wait、reservation 状态与实际 attempt；不输出授权原文，控制/观察不发额外模型请求。
+
 ---
 
 ## 9. 工程红利：统一事件带来的可观测性与性能剖析
@@ -434,7 +534,7 @@ Trace 导出是一个新的外发边界，必须复用 0044/0047-RC 与导出 LR
 | E2 Core 收敛 | 先完成 loop PLAN PR-1/2、PR-3a/3b，实现普通 direct 实际执行零加载 engine/router | 优先保持当前分支恢复及权限/预算语义 |
 | E3 轻量事件接口 | PR-3c 收敛信封、等待原因、控制 ack 与事件与 span 因果映射；试点一个实际已有路径 | 优先指令/子完成/后台退出；不增加永久监听 task，不新建调度数据库 |
 | E4 安全 Pause 与受控 Wake | 明确独立 checkpoint、安全恢复、用户 opt-in 续跑、跨重启可靠投递；先单 Session 再分支 | 仅有真实需求、通过权限与资源回归后；默认 notify_only，不替换现有 Freeze |
-| E5 多 unit 收敛 | 如真实配对 E1 证明分支收益，再将主/子背后的公共执行协议迁入现有 owner，统一资源／取消 | 不新建 CFS、actor runtime、微服务、另一个 loop；用数据决定是否需要更多 |
+| E5 多 unit 收敛 | 按 §8.1–8.6 分切片落实后台独立执行、可靠通知及交互优先；E1 和各机制独立需求决定启用 | P1 依 PR-3c 与 P2 最小投递；P3 实际并发需 C0/09 接线；不新建 CFS、actor runtime、微服务、另一个 loop |
 | E6 可观测 UI 候选 | 如 Trace 使用频率说明收益，轻量 Web 泳道/成本/热图 | 复用现有审计数据；不复制聚合、不给工程红利再加维护债 |
 
 注意：上表 E1-P 是本设计的 Trace 工程阶段，不是既有 0042/0048 的真实模型 E1 benchmark。后者仍是 10 题、双策略、各 3 次；真实收费模型运行须授权预算。所有未实施的功能保持候选身份。只有 D01-D10、真实 E2E、原生平台边界验收证明稳定之后，才将下一步锁定为生产能力。
@@ -628,5 +728,6 @@ known_cost = Σ over actual attempts (
 2. 收口 actual direct 路径，使普通会话可靠简洁，保留历史分支恢复与首次合法委派。
 3. 将事件接收、唤醒、回执、约束与状态转换定义成明确而小的契约。模型只接受必要语义输入；能由代码确定的全部交给内核。
 4. 根据 Trace、真实评测和用户使用场景来选择真正需要的续跑、事件协调和多 Agent 实现；对无收益机制做减法。
+5. 在同一机制上支持独立后台任务、持久通知和有界交互优先；Super Agent 是编排策略，不是新内核。
 
 这套架构的评价标准不是有多少状态类、队列、调度器或漂亮的火焰图，而是 **普通请求更稳定，复杂任务可暂停/恢复，真实费用可解释，失败有证据、可重现、不重复副作用，新增功能不会破坏已有内核契约。**

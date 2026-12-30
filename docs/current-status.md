@@ -4,9 +4,9 @@
 
 ## 最新验证基准
 
-### v0.36.1（09 修订，原生 CI 待验收，未发行）
+### v0.36.1（09 修订，原生 CI 5/5 通过，未发行）
 
-原始 09 的字符数/固定输出预留反例（假模型 $0.001 阈值 → 4 并发消费 $0.0044）已记录。受限修订实现 `SpendBudget.verified_reservation`（必须由可信内部调用方提供已验证全 attempt 上界、唯一 ID、发送前复检、同步幂等结算、未知用量拒绝、未发送取消只释放）和 `BranchEngine.verified_token_reservation`（外部请求独立计量、发送前持久化未知标记、故障重启阻止有预算的自动续跑）。缺上界时保持现有生产串行事后熔断；**未启用真实 LLM 或 router/worker 并发预留**，不宣称美元绝对硬限额。C0 实际计量、可靠上界与同客户端隔离仍是准入门禁。合成预算/分支/恢复/提问专项 131 通过，最终预留与原串行反例 14/14，修改范围 Pyright 零错误；无真实模型费用。官方 CI 验证与签名发行待独立确认。
+原始 09 的字符数/固定输出预留反例（假模型 $0.001 阈值 → 4 并发消费 $0.0044）已记录。受限修订实现 `SpendBudget.verified_reservation`（必须由可信内部调用方提供已验证全 attempt 上界、唯一 ID、发送前复检、同步幂等结算、未知用量拒绝、未发送取消只释放）和 `BranchEngine.verified_token_reservation`（外部请求独立计量、发送前持久化未知标记、故障重启阻止有预算的自动续跑）。缺上界时保持现有生产串行事后熔断；**未启用真实 LLM 或 router/worker 并发预留**，不宣称美元绝对硬限额。C0 实际计量、可靠上界与同客户端隔离仍是准入门禁。合成预算/分支/恢复/提问专项 131 通过，最终预留与原串行反例 14/14，修改范围 Pyright 零错误；无真实模型费用。[官方 CI 52800832139](https://github.com/MGter/xStreamGent/actions/runs/52800832139) 已核验 ed10d19 五项通过：Linux pytest（含原生 strict 沙箱检查）、Windows pytest、真实 Chromium、eval-smoke、lint-and-type。M0 原生验证完成；签名发行及 E1 真实模型仍待独立确认。
 
 ### v0.36.0（本地集成基准 5b78e95，未发行）
 
@@ -52,7 +52,7 @@ v0.32.1 / [9e8c3fe CI 52758826938](https://github.com/MGter/xStreamGent/actions/
 
 [0048—0051 PLAN](designs/0048-evidence-first-roadmap-PLAN.md) 为下一阶段执行索引，真实模型 E1 优先、记忆/网络/生态适配有准入条件；计划不是已交付功能。
 
-LLM 原生内核演进材料及源码状态：[基础设计与十一条 LLM 特性](designs/event-driven-execution-kernel-PLAN.md) → [loop.py 收敛执行手册](designs/loop-core-consolidation-PLAN.md) → [Trace、缓存预算与事件内核实施手册（审定）](designs/event-driven-trace-cache-implementation-PLAN.md)。M0 已本地修复待正式 CI，PR-0～3b 首批代码已接入；P-TRACE-0/C0（含极简离线 context/calls 与 coverage/quality 契约）尚未实施，缓存/预算与实际 E1 数据裁决后续切片，未发布新 Release。
+LLM 原生内核演进材料及源码状态：[基础设计与十一条 LLM 特性](designs/event-driven-execution-kernel-PLAN.md) → [loop.py 收敛执行手册](designs/loop-core-consolidation-PLAN.md) → [Trace、缓存预算与事件内核实施手册（审定）](designs/event-driven-trace-cache-implementation-PLAN.md)。M0 已经 ed10d19 原生 CI 验收，PR-0～3b 首批代码已接入；P-TRACE-0/C0（含极简离线 context/calls 与 coverage/quality 契约）尚未实施，缓存/预算与实际 E1 数据裁决后续切片，未发布新 Release。内核设计 v1.2 新增 P1 独立前后台执行、P2 持久通知与受控唤醒、P3 可信并发准入与交互保留槽（仅设计，E5 待实施；09 受限原语已接入但真实并发未启用），同一 Session 不是永久运行的模型线程。详见基础设计 §8 和实施手册 §6.4，不新增单独框架。
 
 [9e495fd / GitHub Actions 52541278236](https://github.com/MGter/xStreamGent/actions/runs/52541278236) 五项全绿：Linux 3000 passed / 25 skipped（4 collection warnings），Windows 440 passed / 17 skipped，Linux 原生严格 bwrap 1 passed，真实 Chromium 18 passed；Ruff、Pyright（0 errors）、JS 单测、局部 checkJs、协议生成及 eval fake/dry-run 均通过。实际 wheel 安装态验证见 41-E/F 记录。**不代表真实模型评测或 Windows Desktop 实机安装已完成。**
 

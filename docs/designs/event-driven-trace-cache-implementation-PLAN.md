@@ -1,20 +1,21 @@
-# xStreamGent Trace 剖析、缓存/预算机制与事件内核实施手册（审定 v1.2，待实施）
+# xStreamGent Trace 剖析、缓存/预算机制与事件内核实施手册（审定 v1.3，增量候选）
 
-- **源码基准**：`v0.35.0`（`18ab23137881eaef09f4e9837fbc844db8aa8d69`，2026-12-30）；[当前 CI 4/5](https://github.com/MGter/xStreamGent/actions/runs/52785346520)，Linux 3494 通过 / 25 跳过 / 1 失败，其余四组通过。历史基准；v0.36.0 M0 已本地修正，官方 CI 待验收；切片 1A/1B/1C 及后续均未实施。
-- **前置关联**：[0048 路线图](0048-evidence-first-roadmap-PLAN.md)、[loop 收敛实施手册](loop-core-consolidation-PLAN.md)、[LLM 原生操作系统内核设计 v1.1](event-driven-execution-kernel-PLAN.md)、[0039 Micro-Fork 候选](0039-cache-aware-micro-fork-CANDIDATE.md)。
+- **源码基准**：`v0.35.0`（`18ab23137881eaef09f4e9837fbc844db8aa8d69`，2026-12-30）；[历史 CI 4/5](https://github.com/MGter/xStreamGent/actions/runs/52785346520)，Linux 3494 通过 / 25 跳过 / 1 失败，其余四组通过。历史基准；v0.36.1（ed10d19）已核验 [CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52800832139)，M0 原生门禁已通过；切片 1A/1B/1C 及后续仍未实施（09 受限原语见文末）。
+- **前置关联**：[0048 路线图](0048-evidence-first-roadmap-PLAN.md)、[loop 收敛实施手册](loop-core-consolidation-PLAN.md)、[LLM 原生操作系统内核设计 v1.2](event-driven-execution-kernel-PLAN.md)、[0039 Micro-Fork 候选](0039-cache-aware-micro-fork-CANDIDATE.md)。
 - **执行策略**：M0 止血 → 切片 1（P-TRACE-0/C0）→ 冻结可复核的 E1-A 对照基准。切片 2（C1/C2）以默认不变的候选开关实现并作 E1-B 独立配对；切片 3 形成裁决。切片 4（E3/E4/C3）按各自证据和前置门禁解锁，不将所有机制绑在单次吞吐或多 Agent 收益上。每个切片独立 PR、独立单测、独立回退验证，绝不另起平行调度框架或第二份账本。
 
 ## 1. 总览与切片依赖图
 
 | 批次 | 内容 | 预估工期 | 前置依赖 | 改动风险 | 核心交付物 |
 |---|---|---|---|---|---|
-| **M0** | 物理地址标签识别已本地修正，真实 CI 待核验 | 已修/待验 | 无 | 低 | 全仓 CI 5/5 绿灯基线 |
+| **M0** | 物理地址标签识别已修正，ed10d19 原生 CI 5/5 已核验 | 已完成 | 无 | 低 | 全仓 CI 5/5 绿灯基线 |
 | **1A（P-TRACE-0）** | 离线 Chrome/Perfetto Trace 脱敏导出；复用既有审计档案 | 1–2 天 | M0 | 中低 | 安全投影、Trace 文件与专项测试 |
 | **1B（C0 计价）** | cache write/attempt 账本，扩展既有 metric_envelope 的 coverage/quality | 1–2 天 | M0 | 中（计价/预算） | 统一计量与只读 calls 视图 |
 | **1C（C0 前缀）** | 实际发送前缀断裂归因、窗口量纲统一、只读 context 视图 | 1–2 天 | M0；与 1B 共享计量契约 | 中低 | context 查询与真实前缀统计、现有 RSI 证据接线 |
 | **切片 2（C1 + C2）** | Write-Through 分页固化、`rolling_tool_fold` A/B 开关、显式 Cache Write 门禁、原子 Epoch 压缩 | 2–4 天 | 切片 1；E1-A 冻结基准不可混测 | 中低 | `result_tools` / `context.py` / `context_pipeline.py` / `protocols/anthropic.py` 增强 + C01–C05 回归 |
 | **切片 3（E1 裁决门禁）** | 冻结 10 题真实模型配对评测（12 试点 + 48 续跑），用切片 1 Trace 定位瓶颈并裁决减法 | 1–3 天 + 模型授权 | 切片 1（建议含 `loop.py` PR-1~3a） | 零代码侵入 | 脱敏 E1 账本、Perfetto 归因样本、Go/No-Go 裁决表 |
 | **切片 4（有条件解锁）** | E3 轻量事件投影 + E4 主会话安全 Pause/Resume 与受控唤醒 + C3 只读 Micro-Fork | 1–2 周 | PR-3a/3b/3c 的对应边界 + 各机制独立裁决 | 中 | `ExecutionEvent` 投影、安全检查点 Pause、`authorized_continue`、0039 试点 |
+| **切片 5（E5，远期）** | P1 独立前后台、P2 持久通知、P3 资源准入与交互优先 | 待各项证据裁决 | PR-3c、E3/E4 对应边界、1B/09、E1 | 中高 | 同一内核支持后台委派策略，默认 direct 不变 |
 
 **实际顺序**：M0 → 1A/1B/1C（仅有客观观测与 CLI 两个增量视图）→ E1-A 冻结基准/授权后执行；切片 2 可在独立提交开发，但不得改变该基准 → E1-B 同一 SHA 单因素 A/B → 各机制裁决 → E3/E4/C3 分别立项。若尚未获得真实模型授权，继续合成/离线验证，不默认为 C3 或新自动唤醒开绿灯。
 
@@ -147,6 +148,20 @@
 
 - 严格遵照 0039（同接收域/模型兼容路由、实际成功 attempt 冻结前缀、完整 A 与只读工具结果 R、合法工具配对、提炼无工具执行、ref 权限及 L1 保护）；先同一同步只读场景 A/B：有界原文 vs 独立 digest vs cache-aware，额外 Qf 请求与 Q1 后续节省共同计价，只有质量和总成本数据证明正收益才进入试点。跨模型/缩权/未知有效前缀/过期或隐私变化时降级；不为命中缓存扩大任何权限。
 
+### 6.4 E5 远期候选：三个原语的落地顺序（非本期实施授权）
+
+以[内核设计 v1.2 §8](event-driven-execution-kernel-PLAN.md)为唯一详细契约。机制可独立产生工程价值，不因 Super Agent 概念就立刻扩张多 Agent。当前只设计，不增加生产调度/自动付费唤醒。
+
+| 递进切片 | 具体改动与既有所有者 | 验收/准入 |
+|---|---|---|
+| E5-0 | 给现有 Session/Round/Branch、InboxStore、IPC 和预算 owner 列出身份/状态/回执映射；只补缺失字段，保持 direct lazy imports，避免新 task 数据库 | PR-3c 与 E3；P0 黄金轨迹，状态唯一 |
+| E5-1（P2） | 单个已有后台退出或分支终态事实→可恢复投递→notify_only；扩展现有信封及 L3 持久 owner，读历史零激活；再接 resume_waiting，授权续跑随 E4 独立验收 | P2-01～03；故障窗口、去重、已发送未知不重跑 |
+| E5-2（P1） | 明确 task 与 run identity；基于 SessionStore/SessionLease、BranchEngine、现有 app/turns 开一条独立授权的后台只读执行路径，前台切话题不污染它；同一历史单写者；无真实并发资格时仍排队 | P1-01～03；有正需求与原生回归；不直接 detach 活跃 LLM 流 |
+| E5-3（P3） | 1B + 09 接线：实际 attempt 与可信 Token/USD 上界、发送意图持久化/对账、请求隔离；证明后在实际 N≥2 的可用容量内试验交互保留槽，N=1/无可信额度时仅下一合法槽优先 | P3-01～03；并行须经过独立授权、预算及真实评测；不能宣称旧串行就是严格硬上限 |
+| E5-4 | 合法后台任务 + 前台交互 + 可靠通知的组合测试；才允许编排层以现有工具/应用服务选择强/轻模型与后台任务 | 同一授权、相同任务下实际通过率、p50/p95 交互 TTFT、背景吞吐、总费用与覆盖率对比；不造第二套 orchestrator runtime |
+
+只读查询、取消、审批等确定性动作随时可处理，不需要模型槽；需 LLM 的聊天有条件才会即时响应。E5-1/2 离线测试不必等实际付费并发，E5-3 默认仍冻结，直到 1B 与安全门禁符合。所有自动续跑都保持显式 task/grant/deadline/预算。失败回退时关闭候选派发，先结算在途任务、保留已有持久记录，再恢复旧直接策略；不能丢弃未交付的已完成结果或未知收费 attempt。P1–P3 详细验收见基础设计 §8.6；无新 LLM 常驻工具、CLI watch 或 UI 大工程。
+
 ## 7. 全流程验收命令与回滚纪律
 
 每个切片合入前必须执行适用的已有与该切片正式新增测试并全绿（尚未实施的测试文件不能在 M0/前置 PR 假装存在或新增 skip）：
@@ -206,6 +221,7 @@ uv run pytest -q \
 | OTel/OTLP 可选兼容 | 复用行业 trace、metric 语义，与用户现有工具互通 | 现有安全 trace 投影 | 明确使用者和目标、固定规范版本、显式 opt-in；默认不联网，内容默认不采集 |
 | cache/预算观察→可控策略 | 缓存热度、长任务止损、真实进展、成本 per success | C0、SpendBudget、E1 | 独立质量/成本对照与误触发测试；不以文件写入数衡量调查进展，不发 keep-warm 请求 |
 | E3/E4/C3 | 可选生命周期事件投影、安全暂停/授权唤醒、Micro-Fork | §6 及 0039 | 分别按已有准入门禁；不得新增中心 EventMux 或重启未知副作用 |
+| E5 P1/P2/P3 | 独立任务执行、可靠反向通知、交互优先与可信并发预算 | §6.4 及内核设计 §8 | 按切片证据开放；仅设计，生产并发未启用，不另造 Super Agent 内核 |
 
 参考研究已核对原始摘要可访问：[The Physical Cost of Context](https://arxiv.org/abs/2610.34763)、[Residency Is Not Enough](https://arxiv.org/abs/2612.11419)。前者说明短 prompt 可能因破坏可复用前缀反而增加资源消耗，后者区分历史改写与缓存驱逐；论文报告并不等同于本仓实测收益。行业已有 [OpenHands metrics](https://docs.openhands.dev/sdk/guides/metrics)、[OpenAI Agents tracing](https://developers.openai.com/api/docs/guides/agents-api/tracing)、[LangSmith Engine](https://docs.langchain.com/langsmith/engine) 等可借鉴能力。本项目不声称首创，优先保证本地可复核、低侵入、与任务成功质量关联。
 
