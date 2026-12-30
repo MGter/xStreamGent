@@ -1,6 +1,6 @@
-# xStreamGent Trace 剖析、缓存/预算机制与事件内核实施手册（审定 v1.1，待实施）
+# xStreamGent Trace 剖析、缓存/预算机制与事件内核实施手册（审定 v1.2，待实施）
 
-- **源码基准**：`v0.35.0`（`18ab23137881eaef09f4e9837fbc844db8aa8d69`，2026-12-30）；[当前 CI 4/5](https://github.com/MGter/xStreamGent/actions/runs/52785346520)，Linux 3494 通过 / 25 跳过 / 1 失败，其余四组通过。**仅设计文档，尚未实施 M0 或后续切片。**
+- **源码基准**：`v0.35.0`（`18ab23137881eaef09f4e9837fbc844db8aa8d69`，2026-12-30）；[当前 CI 4/5](https://github.com/MGter/xStreamGent/actions/runs/52785346520)，Linux 3494 通过 / 25 跳过 / 1 失败，其余四组通过。历史基准；v0.36.0 M0 已本地修正，官方 CI 待验收；切片 1A/1B/1C 及后续均未实施。
 - **前置关联**：[0048 路线图](0048-evidence-first-roadmap-PLAN.md)、[loop 收敛实施手册](loop-core-consolidation-PLAN.md)、[LLM 原生操作系统内核设计 v1.1](event-driven-execution-kernel-PLAN.md)、[0039 Micro-Fork 候选](0039-cache-aware-micro-fork-CANDIDATE.md)。
 - **执行策略**：M0 止血 → 切片 1（P-TRACE-0/C0）→ 冻结可复核的 E1-A 对照基准。切片 2（C1/C2）以默认不变的候选开关实现并作 E1-B 独立配对；切片 3 形成裁决。切片 4（E3/E4/C3）按各自证据和前置门禁解锁，不将所有机制绑在单次吞吐或多 Agent 收益上。每个切片独立 PR、独立单测、独立回退验证，绝不另起平行调度框架或第二份账本。
 
@@ -8,13 +8,15 @@
 
 | 批次 | 内容 | 预估工期 | 前置依赖 | 改动风险 | 核心交付物 |
 |---|---|---|---|---|---|
-| **M0** | 修复 `v0.35.0` Linux CI 遗留物理地址测试红灯 | 0.5 天 | 无 | 低 | 全仓 CI 5/5 绿灯基线 |
-| **切片 1（P-TRACE-0 + C0）** | 离线 Chrome/Perfetto Trace 脱敏导出 + `cache_write` / `rolling_tool_fold` 前缀断裂归因 | 2–3 天 | M0 | 中低（隐私与计价需严验） | `app/audit/trace_export.py`、真实缓存写/前缀断裂统计、`tests/test_execution_trace_export.py` |
+| **M0** | 物理地址标签识别已本地修正，真实 CI 待核验 | 已修/待验 | 无 | 低 | 全仓 CI 5/5 绿灯基线 |
+| **1A（P-TRACE-0）** | 离线 Chrome/Perfetto Trace 脱敏导出；复用既有审计档案 | 1–2 天 | M0 | 中低 | 安全投影、Trace 文件与专项测试 |
+| **1B（C0 计价）** | cache write/attempt 账本，扩展既有 metric_envelope 的 coverage/quality | 1–2 天 | M0 | 中（计价/预算） | 统一计量与只读 calls 视图 |
+| **1C（C0 前缀）** | 实际发送前缀断裂归因、窗口量纲统一、只读 context 视图 | 1–2 天 | M0；与 1B 共享计量契约 | 中低 | context 查询与真实前缀统计、现有 RSI 证据接线 |
 | **切片 2（C1 + C2）** | Write-Through 分页固化、`rolling_tool_fold` A/B 开关、显式 Cache Write 门禁、原子 Epoch 压缩 | 2–4 天 | 切片 1；E1-A 冻结基准不可混测 | 中低 | `result_tools` / `context.py` / `context_pipeline.py` / `protocols/anthropic.py` 增强 + C01–C05 回归 |
 | **切片 3（E1 裁决门禁）** | 冻结 10 题真实模型配对评测（12 试点 + 48 续跑），用切片 1 Trace 定位瓶颈并裁决减法 | 1–3 天 + 模型授权 | 切片 1（建议含 `loop.py` PR-1~3a） | 零代码侵入 | 脱敏 E1 账本、Perfetto 归因样本、Go/No-Go 裁决表 |
 | **切片 4（有条件解锁）** | E3 轻量事件投影 + E4 主会话安全 Pause/Resume 与受控唤醒 + C3 只读 Micro-Fork | 1–2 周 | PR-3a/3b/3c 的对应边界 + 各机制独立裁决 | 中 | `ExecutionEvent` 投影、安全检查点 Pause、`authorized_continue`、0039 试点 |
 
-**实际顺序**：M0 → 1A/1B/1C → E1-A 冻结基准/授权后执行；切片 2 可在独立提交开发，但不得改变该基准 → E1-B 同一 SHA 单因素 A/B → 各机制裁决 → E3/E4/C3 分别立项。若尚未获得真实模型授权，继续合成/离线验证，不默认为 C3 或新自动唤醒开绿灯。
+**实际顺序**：M0 → 1A/1B/1C（仅有客观观测与 CLI 两个增量视图）→ E1-A 冻结基准/授权后执行；切片 2 可在独立提交开发，但不得改变该基准 → E1-B 同一 SHA 单因素 A/B → 各机制裁决 → E3/E4/C3 分别立项。若尚未获得真实模型授权，继续合成/离线验证，不默认为 C3 或新自动唤醒开绿灯。
 
 ## 2. M0：基线止血（前置门禁）
 
@@ -68,6 +70,24 @@
 - **T06/T07**：物理路径、API Key、真实 Session ID、在线短码 canary 零泄露；大事件流式导出取消后无残留半成品。
 - **C01/C02**：实际兼容且有效发送前缀可比较、纯追加才为 none；反复携带已经折叠的存量不重复计数；只有已发送旧消息发生折叠变化时记录 rolling_tool_fold；权限/privacy 规则变更强制新 epoch。未观测/未对齐 route 标 unknown。
 - **T08（手工一次）**：将合成导出的 `execution_trace.chrome.json` 拖入本地打开的 `ui.perfetto.dev`（不点 Share），验证泳道、时长与未闭合标记可正常渲染。
+
+### 3.4 LLM 原生诊断：收敛后的最小增量（合并进 1B / 1C）
+
+独立 D0–D5 诊断路线取消。Linux 工具映射是排障心智模型而非待办清单；复用 `app/audit/` 中已有 `metrics.py:metric_envelope`、`economics.py`、`context_roi.py`、`events.py`、`tools_audit.py`、`root_cause.py`、`sensors.py`、`rsi.py`。保留现有 audit stats/compare/review/rsi/to-eval 与 Web 审计入口，不建立平行聚合器、账本、规则或监控服务。
+
+| 主线场景 | 最小实现 | 验收 |
+|---|---|---|
+| **1B 指标口径** | 扩展已有 `metric_envelope`，兼容追加 unit/coverage/quality（complete/partial/unknown/not_applicable/omitted），分子、分母、basis、definition_version 延用；未知字段为 null，不伪造 0 | 2000 input 中仅 1000 已观测且命中 800：观测 80%、覆盖 50%、全量未知；旧 stats、Web 与新 DTO 同口径 |
+| **1B calls（类 strace）** | 拟 `xsgent audit inspect calls --session ID --format json`；利用已授权冻结快照、已有 attempt/request/tool ID，分页记录请求结算、失败、缓存、费用及证据 ID；改动尽量放现有聚合器/CLI | 同 request 两次实际发送只计 2 次物理调用，失败已报 usage 不丢，未发包拒绝不计、重复/迟到事件不重复汇总；默认不输出参数/原文 |
+| **1C context（类 free/vmstat）** | 拟 `xsgent audit inspect context --session ID --format json`；分开有效窗口、最近主线实测输入、下一输入估计、输出预留、组成估算、实际前缀断裂、cache 读/写覆盖 | 辅助摘要不覆盖主线当前水位；累计流量 counter、窗口 gauge、tok·step 驻留估算不可互相替代；同路由才比较前缀，unknown ≠ miss |
+| **1A trace（类 perf）** | 不新建 inspect trace 导出路径；继续 §3.1 的 scoped export 可选 strict section，使用 Perfetto 本地打开 | 同域真实跨度、并行区间并集、跨域不伪造关键路径、取消无半成品、默认无费用/敏感字段 |
+| **现有 RSI/故障审计** | 1B/1C 仅修正已有规则证据与分母（正常折叠不计丢弃、计价覆盖、真实 attempt 与重复读取）；无独立 findings 命令、D-* 规则族或强制阈值 | 旧审计样本对照、分析类 not_applicable、同版本验收证据，未知时不输出确定因果。真实 E1 后再决定行为阈值 |
+
+统一约束：查询只读、零激活、默认零额外 LLM 请求，不能打开尚未加载的 Agent、BranchEngine、远程连接或工具进程。仍由 `SessionStore` 的授权快照读取；历史缺时间/用量/ID 时降级到已知范围及覆盖，无权拒绝。CLI 不提供 `--watch` 或跨进程新 IPC；Web 如需实时仅消费现有已活跃状态及 WebSocket，未实现/不可见明确显示 unknown/stale，严禁为了查询启动会话。前端以现有审计页、工具面板的小型增量视图呈现，不重做分区。
+
+指标的统计聚合必须保留实际权威结算语义；无价格/未观测 cache write 的调用按实际覆盖单列。涉及上下文隐私、计价、权限的正确性问题先修，不等待 E1；涉及新策略触发/启用的阈值仅记录候选，必须由 E1 证明收益。采用 [OpenTelemetry GenAI 语义规范](https://github.com/open-telemetry/semantic-conventions-genai) 的兼容概念，暂不加依赖或上传。
+
+最小回归矩阵：覆盖率未知与零、实际物理 attempt/重试/replay 去重、主线/辅助 gauge 隔离、前缀增量、历史缺字段、并行 wall 与 sum、只读零激活、严格脱敏和取消恢复、同一快照 CLI/Web 口径。先扩展既有 audit/cost/trace 测试；仅需新增的入口或契约再增小型测试文件。合成 100k 事件测 CPU/IO/峰值内存；不得逐 token 写日志，不把诊断器增加的开销藏在模型费用之外。
 
 ## 4. 切片 2（C1 + C2）：缓存友好上下文布局与可控 Epoch 压缩
 
@@ -162,8 +182,41 @@ uv run pytest -q \
 
 ## 8. 审定补充：实施先后、测量与来源
 
-- **M0 是独立 P0 修复提交**。设计文档归档不会自动修掉当前 4/5 CI 红灯、不会增加代码版本号，也不构成 Release。
-- **工程红利先单独兑现**：切片 1 建议拆成 1A 严格 Trace 投影（纯转换及档案入口）、1B 端到端缓存 write 计量、1C 有效前缀归因三个可独立合入小片。先沿既有审计数据观测，只有实测缺口才补打点。当前导出汇总数据不保证每条真实跨度的起止；若未观测，请明确 unknown 而不是合成测量。补 T09 采集开关的 CPU/IO/体积及丢弃覆盖率，禁止按每个 token 写日志。
+- **M0 物理地址补丁已于 v0.36.0 本地合入并加固**；须核对对应正式 CI 5/5 后才视为验收，未发布 Release。
+- **工程红利先单独兑现**：切片 1 建议拆成 1A 严格 Trace 投影（纯转换及档案入口）、1B 端到端缓存 write 计量/metric_envelope/calls、1C 有效前缀归因/context 三个可独立合入小片。先沿既有审计数据观测，只有实测缺口才补打点。当前导出汇总数据不保证每条真实跨度的起止；若未观测，请明确 unknown 而不是合成测量。补 T09 采集开关的 CPU/IO/体积及丢弃覆盖率，禁止按每个 token 写日志。
 - 切片 2 增补 C08/C09/C10 预算并发、进展与 TTL 项仅观察/候选；不另建 OOM/TTL 调度器。内核先停止新请求与结算，而不是把已耗费 token 当成可以回收。cache TTL 的热度仅同等合法就绪候选的次级取舍，未知 TTL 不推算硬截止；技术进展不以文件写入数称量。
 - 对理论的解释与实施取舍详见总体设计 §0（F1–F11）、§9、§13–14；实际模型预算的唯一准入路线为 0048。所有新增测试文件是待实现，不把未存在路径当作当前完成测试。供应商能力、实际缓存价格/TTL、Trace 格式与存储策略必须在具体版本和路线复核。
 - 官方规格： [Perfetto Chrome JSON 支持](https://perfetto.dev/docs/getting-started/other-formats)、[Perfetto 本地查看与分享边界](https://perfetto.dev/docs/getting-started/system-tracing)、[OpenAI Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)、[Claude prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)、[DeepSeek Context Caching](https://api-docs.deepseek.com/guides/kv_cache/)。不自动上传真实 trace，不使用公开分享入口发送用户数据。
+
+
+## 9. 长期候选登记表（保留思想，不列入当前实施任务）
+
+下表记录从 Linux 系统诊断发散出的长期方向。未获得实际需求和可比较证据前，不新增入口、状态机、工具 Schema 或付费调用；禁止把候选表等同于下一阶段承诺。
+
+| 候选 | 核心价值 | 已有可复用基础 | 解锁条件 |
+|---|---|---|---|
+| top/overview、ps/pstree | 实时运行状态、等待原因、父子树、待结算 | WebHub、RunTrace、Session/Branch owner | 用户反复无法定位当前阻塞，复用 Web；不新建 CLI watch |
+| io/iostat | 模型 TTFT/流时延、工具 wall/sum 与读放大 | TurnAccumulator、calls、既有 stats | 现有 calls/stats 不足以回答的高频 IO 问题 |
+| storage/df/du | 会话和原文档案容量、磁盘与归档健康 | SessionStore、archive_store、temp_lease | 实际容量失控或导出磁盘问题；按需扫描、安全清理 |
+| resources/lsof | 工作树、租约、后台作业与外部连接持有 | WorktreeStore、JobManager、LRO | 已复现资源泄漏/待结算异常；只读 owner 投影 |
+| history/sar | 每日费用、路由质量、模型退化的长期趋势 | audit stats/compare/cohort | 现有 cohort 无法解决且有积累的同口径数据 |
+| snapshot/“/proc” | 统一版本化只读机器状态 | 现有 DTO 与 Web/CLI | 有多消费者确实要求稳定快照；不创建虚拟文件系统 |
+| 高级 perf 可视化 | 关键路径、费用火焰图、工具/文件热力图 | P-TRACE-0 与现有 audit 页面 | 用户反复使用 Perfetto 后确认内嵌价值；无真实因果/时钟证据时只显示覆盖 |
+| 结构化诊断→回归 | 将真实失败最小化为合成测试、对应回归 issue | RSI、audit to-eval、failure samples | 沉淀已有样本优先；自动生成/评估需人工质量审核，禁止默认 LLM 付费 |
+| OTel/OTLP 可选兼容 | 复用行业 trace、metric 语义，与用户现有工具互通 | 现有安全 trace 投影 | 明确使用者和目标、固定规范版本、显式 opt-in；默认不联网，内容默认不采集 |
+| cache/预算观察→可控策略 | 缓存热度、长任务止损、真实进展、成本 per success | C0、SpendBudget、E1 | 独立质量/成本对照与误触发测试；不以文件写入数衡量调查进展，不发 keep-warm 请求 |
+| E3/E4/C3 | 可选生命周期事件投影、安全暂停/授权唤醒、Micro-Fork | §6 及 0039 | 分别按已有准入门禁；不得新增中心 EventMux 或重启未知副作用 |
+
+参考研究已核对原始摘要可访问：[The Physical Cost of Context](https://arxiv.org/abs/2610.34763)、[Residency Is Not Enough](https://arxiv.org/abs/2612.11419)。前者说明短 prompt 可能因破坏可复用前缀反而增加资源消耗，后者区分历史改写与缓存驱逐；论文报告并不等同于本仓实测收益。行业已有 [OpenHands metrics](https://docs.openhands.dev/sdk/guides/metrics)、[OpenAI Agents tracing](https://developers.openai.com/api/docs/guides/agents-api/tracing)、[LangSmith Engine](https://docs.langchain.com/langsmith/engine) 等可借鉴能力。本项目不声称首创，优先保证本地可复核、低侵入、与任务成功质量关联。
+
+
+### 并发预算 Reserve/Reconcile 候选 09（暂缓合并）
+
+2026-12-31 收到的 09 补丁提出在途费用/Token 预留、释放及真实对账。方向符合 LLM 资源管理，但该实现**不进入 v0.36.0**：
+
+- 它以字符数/3 和固定 1024 输出 Token（测试设置 100）估算“最坏上限”，未绑定实际 provider 请求的输出 cap、重试/回退物理 attempt、缓存写计价和实际路由。隔离 fake 流实测：四个请求同时通过 $0.001 预算，真实合成对账 $0.0044，峰值并发 4，reserved 归零并不代表预算安全。无真实模型/真实费用发生。
+- 现有串行准入本身是事后熔断而非绝对账单上限（第一请求可能超出阈值）；在缺可信上限时必须保留串行护栏，不能把单请求的潜在超额扩大为多请求超额。
+- Router 预留后、进入 finally 之前调用 _resolve_llm，工厂异常可能漏释放；以 int/float 数值释放非唯一 reservation，重复回执可能误释放其他在途请求。仅保护 router 也不能宣称覆盖所有 Branch worker 的全局 Token 预算；失败/取消或部分 usage 可能有未知真实消费。
+- 同一 LLM 客户端复用时存在 last_attempts/last_request_id、协议缓存/隐私绑定共享的可变字段，解除串行前须先验证实际每请求隔离。一次请求未知后，不得让已经预留但尚未发包的其他请求绕过 fail-closed 检查。
+
+解锁前置：1B 的可信物理 attempt 计价账本、实际可证明的 provider/路由输出限制、有限重试预算、唯一 reservation ID 的幂等结算、取消前/后发包区别、同客户端并发隔离、跨分支预算所有权，且保持无可信估计时的旧串行退路；所有真实支出先入账再决定是否发下一个请求。验证四请求同时超预算负例（已扩充现有 `test_budget_is_shared_between_real_model_clients`）、工厂失败释放、重复/迟到 reconcile、未发包取消不产生未知费用、有发包无 usage 立即关闭后续授权，并在合成测试和真实 E1 授权下分别评测。不能仅凭请求并发时长或 reserved=0 宣称安全。

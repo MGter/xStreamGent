@@ -59,7 +59,7 @@
 | AC-023 P1 主链上下文与缓存标签 | 辅助标题/摘要/建议等短请求覆盖主窗口统计；缓存未上报、零命中或仅辅助命中不得证明主链前缀稳定 | `test_stats_context_window.py`、`tests/js/metrics_state.test.mjs`：主链最近正输入样本与 Web meta/metrics 一致；无主链样本回退估算，主辅请求及采样覆盖分开；真实命中、未上报、零命中、已观测变动分别显示。|
 | AC-024 P1 快捷上下文设置 | 局部画像保存被整表校验拒绝，或按显示名生成错误路由、旧会话响应落入新会话 | `test_web_settings_cas.py::test_context_only_save_preserves_other_current_settings`、真实浏览器画像用例：同一 CAS 保持其他字段、使用原始模型标识、旧响应不打开弹窗。 |
 | AC-025 P1 非流式 ASR | 连接测试误上传静音、录音异常超时上传缓存 | `test_deepseek_asr.py`：明确样本才上传，纯连接与超时无上传且并发租约释放；模拟服务，不宣称真实供应商兼容性。 |
-| AC-026 P0 独立 UI 预览访问边界 | 外部监听时无认证的 HTTP/WS 可触及文件及终端；跨站浏览器连接 | `tests/js/preview_access.test.mjs`：回环默认、非回环必须令牌、拒绝跨站 Origin、所有入口验证认证；预览不等同正式沙箱。 |
+| AC-026 P0 独立 UI 预览访问边界 | 外部监听时无认证的 HTTP/WS 可触及文件及终端；跨站浏览器连接 | 历史回归 `tests/js/preview_access.test.mjs`（v0.36.0 随独立 Node 预览退役）；正式 Python Web 仍遵循鉴权/Origin/沙箱契约。 |
 
 ### 第三批：真实导出与运行口径复核
 

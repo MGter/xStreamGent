@@ -569,9 +569,9 @@ DeepSeek ASR 为非流式模式：配置独立密钥、固定官方 HTTPS 端点
 
 来源保存在本机 `speech-sources.json`，密钥留在服务端；空密钥输入保留旧密钥，显式清除才删除。全部保存走共享设置 CAS。损坏或未知版本配置会拒绝读取/激活/覆盖，请先备份并人工修复文件，不要绕过设置恢复门禁。识别档位支持低延迟/均衡/高准确率，映射到官方 delay 字段 low/medium/high；自动标点暂未接线。使用固定 2.0 模型与官方嵌套 VAD 会话协议；实际厂商效果仍待验收。现有浏览器回归采用合成 WAV 和模拟语音服务，未验证真实厂商、实体蓝牙设备、Safari/WebView 权限或公网部署。
 
-### Node UI 预览（开发环境）
+### Web 开发与正式入口
 
-正式功能仍以 `xsgent web` 为准；`npm start` 是轻量预览，不提供正式 Harness 沙箱及安全承诺。默认仅监听 127.0.0.1；非回环监听必须显式设置 `HOST` 和至少 32 字符随机 URL-safe `XSGENT_PREVIEW_TOKEN`，通过可信 HTTPS 代理访问，首次打开 `/?token=<预览令牌>` 后跳转至去除令牌的地址。HTTP 和 WebSocket 共同鉴权，拒绝跨站 Origin。不要把预览服务或令牌公开到公网，不应在此环境使用生产密钥或敏感工作区。
+自 v0.36.0 起已退役根目录 Node 独立 UI 预览及 `npm start`，正式界面只使用 `xsgent web`（Python 服务）。Node 仅用于开发期类型检查与原生 JS 测试：`npm ci --ignore-scripts`、`npm run check:web`、`node --test tests/js/*.test.mjs`。生产运行不依赖 Node。
 
 ### 联网搜索 web_search 与网页抓取 web_fetch
 

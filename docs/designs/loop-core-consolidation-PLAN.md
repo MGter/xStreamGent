@@ -371,3 +371,19 @@ XSGENT_E2E_REQUIRE=1 uv run --with playwright==1.52.0 pytest -q tests/test_web_e
 **PR-0 → PR-1a**。首先确认最新 master CI 的实际状态，建立上述测试与导入/构造证据；权限纯搬迁单独提交，不修改内核/分支控制流程。在得到第一批完整原生 CI 后再做 Prompt + ModelPool，再做桥接。PR-3a/3b/3c 各自独立推进，并且 PR-3b 必须证明普通 direct 实际运行未加载引擎、合法首次委派正常、历史分支恢复正确。
 
 无需先问“还要拆多少个文件”。真正的完成标准是普通单 Agent 的执行路径更短、状态拥有者更少、可选能力需要时可靠加载、故障可以被测试复现与定位，且持续演进仍不破坏外部契约。
+
+
+## v0.36.0 合并核对（2026-12-31）
+
+本地集成 8 个外部补丁，并修复审查发现的遗漏；以下为源码完成度，不等同于正式 CI 或 Release。
+
+| 批次 | 状态 | 实际证据或缺口 |
+|---|---|---|
+| PR-0 | 部分完成 | 已增加导入隔离、grant 解析与 ModelPool 黄金断言；完整请求字节轨迹/基准、性能中位数、多平台证据仍须沉淀 |
+| PR-1a | 已接入 | grant_requests.py 从 loop 归位，测试同步改用新拥有者；原权限约束保留 |
+| PR-1b | 已接入 | callbacks、model_pool、prompt_assembly 归位；现有 _UNSET 同一真源；实际模型收益不因此确认 |
+| PR-2 | 部分完成 | ask_tool 与 worktree_bridge 已接入，修复提问在 await 前占用计数，取消不得退回已发额度；IPC 分发仍在 loop，尚未迁入公开窄 bridge |
+| PR-3a | 已接入 | branch PEP 562 lazy exports、轻量默认值、六个常规入口干净进程隔离；修复仅 TYPE_CHECKING 导入被实际调用的问题 |
+| PR-3b | 已接入，待完整原生验收 | 普通 direct 不创建/导入引擎，真实 fake-model 回合证实；显式 swarm 可激活；未知 IPC 与新鲜空查询不激活；完整快照契约判定、孤立或损坏恢复资料 fail-closed 保留，硬转向事件与主干生命周期解耦；实际多平台 IPC、并发与恢复组合仍需验证 |
+| PR-3c | 未实施 | 真正迁出子 Agent 派生配置与状态所有权；不机械拆文件 |
+| PR-4 | 候选冻结 | E1 后按实际证据决定 |

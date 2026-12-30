@@ -11,7 +11,7 @@
 |---|---|---|
 | E1 缺实际收益证据 | 23 个评测任务目录；真实 E1 尚未执行。现有 fake/dry-run 与 CI 只能验证工程契约。真实用户审计是观察数据，不能证明因果 | P0，先完成 |
 | 巨型文件 | loop 6216 行（Agent 5121/89 方法）；branch engine 3856（BranchEngine 3024/90）；chat 4045、TUI app 3772、session 3649、config 3587、CLI 3441；merge_queue 2550、worktrees 2185。按源码 splitlines 和 AST 统计。旧 88 参数生产构造已淘汰，勿重复治理 | P1，按状态耦合/变更热点减少复杂度，不设 1500 行硬 KPI |
-| Node 双主干 | server.mjs 3619 行，package.json 存在 Express/ws/GenAI，另有 bun.lock；usage 明确仅开发预览，真实权限/执行走 Python。根目录混放确有歧义 | P1，隔离或退役预览服务，保留正式 Web 开发类型检查 |
+| Node 双主干 | server.mjs 3619 行，package.json 存在 Express/ws/GenAI，另有 bun.lock；usage 明确仅开发预览，真实权限/执行走 Python。根目录混放确有歧义 | 原计划 P1；v0.36.0 已退役并保留 TypeScript 检查与 JS/Chromium 测试，原生 CI 待验收 |
 | LICENSE | 根目录未提供；公开仓库可被查看、按平台条款 fork，但没有一般开源许可。作者须明确是否开放及选什么许可 | P0 决策，非擅自添加 |
 | 多 Agent | BranchEngine、worktree、队列是实存机制。app/orchestration.py 明示非 direct 仅纯候选契约；不能把其算作已运行的重轻编排 | P0 冻结扩张；E1 判断保留/收窄；不贸然删除实际使用能力 |
 | 沙箱 | Linux bwrap 有原生 strict 证据；Landlock、Windows、Seatbelt 未证明全维度 strict。兼容模式不必然禁网；strict 只有 deny/allow 网络轴 | P1，保持 fail-closed，开发依赖准备优先，域名代理随后试验 |
@@ -52,7 +52,9 @@
 - 注意现有受管安装的 bootstrap 固定于安装时，应用版本升级不自动替换 supervisor.py。本修订的旧用户需有明确、安全的离线验签与停止服务后维护路径；禁止靠普通包升级暗中替换信任锚。验收代理缺失、远端/带认证/畸形 URL 拒绝、回环代理可达、哈希校验、失败保留旧版。
 - LICENSE：作者确认目标（不开放 / 对外开放，可考虑 MIT 或 Apache-2.0，也可选择其他适配许可），盘点第三方代码/图片/皮肤、字体、模型资产、依赖及原始权利归属，若需商用或团队合规请专业复核。未授权不得创建 LICENSE 或改变 distribution rights。参见 [GitHub 许可说明](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository)。
 
-### 48-0B：Node 预览迁移或退役
+### 48-0B：Node 预览迁移或退役（v0.36.0 本地已退役；原生验收待完成）
+
+以下 1–3 为原设计及已选择的退役路径，不重复实施；本地 npm ci/check:web 与 JS 测试通过，最终以第 4 项原生 CI 和发行安装为验收。
 
 1. 枚举 server.mjs、preview_access.mjs、tests/js/preview_server.integration.mjs、package.json/lock、bun.lock、CI、版本契约及文档引用；记录实际使用者、生产 release 是否包含。
 2. 若有人使用预览，迁入 experimental/node-preview/，专用 package.json 和唯一 npm lock；明确只用合成 fixture、默认 loopback、远端鉴权与 Origin 检查，禁止生产密钥/真实工作区。静态资产路径从 import.meta.url/显式仓库路径计算，不能依赖 cwd；保留兼容 npm dev 指向隔离入口一个版本，发布弃用说明。若无使用，优先退役 server.mjs 与运行时依赖，不迁移 3619 行债务。
@@ -185,4 +187,4 @@ ACP 为 Agent 与编辑器，非 A2A；先确认用户常用编辑器及其 ACP 
 
 ### 后续深入设计（候选，非已交付）
 
-[loop 收敛实施手册](loop-core-consolidation-PLAN.md)明确 48-D / 51-C1 的渐进状态所有权与 direct 隔离；[LLM 原生内核第一性设计](event-driven-execution-kernel-PLAN.md)汇总事件、生命周期、预算/cache、Trace 观测。优先实施切片由[审定实施手册](event-driven-trace-cache-implementation-PLAN.md)统一定义：M0 基线修复 → P-TRACE-0/C0 → 冻结 E1 基线与受控 A/B → 逐机制证据裁决。该手册不更改本页预注册 E1 任务与预算授权门禁，也不将所有候选状态视为已完成。
+[loop 收敛实施手册](loop-core-consolidation-PLAN.md)明确 48-D / 51-C1 的渐进状态所有权与 direct 隔离；[LLM 原生内核第一性设计](event-driven-execution-kernel-PLAN.md)汇总事件、生命周期、预算/cache、Trace 观测。优先实施切片由[审定实施手册](event-driven-trace-cache-implementation-PLAN.md)统一定义：M0 基线修复 → P-TRACE-0/C0（含既有指标契约、极简离线 context/calls，取消独立诊断路线）→ 冻结 E1 基线与受控 A/B → 逐机制证据裁决。长期诊断工具构想只在该手册 §9 候选表登记，不抢占 E1。该手册不更改本页预注册 E1 任务与预算授权门禁，也不将所有候选状态视为已完成。
