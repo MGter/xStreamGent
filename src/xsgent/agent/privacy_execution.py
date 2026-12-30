@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from xsgent.agent.sandbox_linux import path_has_junction
 from xsgent.agent.tools import validate_run_command_payload
 from xsgent.llm import ToolCall
 from xsgent.privacy_proxy import PrivacyPolicySnapshot, PrivacyScope
@@ -42,7 +43,10 @@ _DATA_KINDS = frozenset(
     {"WS", "PATH", "USER", "HOST", "IP", "EMAIL", "URL", "SSH", "TERM", "PROJECT"}
 )
 _PASSTHROUGH_LOCAL_TOOLS = frozenset({"todo_write"})
-_TERM_FILENAME_NEIGHBOR = re.compile(r"^[A-Za-z0-9._/\\-]$")
+_TERM_FILENAME_NEIGHBOR = re.compile(r"^[\w .()/\\\[\]-]$")
+# Native argv is not shell source. Keep ambiguous command syntax blocked for
+# TERM fragments, but allow normal filename punctuation and native separators.
+_TERM_ARGV_META = re.compile(r"[$`;&|<>*?{}~!#=\r\n\x00]")
 
 _PATH_FIELDS = frozenset({"path", "paths"})
 _CONTROL_FIELDS = frozenset(
@@ -201,31 +205,21 @@ def _validate_path_term_value(value: str) -> None:
 
 def _collect_allowed_path_roots(
     workspace_root: Path | None,
-    policy: PrivacyPolicySnapshot | None,
+    additional_roots: tuple[Path, ...],
 ) -> tuple[Path, ...]:
-    raw_roots: list[Path] = []
-    if workspace_root is not None:
-        raw_roots.append(workspace_root)
-    if policy is not None:
-        for entry in policy.workspaces:
-            text = str(entry or "").strip()
-            if text:
-                raw_roots.append(Path(text))
+    """Use execution roots, not the privacy vocabulary, as authority."""
+    raw_roots = (() if workspace_root is None else (workspace_root,)) + additional_roots
     roots: list[Path] = []
-    seen: set[str] = set()
     for candidate in raw_roots:
         try:
-            if candidate.exists():
-                resolved = candidate.resolve(strict=True)
-            elif candidate.is_absolute():
-                resolved = Path(os.path.normpath(str(candidate)))
-            else:
+            if not candidate.is_absolute() or not candidate.is_dir():
                 continue
+            if candidate.is_symlink() or path_has_junction(candidate):
+                continue
+            resolved = candidate.resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
             continue
-        key = str(resolved)
-        if key not in seen:
-            seen.add(key)
+        if resolved not in roots:
             roots.append(resolved)
     return tuple(roots)
 
@@ -243,24 +237,28 @@ def _validate_restored_path_boundary(
             code="PRIVACY_FIELD_UNSUPPORTED",
         )
     cand = Path(restored_path)
-    if not allowed_roots:
-        if cand.is_absolute() or ".." in cand.parts:
+    if not allowed_roots or (not cand.is_absolute() and workspace_root is None):
+        raise PrivacyExecutionError(
+            "缺少可验证的本地工作区根目录；请使用已授权的本地文件工具路径。",
+            code="PRIVACY_PATH_OUT_OF_BOUNDS",
+        )
+    if cand.is_absolute():
+        raw_abs = cand
+    else:
+        assert workspace_root is not None
+        try:
+            anchor = workspace_root.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
             raise PrivacyExecutionError(
-                "还原后的路径超出已授权工作区边界，已阻止执行；请使用工作区内的相对路径。",
+                "无法验证本地工作区根目录。",
+                code="PRIVACY_PATH_OUT_OF_BOUNDS",
+            ) from None
+        if anchor not in allowed_roots:
+            raise PrivacyExecutionError(
+                "无法验证本地工作区根目录。",
                 code="PRIVACY_PATH_OUT_OF_BOUNDS",
             )
-        return
-
-    anchor = allowed_roots[0]
-    if workspace_root is not None:
-        try:
-            anchor = (
-                workspace_root.resolve(strict=True)
-                if workspace_root.exists()
-                else Path(os.path.normpath(str(workspace_root)))
-            )
-        except (OSError, RuntimeError, ValueError):
-            anchor = allowed_roots[0]
+        raw_abs = anchor / cand
 
     # 相对路径按工作区锚定，含 TERM 还原时一律禁止相对穿越段以防叠加符号链接绕过
     if ".." in cand.parts:
@@ -268,7 +266,6 @@ def _validate_restored_path_boundary(
             "还原后的路径包含非法相对穿越段，已阻止执行；请使用工作区内的相对路径。",
             code="PRIVACY_PATH_OUT_OF_BOUNDS",
         )
-    raw_abs = cand if cand.is_absolute() else anchor / cand
     norm_abs = Path(os.path.normpath(str(raw_abs)))
     if not any(norm_abs.is_relative_to(root) for root in allowed_roots):
         raise PrivacyExecutionError(
@@ -276,30 +273,25 @@ def _validate_restored_path_boundary(
             code="PRIVACY_PATH_OUT_OF_BOUNDS",
         )
 
-    # 若候选路径或其任意已有祖先落在真实磁盘上，必须解析其符号链接并核验仍在授权根内
-    existing_roots = tuple(root for root in allowed_roots if root.exists())
-    if existing_roots:
+    # Inspect actual ancestors before resolving a target. A broken link, junction
+    # or inaccessible filesystem cannot establish the local privacy boundary.
+    try:
+        if path_has_junction(raw_abs):
+            raise OSError("junction")
         probe = norm_abs
-        while True:
-            if probe.exists() or probe.is_symlink():
-                try:
-                    resolved_probe = probe.resolve(strict=True)
-                except (OSError, RuntimeError):
-                    # 悬空符号链接若本身就在根外则拒绝，存在断裂目标也 fail-closed
-                    raise PrivacyExecutionError(
-                        "还原后的路径包含不可解析或越界的符号链接，已阻止执行。",
-                        code="PRIVACY_PATH_OUT_OF_BOUNDS",
-                    ) from None
-                if not any(resolved_probe.is_relative_to(root) for root in existing_roots):
-                    raise PrivacyExecutionError(
-                        "还原后的路径经符号链接指向已授权工作区之外，已阻止执行。",
-                        code="PRIVACY_PATH_OUT_OF_BOUNDS",
-                    )
-                break
+        while not (probe.exists() or probe.is_symlink()):
             parent = probe.parent
             if parent == probe:
-                break
+                raise OSError("missing ancestor")
             probe = parent
+        resolved_probe = probe.resolve(strict=True)
+        if not any(resolved_probe.is_relative_to(root) for root in allowed_roots):
+            raise OSError("out of bounds")
+    except (OSError, RuntimeError, ValueError):
+        raise PrivacyExecutionError(
+            "还原后的路径包含不可解析或越界的符号链接，已阻止执行。",
+            code="PRIVACY_PATH_OUT_OF_BOUNDS",
+        ) from None
 
 
 def _restore_string(
@@ -529,7 +521,7 @@ def _restore_argv(
             )
     restored = [tokens[0]]
     count = 0
-    for token in tokens[1:]:
+    for index, token in enumerate(tokens[1:], start=1):
         if not _has_marker(token):
             restored.append(token)
             continue
@@ -543,7 +535,11 @@ def _restore_argv(
         is_mixed_path = bool(matches and not _RE_ALIAS.fullmatch(token))
         if is_mixed_path:
             stripped = _RE_ALIAS.sub("", token)
-            if _META.search(stripped) or "=" in stripped:
+            has_term = any(_alias_kind(m.group(0)) == "TERM" for m in matches)
+            if has_term and (
+                _TERM_ARGV_META.search(stripped)
+                or (os.name != "nt" and "\\" in stripped)
+            ):
                 raise PrivacyExecutionError(
                     "仅允许完整数据别名或明确的路径字面量；不恢复脚本片段。",
                     code="PRIVACY_CMD_UNSUPPORTED",
@@ -572,19 +568,28 @@ def _restore_argv(
                         "仅允许完整数据别名或明确的路径字面量；不恢复脚本片段。",
                         code="PRIVACY_CMD_UNSUPPORTED",
                     )
+        # A standalone TERM is normally data, but these known positions are
+        # path operands even without a slash. Keep echo/printf/search data
+        # separate from paths, and don't try to infer arbitrary CLI grammars.
+        standalone_path = bool(
+            _RE_ALIAS.fullmatch(token)
+            and _alias_kind(token) == "TERM"
+            and (prog in {"ls", "cat", "wc"} or (prog == "git" and tokens[index - 1] == "-C"))
+        )
+        path_operand = is_mixed_path or standalone_path
         raw, n, restored_kinds = _restore_string(
             token,
             scope=scope,
             generation=generation,
             issued=issued,
-            kinds=_PATH_KINDS if is_mixed_path else (_DATA_KINDS - {"PROJECT"}),
+            kinds=_PATH_KINDS if path_operand else (_DATA_KINDS - {"PROJECT"}),
         )
         if n and (raw.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)):
             raise PrivacyExecutionError(
                 "恢复后的参数可能改变选项或显示语义，已阻止执行。",
                 code="PRIVACY_CMD_UNSUPPORTED",
             )
-        if is_mixed_path and "TERM" in restored_kinds:
+        if path_operand and "TERM" in restored_kinds:
             _validate_restored_path_boundary(
                 raw,
                 workspace_root=workspace_root,
@@ -672,6 +677,7 @@ class PrivacyExecution:
         network_isolated: bool = False,
         workspace_root: Path | None = None,
         local_target: bool = True,
+        additional_path_roots: tuple[Path, ...] = (),
     ) -> PreparedToolCall:
         """Prepare exactly once before hooks, permission rules and approval."""
         raw = call.arguments or "{}"
@@ -729,7 +735,7 @@ class PrivacyExecution:
         count = 0
         compiled = False
         requires_network = False
-        allowed_roots = _collect_allowed_path_roots(workspace_root, policy)
+        allowed_roots = _collect_allowed_path_roots(workspace_root, additional_path_roots)
 
         def restore_value(text: Any, key: str, *, escape: str = "") -> tuple[str, int]:
             if not isinstance(text, str):

@@ -740,3 +740,172 @@ def test_todo_write_passthrough_and_local_vs_remote_tool_block_codes(
             local_target=False,
         )
     assert exc_remote.value.code == "PRIVACY_EGRESS_BLOCKED"
+
+
+@pytest.mark.parametrize("with_term", [False, True])
+def test_native_argv_accepts_literal_filename_punctuation(
+    tmp_path: Path, with_term: bool
+) -> None:
+    """Native argv is not a shell; filename punctuation must survive restoration."""
+    from xsgent.redact_engine import CustomTermRule
+
+    scope = PrivacyScope(key=b"V" * 32)
+    policy = PrivacyPolicySnapshot(
+        enabled=True,
+        workspaces=(str(tmp_path),),
+        custom_terms=(CustomTermRule("SyntheticPlugin"),),
+    )
+    view = transform_outbound_request(
+        [{"role": "user", "content": f"root={tmp_path} SyntheticPlugin"}],
+        None,
+        policy=policy,
+        scope=scope,
+    )
+    ws = next(a for a in view.issued_aliases if a.startswith("{{WS_"))
+    term = next(a for a in view.issued_aliases if a.startswith("{{TERM_"))
+    name = "合成SyntheticPlugin (9)[test].txt" if with_term else "capture (9)[test].txt"
+    path = tmp_path / name
+    path.write_text("fixture", encoding="utf-8")
+    expr = name.replace("SyntheticPlugin", term) if with_term else name
+    # Native separator on both Windows and POSIX.
+    operand = f"{ws}{os.sep}{expr}"
+    prepared = PrivacyExecution.prepare(
+        ToolCall("literal", "run_command", json.dumps({"argv": ["cat", operand]})),
+        policy=policy,
+        scope=scope,
+        issued_aliases=view.issued_aliases,
+        expected_generation=scope.generation,
+        network_isolated=True,
+        workspace_root=tmp_path,
+    )
+    assert json.loads(prepared.restored_arguments)["argv"] == ["cat", str(path)]
+    assert prepared.requires_network_isolation
+
+
+@pytest.mark.asyncio
+async def test_term_boundary_uses_execution_roots_not_redaction_inventory(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    uploads = tmp_path / "attachments"
+    uploads.mkdir()
+    (uploads / "SyntheticAttachment.txt").write_text("fixture content", encoding="utf-8")
+    policy, scope, aliases, issued = _setup_scope_with_custom_terms(
+        root, ("SyntheticAttachment",)
+    )
+    from dataclasses import replace
+
+    # Merely being listed in a redaction policy does not authorize a root.
+    policy = replace(policy, workspaces=(str(root), str(uploads)))
+    masked_path = str(uploads / (aliases["SyntheticAttachment"] + ".txt"))
+    call = ToolCall("read", "read_file", json.dumps({"path": masked_path}))
+
+    def prepare(roots: tuple[Path, ...] = ()):
+        return PrivacyExecution.prepare(
+            call,
+            policy=policy,
+            scope=scope,
+            issued_aliases=issued,
+            expected_generation=scope.generation,
+            workspace_root=root,
+            additional_path_roots=roots,
+        )
+
+    with pytest.raises(PrivacyExecutionError) as exc:
+        prepare()
+    assert exc.value.code == "PRIVACY_PATH_OUT_OF_BOUNDS"
+    registry = build_default_registry(root, readonly_roots=(uploads,))
+    permitted = prepare(registry.readonly_roots)
+    result = await registry.execute("read_file", permitted.restored_arguments)
+    assert "fixture content" in result
+
+    # Rootless relative TERM paths must never be accepted by preparation.
+    with pytest.raises(PrivacyExecutionError) as rootless:
+        PrivacyExecution.prepare(
+            ToolCall("relative", "read_file", json.dumps({"path": aliases["SyntheticAttachment"]})),
+            policy=policy,
+            scope=scope,
+            issued_aliases=issued,
+            expected_generation=scope.generation,
+        )
+    assert rootless.value.code == "PRIVACY_PATH_OUT_OF_BOUNDS"
+
+
+@pytest.mark.asyncio
+async def test_todo_write_stays_local_with_remote_workspace(tmp_path: Path) -> None:
+    from typing import Any, cast
+
+    from xsgent.agent.approval import ApprovalService
+    from xsgent.agent.loop import Agent
+    from xsgent.agent.runtime_config import AgentDependencies
+    from xsgent.agent.session import SessionStore
+    from xsgent.llm import LLM
+    from xsgent.privacy_proxy import ACTIVE_PRIVACY_CONTEXT, ActivePrivacyContext
+
+    registry = build_default_registry(tmp_path)
+    session = SessionStore(tmp_path / "sessions").create(tmp_path)
+    # Only a local todo is executed; any attempted remote call must fail.
+    registry.remote = cast(Any, object())
+    policy, scope, aliases, _ = _setup_scope_with_custom_terms(tmp_path, ("SyntheticPlugin",))
+    agent = Agent.from_runtime(
+        deps=AgentDependencies(
+            llm=cast(LLM, object()), registry=registry, approval_service=ApprovalService(session)
+        )
+    )
+    token = ACTIVE_PRIVACY_CONTEXT.set(ActivePrivacyContext(policy, scope))
+    try:
+        result = await agent._execute_tool(
+            ToolCall(
+                "todo",
+                "todo_write",
+                json.dumps(
+                    {
+                        "todos": [
+                            {"id": "x", "content": aliases["SyntheticPlugin"], "status": "pending"}
+                        ]
+                    }
+                ),
+            ),
+            session,
+        )
+    finally:
+        ACTIVE_PRIVACY_CONTEXT.reset(token)
+    assert "PRIVACY_" not in result
+    assert aliases["SyntheticPlugin"] in result
+
+
+def test_standalone_term_in_known_argv_path_position_must_stay_bounded(tmp_path: Path) -> None:
+    policy, scope, aliases, issued = _setup_scope_with_custom_terms(
+        tmp_path, ("../../outside", "SyntheticFolder")
+    )
+    (tmp_path / "SyntheticFolder").mkdir()
+    for argv in (
+        ["cat", aliases["../../outside"]],
+        ["git", "-C", aliases["../../outside"], "status"],
+    ):
+        with pytest.raises(PrivacyExecutionError) as exc:
+            PrivacyExecution.prepare(
+                ToolCall("path", "run_command", json.dumps({"argv": argv})),
+                policy=policy,
+                scope=scope,
+                issued_aliases=issued,
+                expected_generation=scope.generation,
+                workspace_root=tmp_path,
+                network_isolated=True,
+            )
+        assert exc.value.code == "PRIVACY_FIELD_UNSUPPORTED"
+
+    # Standalone TERM data must still work when not in a known path position.
+    for argv, expected in (
+        (["git", "-C", aliases["SyntheticFolder"], "status"], "SyntheticFolder"),
+        (["echo", aliases["../../outside"]], "../../outside"),
+    ):
+        prepared = PrivacyExecution.prepare(
+            ToolCall("allowed", "run_command", json.dumps({"argv": argv})),
+            policy=policy,
+            scope=scope,
+            issued_aliases=issued,
+            expected_generation=scope.generation,
+            workspace_root=tmp_path,
+            network_isolated=True,
+        )
+        assert expected in json.loads(prepared.restored_arguments)["argv"]

@@ -4845,7 +4845,14 @@ class Agent:
                         "worktree_rm",
                     }
                 )
-                prepared = PrivacyExecution.prepare(
+                # todo_write stores opaque text locally even for a remote workspace.
+                # The local registry's actual roots, not redaction inventory, govern
+                # whether a restored TERM path is eligible for later tool authorization.
+                path_roots = self._registry.additional_roots
+                if call.name in {"read_file", "list_dir", "glob", "grep"}:
+                    path_roots += self._registry.readonly_roots
+                prepared = await asyncio.to_thread(
+                    PrivacyExecution.prepare,
                     call,
                     policy=privacy_ctx.policy,
                     scope=binding.scope if binding is not None else privacy_ctx.scope,
@@ -4853,7 +4860,9 @@ class Agent:
                     expected_generation=binding.generation if binding is not None else None,
                     network_isolated=isolated,
                     workspace_root=self._registry.root,
-                    local_target=self._registry.remote is None and is_local_tool,
+                    local_target=is_local_tool
+                    and (self._registry.remote is None or call.name == TODO_TOOL_NAME),
+                    additional_path_roots=path_roots,
                 )
                 call = prepared.restored_call
                 if call.name == "run_command":
