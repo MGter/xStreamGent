@@ -517,9 +517,9 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
 
     def _clear_pending() -> None:
         nonlocal pending
-        if pending is not None:
-            pending["temp"].cleanup()
-            pending = None
+        old, pending = pending, None
+        if old is not None:
+            old["temp"].cleanup()
 
     def _expire_plan(plan_id: str) -> None:
         if pending is not None and pending["planId"] == plan_id:
@@ -684,6 +684,18 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 return JSONResponse(
                     {"error": "请明确勾选预览中的会话"}, status_code=400, headers=common_headers
                 )
+            if selection.content_mode == "full_text":
+                text_ids = selection.text_session_ids
+                if (
+                    not text_ids
+                    or len(text_ids) != len(set(text_ids))
+                    or not set(text_ids) <= set(ids)
+                ):
+                    return JSONResponse(
+                        {"error": "全文导出必须明确勾选至少一个已选会话"},
+                        status_code=400,
+                        headers=common_headers,
+                    )
             cfg = await asyncio.to_thread(load_redact_rules_config)
             if cfg.revision != frozen[2]:
                 return _stale()
@@ -757,6 +769,9 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             return JSONResponse({"error": "未登录"}, status_code=401)
         if export_busy:
             return _busy()
+        export_busy = True  # Claim the operation before reading a potentially streaming body.
+        approved: dict[str, Any] | None = None
+        handed_off = False
         try:
             payload = await bindings.read_json_body(request)
             if set(payload) - {"planId", "operationId", "confirmText"}:
@@ -770,30 +785,40 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 return JSONResponse(
                     {"error": "请确认全文导出风险"}, status_code=400, headers=common_headers
                 )
-            export_busy = True
-            if (await asyncio.to_thread(load_redact_rules_config)).revision != pending["revision"]:
-                _clear_pending()
-                export_busy = False
-                return _stale()
+            # Atomically claim the plan before any await so expiry callbacks cannot
+            # remove the claimed temp file or race with rule recheck.
             approved = pending
             pending = None  # consume exactly once; no silent regeneration
+            if (await asyncio.to_thread(load_redact_rules_config)).revision != approved["revision"]:
+                return _stale()
+
+            claimed = approved
 
             def release() -> None:
                 nonlocal export_busy
-                approved["temp"].cleanup()
-                export_busy = False
+                try:
+                    claimed["temp"].cleanup()
+                finally:
+                    export_busy = False
 
-            return _PrivateDownload(
-                approved["path"],
+            resp = _PrivateDownload(
+                claimed["path"],
                 media_type="application/zip",
                 filename="xsgent-audit.zip",
                 headers=common_headers,
                 cleanup=release,
             )
+            handed_off = True
+            return resp
         except (RedactConfigError, *user_errors):
-            export_busy = False
-            _clear_pending()
             return JSONResponse({"error": "无法安全下载"}, status_code=400, headers=common_headers)
+        finally:
+            if not handed_off:
+                try:
+                    if approved is not None:
+                        approved["temp"].cleanup()
+                finally:
+                    export_busy = False
 
     async def audit_redact_rules_get_route(request: Request) -> Response:
         """读取当前自定义脱敏规则与版本号（44-C）。"""

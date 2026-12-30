@@ -53,11 +53,6 @@ async def _login(client: httpx.AsyncClient) -> None:
     assert (await client.get(f"/?ticket={ticket}")).status_code == 200
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="待修：预审包到期回调与下载规则复检交错，HTTP 500 后 export_busy 无法恢复",
-)
 async def test_zip_plan_expiry_during_rule_recheck_does_not_poison_export(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -116,11 +111,6 @@ async def test_zip_plan_expiry_during_rule_recheck_does_not_poison_export(
         assert (result.status_code, next_preview.status_code) in ((200, 200), (409, 200))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="待修：Web full_text 未提供 text_session_ids 时默认把所有已选会话加入全文",
-)
 async def test_web_full_text_requires_explicit_text_subset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -141,11 +131,6 @@ async def test_web_full_text_requires_explicit_text_subset(
         assert dry.status_code == 400, dry.status_code
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="待修：严格导出的内置规则强制开启，但独立项目标题总开关可绕过",
-)
 def test_strict_zip_masks_bare_project_title_even_if_switch_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

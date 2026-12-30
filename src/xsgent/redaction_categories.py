@@ -61,6 +61,9 @@ LEGACY_CATEGORY_ALIASES = {
     "unc_path": "path",
     "ipv4": "ip",
     "ip_cidr": "ip",
+    "ssh_fingerprint": "ssh_target",
+    "ssh_public_key": "ssh_target",
+    "mac": "host",
 }
 
 MAX_REDACTION_COUNT = 2**31 - 1

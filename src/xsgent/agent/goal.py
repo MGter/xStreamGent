@@ -495,6 +495,7 @@ async def _run_evaluation(
     usage = None
     protocol = getattr(llm, "api_kind", None)
     started = time.monotonic()
+    request_id = f"aux-goal_eval-{uuid.uuid4().hex[:12]}"
     try:
         async for event in llm.stream_turn(request):
             if isinstance(event, TextDelta):
@@ -509,6 +510,7 @@ async def _run_evaluation(
         session.record_telemetry(
             "llm/call",
             {
+                "request_id": request_id,
                 "purpose": "goal_eval",
                 "model": model,
                 "protocol": protocol,
@@ -528,6 +530,7 @@ async def _run_evaluation(
     session.record_telemetry(
         "llm/call",
         {
+            "request_id": request_id,
             "purpose": "goal_eval",
             "model": model,
             "protocol": protocol,

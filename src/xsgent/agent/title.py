@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 from typing import TYPE_CHECKING
 
 from xsgent.agent.session import (
@@ -114,6 +115,7 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
     model = getattr(llm, "model_name", None) or session.model
     protocol = getattr(llm, "api_kind", None)
     started = time.monotonic()
+    request_id = f"aux-title-{uuid.uuid4().hex[:12]}"
     try:
         async for event in llm.stream_turn(messages):
             if isinstance(event, TextDelta):
@@ -126,6 +128,7 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
         session.record_telemetry(
             "llm/call",
             {
+                "request_id": request_id,
                 "purpose": "title",
                 "model": model,
                 "protocol": protocol,
@@ -141,6 +144,7 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
     session.record_telemetry(
         "llm/call",
         {
+            "request_id": request_id,
             "purpose": "title",
             "model": model,
             "protocol": protocol,

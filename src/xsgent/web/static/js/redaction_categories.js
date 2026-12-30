@@ -138,7 +138,10 @@ export const LEGACY_CATEGORY_ALIASES = Object.freeze({
   "home_user": "username",
   "unc_path": "path",
   "ipv4": "ip",
-  "ip_cidr": "ip"
+  "ip_cidr": "ip",
+  "ssh_fingerprint": "ssh_target",
+  "ssh_public_key": "ssh_target",
+  "mac": "host"
 });
 
 export function canonicalRedactionCategory(kind) {

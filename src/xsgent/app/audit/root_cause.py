@@ -466,16 +466,25 @@ def extract_logical_requests(
 ) -> list[dict[str, Any]]:
     """从会话事件抽取主会话逻辑请求成本样本（按 request_id 去重）。"""
     out: list[dict[str, Any]] = []
-    for ev in events:
+    for idx, ev in enumerate(events):
         if not isinstance(ev, Mapping) or ev.get("type") != "llm/call":
             continue
         step = ev.get("step")
         turn_id = ev.get("turn_id")
-        request_id = str(
-            ev.get("request_id")
-            or ev.get("call_id")
-            or f"{session_id}:{turn_id or ''}:{step if step is not None else ''}"
-        )
+        purpose = str(ev.get("purpose") or "main")
+        explicit_id = ev.get("request_id") or ev.get("call_id")
+        if explicit_id:
+            request_id = str(explicit_id)
+            identity_basis = "explicit"
+        elif ev.get("event_id"):
+            request_id = f"{session_id}:ev:{ev['event_id']}"
+            identity_basis = "event"
+        elif purpose == "main" and turn_id is not None and step is not None:
+            request_id = f"{session_id}:{turn_id}:{step}"
+            identity_basis = "legacy_main_step"
+        else:
+            request_id = f"{session_id}:local:{idx}:{purpose}"
+            identity_basis = "legacy_observation"
         raw_usage = ev.get("usage")
         usage: dict[str, Any] = dict(raw_usage) if isinstance(raw_usage, Mapping) else {}
         out.append(
@@ -484,6 +493,8 @@ def extract_logical_requests(
                 "session_id": session_id,
                 "task_id": str(ev.get("task_id") or turn_id or "unknown"),
                 "turn_id": turn_id,
+                "purpose": purpose,
+                "identity_basis": identity_basis,
                 "usage": usage,
                 "model": ev.get("model"),
                 "duration_ms": ev.get("duration_ms", 0),
@@ -581,9 +592,13 @@ def _priceable_usage(request: Mapping[str, Any], rate: ModelPrice) -> TokenUsage
         cached = 0
     if type(cached) is not int or not 0 <= cached <= prompt:
         return None
-    if discounted and prompt and (
-        source.get("cache_reported") is False
-        or (coverage is not None and (type(coverage) is not int or coverage != prompt))
+    if (
+        discounted
+        and prompt
+        and (
+            source.get("cache_reported") is False
+            or (coverage is not None and (type(coverage) is not int or coverage != prompt))
+        )
     ):
         return None
     return TokenUsage(prompt_tokens=prompt, completion_tokens=output, cached_tokens=cached)
@@ -639,10 +654,10 @@ def build_cost_leaderboard(
     raw_requests = _collect_requests(audits, logical_requests)
 
     # 逻辑请求去重：同 request_id 只计一次（优先保留有实测 usage 的记录）
-    deduped: dict[str, Mapping[str, Any]] = {}
+    deduped: dict[tuple[str, str], Mapping[str, Any]] = {}
     deduplicated_requests = 0
     for req in raw_requests:
-        rid = _request_identity(req)
+        rid = (str(req.get("session_id") or ""), _request_identity(req))
         existing = deduped.get(rid)
         if existing is None:
             deduped[rid] = req
@@ -818,6 +833,15 @@ def build_cost_leaderboard(
     total_pages = (total_rows + page_size - 1) // page_size if total_rows else 1
     start = (page - 1) * page_size
     page_rows = rows[start : start + page_size]
+    # Session-level operational evidence is useful context, not causal proof
+    # that a particular request was wasted. Keep it separate from cost buckets.
+    observations: dict[str, set[str]] = {}
+    for idx, audit in enumerate(audits):
+        sess = audit.get("session")
+        sid = str((sess.get("id") if isinstance(sess, Mapping) else None) or f"row:{idx}")
+        for tag in classify_operational_waste_tags(audit):
+            observations.setdefault(tag, set()).add(sid)
+
     return {
         "definition_version": DEFINITION_VERSION,
         "view": view,
@@ -833,6 +857,12 @@ def build_cost_leaderboard(
         "has_more": page < total_pages,
         "next_page": page + 1 if page < total_pages else None,
         "deduplicated_requests": deduplicated_requests,
+        "identity_basis": dict(
+            Counter(str(r.get("identity_basis") or "unknown") for r in requests)
+        ),
+        "operational_observations": {
+            tag: len(sessions) for tag, sessions in sorted(observations.items())
+        },
         "character_estimate_excluded": True,
         "totals": {**totals, "affected_tasks": len(all_tasks)},
         "items": page_rows,
@@ -848,21 +878,31 @@ def classify_operational_waste_tags(audit: Mapping[str, Any]) -> list[str]:
         comp_cnt = (
             len(compactions)
             if isinstance(compactions, list)
-            else int(ctx.get("compaction_count", 0) or 0)
+            else _int_value(ctx.get("compaction_count"))
         )
         if comp_cnt >= 2:
             tags.append("compaction_churn")
         ct = ctx.get("context_trimmed")
         if isinstance(ct, Mapping) and (
-            int(ct.get("hard_trim_calls", 0) or 0) > 0
-            or int(ct.get("dropped_turns_total", 0) or 0) > 0
-            or int(ct.get("dropped_messages_total", 0) or 0) > 0
+            _int_value(ct.get("hard_trim_calls")) > 0
+            or _int_value(ct.get("dropped_turns_total")) > 0
+            or _int_value(ct.get("dropped_messages_total")) > 0
         ):
             tags.append("hard_context_loss")
-    friction = audit.get("user_friction")
-    if isinstance(friction, Mapping) and int(friction.get("interjections", 0) or 0) >= 2:
+    outcome = audit.get("outcome_and_rework")
+    nested_friction = outcome.get("user_friction") if isinstance(outcome, Mapping) else None
+    friction = (
+        nested_friction if isinstance(nested_friction, Mapping) else audit.get("user_friction")
+    )
+    if isinstance(friction, Mapping) and _int_value(friction.get("interjections")) >= 2:
         tags.append("user_interjection")
-    cancels = audit.get("cancellations")
-    if isinstance(cancels, Mapping) and int(cancels.get("late_count", 0) or 0) >= 1:
+    late_cancels = 0
+    if isinstance(friction, Mapping) and friction.get("cancellations_late") is not None:
+        late_cancels = _int_value(friction.get("cancellations_late"))
+    else:
+        cancels = audit.get("cancellations")
+        if isinstance(cancels, Mapping):
+            late_cancels = _int_value(cancels.get("late_count"))
+    if late_cancels >= 1:
         tags.append("late_cancellation")
     return tags

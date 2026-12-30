@@ -45,11 +45,6 @@ def _fixture_ssh_public_key() -> str:
     return base64.b64encode(blob).decode()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Strict export masks custom prefix but leaves private FQDN suffix",
-)
 def test_strict_redaction_masks_full_fqdn_after_keyword_match() -> None:
     hostname = "CanaryRelay.private-zone.example.net"
     text = "HostName " + hostname
@@ -74,11 +69,6 @@ def test_strict_redaction_masks_full_fqdn_after_keyword_match() -> None:
     ],
     ids=["host-rsa", "user-ed25519"],
 )
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Strict export leaves stable SSH public/host-key fingerprints in debug text",
-)
 def test_strict_redaction_masks_ssh_key_fingerprint(line: str, seed: bytes) -> None:
     fingerprint = _fixture_ssh_fingerprint(seed)
     cleaned, _ = _strict("debug1: " + line + fingerprint)
@@ -88,11 +78,6 @@ def test_strict_redaction_masks_ssh_key_fingerprint(line: str, seed: bytes) -> N
     assert fingerprint not in cleaned
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Strict export leaves complete OpenSSH public-key blob",
-)
 def test_strict_redaction_masks_complete_ssh_public_key_blob() -> None:
     blob = _fixture_ssh_public_key()
     cleaned, _ = _strict("ssh-ed25519 " + blob + " ephemeral-fixture@fixture.invalid")
@@ -118,11 +103,6 @@ def test_control_strict_redaction_already_masks_pem_private_key_and_api_key() ->
     assert "<REDACTED:" in cleaned
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Synthetic-only coverage candidate: compressed IPv6 remains unmasked",
-)
 def test_strict_redaction_masks_non_documentation_compressed_ipv6() -> None:
     # Made-up, syntax-valid address outside the explicitly preserved RFC3849
     # documentation range. This pattern gap was demonstrated synthetically,
@@ -132,11 +112,6 @@ def test_strict_redaction_masks_non_documentation_compressed_ipv6() -> None:
     assert address not in cleaned
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Synthetic-only coverage candidate: MAC address remains unmasked",
-)
 def test_strict_redaction_masks_locally_administered_mac() -> None:
     # A fabricated locally administered MAC, not observed in the ZIP.
     address = "02:11:22:33:44:55"

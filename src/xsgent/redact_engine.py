@@ -19,6 +19,7 @@ import re
 import secrets
 import threading
 import time
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -321,8 +322,31 @@ _RE_EMAIL = re.compile(
 _RE_INTERNAL_DOMAIN = re.compile(
     r"\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
-    r"\.(?:internal|local|corp|lan|intranet|home\.arpa)\b",
+    r"\.(?:internal|local|localdomain|corp|lan|intranet|home\.arpa|ts\.net)\b",
     re.I,
+)
+_RE_HOSTNAME_CONFIG = re.compile(
+    r"(?i)\bHostName\s+([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)"
+    r"(?=$|[\s\"'`,;:\)\]\}])"
+)
+_RE_FQDN_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_@/-])"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+"
+    r"\.[A-Za-z]{2,24})"
+    r"(?![A-Za-z0-9_.-])"
+)
+_RE_SSH_FINGERPRINT = re.compile(
+    r"\b(?:SHA256:[A-Za-z0-9+/]{43}=?|MD5:(?:[0-9A-Fa-f]{2}:){15}[0-9A-Fa-f]{2})\b"
+)
+_RE_SSH_PUBLIC_KEY = re.compile(
+    r"\b(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)"
+    r"|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)"
+    r"\s+(?P<blob>AAAA[A-Za-z0-9+/]{32,}={0,2})(?=$|[\s\"'`,;)\]\}])"
+)
+_RE_MAC_ADDRESS = re.compile(
+    r"(?<![A-Fa-f0-9:-])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![A-Fa-f0-9:-])"
 )
 _RE_IPV4_CIDR = re.compile(
     r"(?<![A-Za-z0-9_.])"
@@ -331,7 +355,10 @@ _RE_IPV4_CIDR = re.compile(
 )
 _RE_IPV6 = re.compile(
     r"(?<![A-Fa-f0-9:])"
-    r"(?:(?:[A-Fa-f0-9]{1,4}:){2,7}[A-Fa-f0-9]{1,4}|(?:[A-Fa-f0-9]{1,4}:){1,6}::(?:[A-Fa-f0-9]{1,4}:){0,5}[A-Fa-f0-9]{0,4}|fe80:[A-Fa-f0-9:]+|fc[0-9a-f]{2}:[A-Fa-f0-9:]+|fd[0-9a-f]{2}:[A-Fa-f0-9:]+)"
+    r"(?:(?:[A-Fa-f0-9]{1,4}:){2,7}[A-Fa-f0-9]{1,4}"
+    r"|(?:[A-Fa-f0-9]{1,4}:){1,6}:(?:[A-Fa-f0-9]{1,4}:){0,5}[A-Fa-f0-9]{0,4}"
+    r"|::[A-Fa-f0-9]{1,4}(?::[A-Fa-f0-9]{1,4}){0,5}"
+    r"|fe80:[A-Fa-f0-9:]+|fc[0-9a-f]{2}:[A-Fa-f0-9:]+|fd[0-9a-f]{2}:[A-Fa-f0-9:]+)"
     r"(?:/(\d{1,3}))?"
     r"(?![A-Fa-f0-9:])",
     re.I,
@@ -492,6 +519,9 @@ class RedactionPolicySnapshot:
     mask_emails: bool = True
     mask_urls: bool = True
     mask_custom_terms: bool = True
+    mask_ssh_identities: bool = False
+    mask_macs: bool = False
+    expand_custom_fqdn: bool = False  # Strict sharing only, never live tool-path masking.
     workspaces: tuple[str, ...] = field(default=(), repr=False)
     project_titles: tuple[str, ...] = field(default=(), repr=False)
     home_dir: str = field(default="", repr=False)
@@ -1061,7 +1091,36 @@ def _collect_composite_and_infra_spans(
                     )
                 )
 
-    # 8. 内部域名（优先级 60）
+    # 7b. SSH 公钥与指纹（仅出口 strict 开启，优先级 85，保留算法语义）
+    if policy.mask_ssh_identities:
+        for m in _RE_SSH_PUBLIC_KEY.finditer(text):
+            _check_deadline(deadline)
+            spans.append(
+                Span(
+                    start=m.start("blob"),
+                    end=m.end("blob"),
+                    kind="ssh_public_key",
+                    priority=85,
+                    reversible=True,
+                    source="builtin",
+                    alias_category="KEY",
+                )
+            )
+        for m in _RE_SSH_FINGERPRINT.finditer(text):
+            _check_deadline(deadline)
+            spans.append(
+                Span(
+                    start=m.start(),
+                    end=m.end(),
+                    kind="ssh_fingerprint",
+                    priority=85,
+                    reversible=True,
+                    source="builtin",
+                    alias_category="KEY",
+                )
+            )
+
+    # 8. 内部域名与 HostName 完整主机名（优先级 60）
     if policy.mask_hosts:
         for m in _RE_INTERNAL_DOMAIN.finditer(text):
             _check_deadline(deadline)
@@ -1070,6 +1129,22 @@ def _collect_composite_and_infra_spans(
                     start=m.start(),
                     end=m.end(),
                     kind="internal_host",
+                    priority=60,
+                    reversible=True,
+                    source="builtin",
+                    alias_category="HOST",
+                )
+            )
+        for m in _RE_HOSTNAME_CONFIG.finditer(text):
+            _check_deadline(deadline)
+            host_val = m.group(1)
+            if host_val.lower() in policy.public_doc_hosts or host_val.lower() == "localhost":
+                continue
+            spans.append(
+                Span(
+                    start=m.start(1),
+                    end=m.end(1),
+                    kind="host",
                     priority=60,
                     reversible=True,
                     source="builtin",
@@ -1131,6 +1206,25 @@ def _collect_composite_and_infra_spans(
                 )
             )
 
+    # 10. MAC 地址（仅出口 strict 开启，排除全零与广播地址）
+    if policy.mask_macs:
+        for m in _RE_MAC_ADDRESS.finditer(text):
+            _check_deadline(deadline)
+            low = m.group(0).lower()
+            if low in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+                continue
+            spans.append(
+                Span(
+                    start=m.start(),
+                    end=m.end(),
+                    kind="mac",
+                    priority=60,
+                    reversible=True,
+                    source="builtin",
+                    alias_category="HOST",
+                )
+            )
+
     return spans
 
 
@@ -1176,6 +1270,14 @@ def _collect_project_and_custom_spans(
             key=lambda r: len(r.term),
             reverse=True,
         )
+        fqdn_spans: list[tuple[int, int]] = []
+        if policy.expand_custom_fqdn and policy.mask_hosts and policy.profile == "strict":
+            for fm in _RE_FQDN_TOKEN.finditer(text):
+                _check_deadline(deadline)
+                if fm.group(1).lower() not in policy.public_doc_hosts:
+                    fqdn_spans.append((fm.start(1), fm.end(1)))
+        fqdn_starts = [start for start, _ in fqdn_spans]
+        expanded_spans: set[tuple[int, int]] = set()
         for rule in enabled_terms:
             _check_deadline(deadline)
             flags = 0 if rule.case_sensitive else re.IGNORECASE
@@ -1185,17 +1287,36 @@ def _collect_project_and_custom_spans(
             else:
                 pat = re.compile(escaped, flags)
             for m in pat.finditer(text):
-                spans.append(
-                    Span(
-                        start=m.start(),
-                        end=m.end(),
-                        kind="custom_keyword",
-                        priority=25,
-                        reversible=True,
-                        source="custom",
-                        alias_category="TERM",
+                _check_deadline(deadline)
+                idx = bisect_right(fqdn_starts, m.start()) - 1
+                expanded_fqdn = idx >= 0 and m.end() <= fqdn_spans[idx][1]
+                if expanded_fqdn:
+                    fs, fe = fqdn_spans[idx]
+                    if (fs, fe) not in expanded_spans:
+                        expanded_spans.add((fs, fe))
+                        spans.append(
+                            Span(
+                                start=fs,
+                                end=fe,
+                                kind="host",
+                                priority=60,
+                                reversible=True,
+                                source="builtin",
+                                alias_category="HOST",
+                            )
+                        )
+                if not expanded_fqdn:
+                    spans.append(
+                        Span(
+                            start=m.start(),
+                            end=m.end(),
+                            kind="custom_keyword",
+                            priority=25,
+                            reversible=True,
+                            source="custom",
+                            alias_category="TERM",
+                        )
                     )
-                )
 
     # 3. L4 受限遗留正则（优先级 20，默认不可逆）
     if policy.mask_custom_terms and policy.custom_regexes:

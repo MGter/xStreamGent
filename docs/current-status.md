@@ -1,8 +1,10 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-30（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.31.0：手动三渠道更新中心，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
+> 复核日期：2026-12-30（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.31.1：手动三渠道更新中心，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
 
 ## 最新验证基准
+
+v0.31.1：联合审计案例 AC-027–045 的已登记待修断言转为普通回归，补充实时 TERM 路径、严格导出、下载并发及统计计量护栏。配置模型与实测主/辅助线路分离；成本身份缺失与会话级观察标签明确区分，未知原因仍保留。仅为本地代码修订，真实模型 E1、各平台原生及正式 Release 仍需独立验收。
 
 v0.28.2：Linux 3196 passed / 25 skipped、Windows 485 passed / 21 skipped、Chromium 22 passed、JS 96 passed，五项 CI 全绿；签名发行序号 2，实际公开 Web 升级 v0.27.1 → v0.28.2 → v0.27.1，合成会话、配置及登录保留。云环境直连 PyPI DNS 失败时安全中止，预热带哈希依赖缓存后成功。
 

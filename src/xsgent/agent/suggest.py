@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -177,6 +178,7 @@ async def generate_structured_suggestions(
     model = getattr(llm, "model_name", None) or session.model
     protocol = getattr(llm, "api_kind", None)
     started = time.monotonic()
+    request_id = f"aux-suggest-{uuid.uuid4().hex[:12]}"
     try:
         async for event in llm.stream_turn(messages):
             if isinstance(event, TextDelta):
@@ -190,6 +192,7 @@ async def generate_structured_suggestions(
         session.record_telemetry(
             "llm/call",
             {
+                "request_id": request_id,
                 "purpose": "suggest",
                 "model": model,
                 "protocol": protocol,
@@ -205,6 +208,7 @@ async def generate_structured_suggestions(
     session.record_telemetry(
         "llm/call",
         {
+            "request_id": request_id,
             "purpose": "suggest",
             "model": model,
             "protocol": protocol,

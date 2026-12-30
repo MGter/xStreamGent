@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
 from typing import Any
 
@@ -77,6 +78,13 @@ def aggregate_tools_and_commands(
         reason = str(ev.get("reason_code") or "OK")
         out_chars = int(ev.get("output_chars", 0) or 0)
         exec_ms = ev.get("exec_ms")
+        if (
+            not isinstance(exec_ms, (int, float))
+            or isinstance(exec_ms, bool)
+            or not 0 <= exec_ms <= 2**63 - 1
+            or not math.isfinite(exec_ms)
+        ):
+            exec_ms = None
         by_reason[reason] += 1
         err_kind = ev.get("error_kind")
         if isinstance(err_kind, str) and err_kind.strip():
@@ -277,7 +285,7 @@ def aggregate_tools_and_commands(
             row["failed"] += 1
             row["errors"] += 1
         if isinstance(exec_ms, int | float):
-            row["durations_ms"].append(int(exec_ms))
+            row["durations_ms"].append(exec_ms)
 
         src = str(ev.get("source") or "")
         srv = src.removeprefix("mcp:") if src.startswith("mcp:") else mcp_server_from_tool(name)
@@ -373,7 +381,7 @@ def aggregate_tools_and_commands(
             else:
                 pr["failed"] += 1
             if isinstance(exec_ms, int | float):
-                pr["durations_ms"].append(int(exec_ms))
+                pr["durations_ms"].append(exec_ms)
             if ec is not None:
                 pr["exit_codes"][str(ec)] += 1
             cmd_records.append(
@@ -476,11 +484,15 @@ def aggregate_tools_and_commands(
         durs = row.pop("durations_ms")
         ek_cnt = row.pop("error_kinds")
         pct = summarize_percentiles(durs)
+        dur_samples = len(durs)
         row["error_kinds"] = dict(ek_cnt)
-        row["total_ms"] = sum(durs) if durs else None
-        row["p50_ms"] = pct["p50"] if durs else None
-        row["p95_ms"] = pct["p95"] if durs else None
-        row["max_ms"] = pct["max"] if durs else None
+        row["duration_samples"] = dur_samples
+        row["duration_coverage"] = round(dur_samples / row["calls"], 4) if row["calls"] else None
+        row["total_ms"] = sum(durs) if dur_samples else None
+        row["avg_ms"] = round(sum(durs) / dur_samples, 2) if dur_samples else None
+        row["p50_ms"] = pct["p50"] if dur_samples else None
+        row["p95_ms"] = pct["p95"] if dur_samples else None
+        row["max_ms"] = pct["max"] if dur_samples else None
         by_tool_rows.append(row)
 
     cmd_prefix_rows: list[dict[str, Any]] = []
@@ -585,7 +597,8 @@ def aggregate_tools_and_commands(
             ),
             "duplicate_read_rate": (
                 round(duplicate_read_calls / read_evidence_calls, 4)
-                if read_evidence_calls else None
+                if read_evidence_calls
+                else None
             ),
             "read_dedup_hit_rate": (
                 round(read_dedup_hits / duplicate_read_calls, 4) if duplicate_read_calls else None

@@ -28,7 +28,7 @@ from xsgent.app.audit.root_cause import (
 from xsgent.app.audit.sensors import skill_window_progress
 from xsgent.config import ModelPrice
 
-_SEV_WEIGHT = {"high": 3.0, "medium": 2.0, "low": 1.0}
+_SEV_WEIGHT = {"high": 3.0, "medium": 2.0, "low": 1.0, "info": 0.25}
 _EDIT_REASON_CODES = (
     "EDIT_NOT_FOUND",
     "EDIT_NOT_UNIQUE",
@@ -711,7 +711,14 @@ def compute_rsi_from_audits(
                 "samples": row["samples"],
             }
         )
-    items.sort(key=lambda x: (-x["priority_score"], -x["affected_sessions"], -x["occurrences"]))
+    items.sort(
+        key=lambda x: (
+            1 if x.get("severity") == "info" else 0,
+            -x["priority_score"],
+            -x["affected_sessions"],
+            -x["occurrences"],
+        )
+    )
     root_cause_board = build_root_cause_board(audits)
     cost_leaderboard = build_cost_leaderboard(
         audits,

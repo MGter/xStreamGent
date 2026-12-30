@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json  # 工具调用参数、非文本内容的展示
 import time  # 记录压缩耗时
+import uuid
 from dataclasses import dataclass  # 结果数据结构
 from typing import TYPE_CHECKING, Any, cast  # Any=任意类型；cast=类型检查器断言
 
@@ -420,6 +421,7 @@ async def compact_session(
     model = getattr(llm, "model_name", None) or session.model
     protocol = getattr(llm, "api_kind", None)
     started = time.monotonic()
+    request_id = f"aux-compaction-{uuid.uuid4().hex[:12]}"
     _log.info(
         "上下文压缩开始 session=%s trigger=%s 压缩%d条 保留%d条 预算=%d 保留预算=%d",
         session.id,
@@ -492,6 +494,7 @@ async def compact_session(
     session.record_telemetry(
         "llm/call",
         {
+            "request_id": request_id,
             "purpose": "compaction",
             "model": model,
             "protocol": protocol,

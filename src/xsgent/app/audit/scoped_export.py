@@ -921,7 +921,13 @@ def build_scoped_artifacts(
     from dataclasses import replace
 
     # Export policy floor is non-disableable; interactive audit views remain independent.
-    cfg = replace(cfg, builtins={key: True for key in cfg.builtins})
+    cfg = replace(
+        cfg,
+        builtins={key: True for key in cfg.builtins},
+        mask_project_titles=(
+            True if selection.redact_profile == "strict" else cfg.mask_project_titles
+        ),
+    )
     red_session = RedactionSession(
         profile=selection.redact_profile,
         config=cfg,
@@ -1018,19 +1024,26 @@ def build_scoped_artifacts(
         if "model" in sections:
             sess_files.extend([f"{base_dir}/metrics.json", f"{base_dir}/report.md"])
             put(sess_files[0], dump(projected))
+            model_label = projected["session"]["model"] or (
+                "多模型（见 metrics.json）"
+                if len(projected["usage"].get("by_model", {})) > 1
+                else "未知"
+            )
             put(
                 sess_files[1],
                 (
                     f"# 会话统计摘要：{sess_dir}\n\n"
-                    f"- 工作区：{ws_dir}\n- 模型：{projected['session']['model']}\n"
+                    f"- 工作区：{ws_dir}\n- 模型：{model_label}\n"
                     f"- 总 Tokens：{projected['usage'].get('total_tokens')}\n"
                     f"- 健康评分：{projected['diagnostics'].get('health_score')}\n"
                 ).encode(),
             )
+        is_text_empty = False
         if cand.session_id in text_ids:
             text = _project_text_events(
                 events, red_session, report, start=start_ts, end=end_ts, workspace=cand.workspace
             )
+            is_text_empty = len(text) == 0
             ev_path, md_path = f"{base_dir}/events.jsonl", f"{base_dir}/transcript.md"
             put(
                 ev_path,
@@ -1049,6 +1062,7 @@ def build_scoped_artifacts(
                 "files": sess_files,
                 "partial_boundary": window_tuple is not None,
                 "text_projection": cand.session_id in text_ids,
+                "text_empty": is_text_empty,
             }
         )
 
@@ -1080,6 +1094,7 @@ def build_scoped_artifacts(
                 prices=price_snapshot if selection.include_cost else None,
             ),
             include_cost=selection.include_cost,
+            session=red_session,
         )
         put("summary/rsi.json", dump(rsi_projected))
     scoped_choices: list[dict[str, Any]] = []
@@ -1225,6 +1240,9 @@ def build_scoped_artifacts(
             "to": end_iso if selection.redact_profile == "standard" else None,
             "timezone": tz_label if selection.redact_profile == "standard" else None,
             "session_count": len(session_index),
+            "empty_text_session_count": sum(
+                1 for s in session_index if s.get("text_projection") and s.get("text_empty")
+            ),
         },
         "redaction": report.to_dict(),
         "sessions": session_index,

@@ -116,11 +116,6 @@ def actual_audit(tmp_path: Path) -> tuple[SessionStore, str, dict[str, Any]]:
     return store, sess.id, build_session_audit(store, sess.id)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-027: canonical context is under context_and_cache",
-)
 def test_ac027_context_metrics_keep_measured_prompt_and_compaction(actual_audit) -> None:
     _, _, doc = actual_audit
     assert len(doc["context_and_cache"]["compactions"]) == 2
@@ -132,11 +127,6 @@ def test_ac027_context_metrics_keep_measured_prompt_and_compaction(actual_audit)
     }
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-027: canonical verification lives in outcome_and_rework",
-)
 def test_ac027_edit_verification_count_survives_projection(actual_audit) -> None:
     _, _, doc = actual_audit
     assert doc["outcome_and_rework"]["edit_verify_loop"]["verify_runs"] == 1
@@ -144,11 +134,6 @@ def test_ac027_edit_verification_count_survives_projection(actual_audit) -> None
     assert stats["verification"]["checks_run"] == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-027: canonical cancel counts live in user_friction",
-)
 def test_ac027_cancel_counts_survive_projection(actual_audit) -> None:
     _, _, doc = actual_audit
     assert doc["outcome_and_rework"]["user_friction"]["cancellations_late"] == 1
@@ -156,11 +141,6 @@ def test_ac027_cancel_counts_survive_projection(actual_audit) -> None:
     assert stats["cancellations"] == {"count": 1, "late_count": 1}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-027: canonical rule_id and high/medium/low not recognized",
-)
 def test_ac027_real_diagnostic_id_and_severity_survive(actual_audit) -> None:
     _, _, doc = actual_audit
     expected = next(f for f in doc["diagnostics"]["findings"] if f["rule_id"] == "R01_CMD_TIMEOUT")
@@ -173,9 +153,6 @@ def test_ac027_real_diagnostic_id_and_severity_survive(actual_audit) -> None:
     assert issue["count"] == expected["count"]
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="AC-027: partial (legacy) silently projected to null"
-)
 def test_ac027_legacy_completeness_survives_real_producer(tmp_path: Path) -> None:
     store = SessionStore(tmp_path / "sessions")
     sess = store.create(tmp_path)
@@ -184,9 +161,6 @@ def test_ac027_legacy_completeness_survives_real_producer(tmp_path: Path) -> Non
     assert project_session_stats_only(doc)["data_completeness"] == "legacy"
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="AC-028: repeated ID-less auxiliary requests collide"
-)
 def test_ac028_cost_ledger_does_not_collapse_distinct_aux_requests() -> None:
     events = [
         _fixture_call(purpose="title", at="2000-01-01T00:00:00Z"),
@@ -203,11 +177,6 @@ def test_ac028_cost_ledger_does_not_collapse_distinct_aux_requests() -> None:
     assert board["totals"]["uncached_input_tokens"] == 480
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-029: informational normal folds rank above real errors",
-)
 def test_ac029_info_exposures_do_not_outrank_real_warning(actual_audit) -> None:
     _, _, doc = actual_audit
     findings = doc["diagnostics"]["findings"]
@@ -228,11 +197,6 @@ def test_ac029_info_exposures_do_not_outrank_real_warning(actual_audit) -> None:
     assert by_rule.index("R01_CMD_TIMEOUT") < by_rule.index("R13B_ROLLING_TOOL_FOLD")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-030: command compacted metrics count but lose saved chars",
-)
 def test_ac030_trace_stats_preserve_observed_char_savings() -> None:
     traces = build_lifecycle_traces_audit(
         session_events=[
@@ -254,11 +218,6 @@ def test_ac030_trace_stats_preserve_observed_char_savings() -> None:
     assert traces["truncation"]["chars_saved"] == 1200
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-031: canonical cancellation causes mapped to other",
-)
 def test_ac031_rsi_projection_preserves_explicit_and_unknown_reason(actual_audit) -> None:
     _, _, doc = actual_audit
     rsi = compute_rsi_from_audits([doc])
@@ -268,11 +227,6 @@ def test_ac031_rsi_projection_preserves_explicit_and_unknown_reason(actual_audit
     assert out["cancellations"]["by_reason"] == {"user_stop": 1}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-032: operational labels read obsolete friction fields",
-)
 def test_ac032_waste_tags_use_actual_audit_shape_without_claiming_causality(actual_audit) -> None:
     _, _, doc = actual_audit
     tags = classify_operational_waste_tags(doc)

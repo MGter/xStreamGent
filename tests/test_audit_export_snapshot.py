@@ -99,6 +99,7 @@ def test_http_export_plan_is_bound_and_single_use(
             {
                 **scope,
                 "content_mode": "full_text",
+                "text_session_ids": list(scope["session_ids"]),
                 "adhoc_keywords": ["PRIVATE-CANARY", "SECOND-CANARY", "LATE-CANARY"],
             },
         )

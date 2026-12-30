@@ -56,11 +56,6 @@ def _call(model: str = "synthetic-model-one", step: int = 1) -> dict[str, Any]:
     }
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-039: bare mesh-network FQDN in HostName remains in strict text",
-)
 def test_ac039_bare_mesh_hostname_is_masked() -> None:
     host = "fictional-endpoint.synthetic-tail.ts.net"
     red = RedactionSession(profile="strict", config=RedactRulesConfig())
@@ -84,11 +79,6 @@ def test_ac039_existing_sshtarget_url_and_internal_host_control(text: str) -> No
     assert "{{" in cleaned or "<REDACTED:" in cleaned
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-040: model fallback and report presentation do not use observed single route",
-)
 def test_ac040_single_route_observed_in_real_zip(tmp_path: Path) -> None:
     store, sid = _seed(tmp_path, [_call()])
     raw = build_session_audit(store, sid)
@@ -109,11 +99,6 @@ def test_ac040_single_route_observed_in_real_zip(tmp_path: Path) -> None:
         assert "模型：None" not in report
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-040: multiple observed routes lack anonymized per-model usage projection",
-)
 def test_ac040_multiple_routes_do_not_choose_unobserved_default(tmp_path: Path) -> None:
     store, sid = _seed(tmp_path, [_call(), _call("synthetic-model-two", step=2)])
     raw = build_session_audit(store, sid)
@@ -126,11 +111,6 @@ def test_ac040_multiple_routes_do_not_choose_unobserved_default(tmp_path: Path) 
     assert len(result["usage"].get("by_model", {})) == 2
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-041: measured durations and denominator disappear in projection",
-)
 def test_ac041_mean_uses_observed_duration_samples_not_all_calls(tmp_path: Path) -> None:
     store, sid = _seed(
         tmp_path,
@@ -161,11 +141,6 @@ def test_ac041_mean_uses_observed_duration_samples_not_all_calls(tmp_path: Path)
     assert row["duration_samples"] == 2
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-042: distinct RSI subgroups become indistinguishable after projection",
-)
 def test_ac042_registry_preserves_anonymous_subgroup_identity() -> None:
     registry = [
         {
@@ -198,11 +173,6 @@ def test_ac042_registry_preserves_anonymous_subgroup_identity() -> None:
     assert all(r.get("group_alias") for r in rows)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-043: explicit zero-event session is not distinguished from substantive session",
-)
 def test_ac043_export_retains_empty_marker_without_silently_dropping(tmp_path: Path) -> None:
     store, sid = _seed(
         tmp_path,
@@ -234,11 +204,6 @@ def test_ac043_export_retains_empty_marker_without_silently_dropping(tmp_path: P
         assert sorted(s["text_empty"] for s in manifest["sessions"]) == [False, True]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AC-044: actual effort mode discarded even when captured in event",
-)
 def test_ac044_mixed_effort_modes_and_unsupported_gate_stay_distinct() -> None:
     events = [
         {

@@ -14,6 +14,7 @@ from xsgent.app.audit.events import parse_iso
 _REASONS = frozenset(
     {"user_stop", "parent_cancelled", "timeout", "branch_stop", "shutdown", "hard_steer"}
 )
+CANONICAL_CANCEL_REASONS: frozenset[str] = _REASONS | frozenset({"unknown"})
 
 
 def _extract_turn_usage(ev: dict[str, Any]) -> tuple[int | None, int | None]:

@@ -42,7 +42,7 @@ uv run ruff check .
 ```
 
 第二条在 672768d 预期出现已登记的失败，用于验证缺陷确实由目标断言捕获，不应作为当前全绿门禁。
-常规测试命令不掩盖新异常：所有已确认缺陷和两项潜在覆盖候选采用 strict-xfail（仅 AssertionError），修复后 XPASS 将失败，要求删除对应 xfail 并保留原断言。状态记为“待修”，不得称已通过功能验收。
+常规测试命令不掩盖新异常：所有已确认缺陷和两项潜在覆盖候选采用 strict-xfail（仅 AssertionError），修复后 XPASS 将失败，要求删除对应 xfail 并保留原断言。以上为 672768d 基线验收约定；本次复核修订的实际状态见第七节。未验证真实模型或平台能力，不得泛称功能全面封板。
 新增合成 eval 的参考答案检查和空/错误/修改工作区的负例检查不调用模型、不产生 API 成本。真实通过率、费用或性能变化尚未评测。
 
 ## 四、发布规则
@@ -93,3 +93,19 @@ EXP-06 合入 AC-031/028/032，先修安全枚举与真实请求身份，不能�
 | KRN-08 转向及取消 | test_fault_injection.py::test_turn_cancellation_cleans_up_and_leaves_no_runaway_jobs、test_signal_cancellation_reaps_running_command_process_tree、tests/web_e2e、AC-006/031 | 中途纠偏保持回合结算与取消的独立事实；原因用生产 canonical enum（如 user_stop），无法确认则 unknown，不强制把所有取消归给用户。真实采纳率和早纠偏效果只进入成对评测 |
 
 新增任务 reg-audit-dec30-stream-triage、reg-audit-dec30-updater-triage、reg-audit-dec30-ledger 保持不变，作为真实 E1 之外的离线测试材料；不要为验证模型性格增加不必要的编排模块。
+
+
+## 七、全切片修订后的复核守卫
+
+AC-027–045 的原有待修断言已转为普通回归（不再使用 xfail）。新的
+`tests/test_audit_1230_closure_review.py` 补齐原补丁未覆盖的边界：
+
+- AC-035/039：完整 FQDN 扩展只由严格审计投影开启；实时模型路径仍保持 TERM/PATH，域名候选一次扫描、索引查找并检查时间预算。
+- AC-027：诊断 ID 只接受固定规则表及有限兼容编号；未知自由文本不得进入 stats-only。
+- AC-033/034：先领取导出忙状态再 await 请求体和规则复检；计划到期只处理未领取对象，移交下载后的清理负责释放，异常和取消也必须释放。
+- AC-030：同会话、同调用、同阶段合并过滤计量，优先实际 raw/compacted 差值；同级冲突不编造数值，覆盖/缺失/冲突字段进入统计投影。
+- AC-028/032：独立辅助请求不因同一步而重复去重；旧事件以可用身份和观察序号区分，标注 identity_basis。会话运行损耗标签单列 operational_observations，非请求级因果证明，禁止将未归因成本硬分摊。
+- AC-040：配置模型与实际主线路分别投影；零或多条主线路不选择任一条代表整个会话，辅助模型计量独立。
+- AC-041：仅非布尔、非负、有限的耗时计入样本分母，保留小数精度，统计视图显示实际覆盖率。
+
+真实原生平台与 E1 仍待验收；原始日志不得提交，所有新增测试均为合成数据。

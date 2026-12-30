@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from xsgent.agent.storage.locks import hold_io_lock
+from xsgent.app.audit.cancellations import CANONICAL_CANCEL_REASONS
 from xsgent.app.audit.events import TASK_ARCHETYPES
 from xsgent.config import xsgent_home
 from xsgent.redact_engine import (
@@ -991,6 +992,9 @@ class RedactionSession:
             mask_emails=bool(builtins.get("emails", True)),
             mask_urls=bool(builtins.get("urls", True)),
             mask_custom_terms=True,
+            mask_ssh_identities=bool(prof == "strict" and builtins.get("identifiers", True)),
+            mask_macs=bool(prof == "strict" and builtins.get("ips", True)),
+            expand_custom_fqdn=prof == "strict",
             workspaces=tuple(ws_list),
             project_titles=tuple(proj_list),
             home_dir=extra_home if extra_home is not None else self.home,
@@ -1405,10 +1409,44 @@ def project_session_stats_only(
     sess = _as_mapping(audit_doc.get("session"))
     diag = _as_mapping(audit_doc.get("diagnostics"))
     tools = _as_mapping(audit_doc.get("tools"))
+    tc = _as_mapping(audit_doc.get("tokens_and_cost"))
     usage = _as_mapping(audit_doc.get("usage"))
     if not usage:
-        usage = _as_mapping(_as_mapping(audit_doc.get("tokens_and_cost")).get("combined"))
+        usage = _as_mapping(tc.get("combined"))
     requests = audit_doc.get("requests")
+
+    # AC-040: observed routes in tokens_and_cost.by_model (single route backfills model;
+    # multiple routes keep session.model=None and expose anonymized usage.by_model).
+    def project_models(raw_models: Any) -> dict[str, dict[str, Any]]:
+        projected: dict[str, dict[str, Any]] = {}
+        for model_name, raw_row in _as_mapping(raw_models).items():
+            if (
+                not isinstance(model_name, str)
+                or not model_name.strip()
+                or not isinstance(raw_row, Mapping)
+            ):
+                continue
+            m_alias = alias("MODEL", model_name)
+            if m_alias is None:
+                continue
+            projected[m_alias] = {
+                "calls": number(raw_row.get("calls")),
+                "measured": number(raw_row.get("measured")),
+                "input_tokens": number(raw_row.get("input_tokens", raw_row.get("prompt_tokens"))),
+                "output_tokens": number(
+                    raw_row.get("output_tokens", raw_row.get("completion_tokens"))
+                ),
+                "cached_tokens": number(raw_row.get("cached_tokens")),
+                "reasoning_tokens": number(raw_row.get("reasoning_tokens")),
+                "total_tokens": number(raw_row.get("total_tokens")),
+            }
+        return projected
+
+    safe_by_model = project_models(tc.get("by_model"))
+    safe_aux_by_model = project_models(tc.get("aux_by_model"))
+    configured_model = alias("MODEL", sess.get("model"))
+    projected_model = next(iter(safe_by_model)) if len(safe_by_model) == 1 else None
+
     raw_tool_rows = tools.get("by_tool")
     tool_rows = (
         [(r.get("tool"), r) for r in raw_tool_rows if isinstance(r, Mapping)]
@@ -1422,41 +1460,109 @@ def project_session_stats_only(
         label = alias("TOOL", name)
         if label is None:
             continue
+        dur_samples = number(raw.get("duration_samples"))
+        total_ms = number(raw.get("total_ms"))
+        avg_ms = number(raw.get("avg_ms"))
+        if (
+            avg_ms is None
+            and isinstance(dur_samples, int)
+            and dur_samples > 0
+            and total_ms is not None
+        ):
+            avg_ms = round(total_ms / dur_samples, 2)
         tool_counts[label] = {
             "calls": number(raw.get("calls")),
             "errors": number(raw.get("errors")),
-            "avg_ms": number(raw.get("avg_ms")),
-            "total_ms": number(raw.get("total_ms")),
+            "duration_samples": dur_samples,
+            "duration_coverage": _safe_rate(raw.get("duration_coverage")),
+            "avg_ms": avg_ms,
+            "total_ms": total_ms,
         }
     issues = diag.get("findings", diag.get("issues"))
     safe_issues = []
     for issue in issues if isinstance(issues, list) else []:
         if not isinstance(issue, Mapping):
             continue
-        code = issue.get("code") or issue.get("rule")
-        code = code if isinstance(code, str) and re.fullmatch(r"R[0-9]{2}", code) else None
+        raw_code = issue.get("rule_id") or issue.get("code") or issue.get("rule")
+        code = (
+            raw_code
+            if isinstance(raw_code, str)
+            and (raw_code in _SAFE_RSI_RULES or raw_code in _SAFE_LEGACY_DIAGNOSTIC_IDS)
+            else None
+        )
         safe_issues.append(
             {
                 "code": code,
-                "severity": enum(issue.get("severity"), ("info", "warning", "error", "critical")),
+                "severity": enum(
+                    issue.get("severity"),
+                    ("critical", "high", "medium", "low", "error", "warning", "info"),
+                ),
                 "count": number(issue.get("count")),
             }
         )
+
+    # AC-027: read current schema (context_and_cache, outcome_and_rework) with legacy fallback.
     context = _as_mapping(audit_doc.get("context"))
+    cc = _as_mapping(audit_doc.get("context_and_cache"))
+    raw_compactions = cc.get("compactions")
+    compaction_count = (
+        len(raw_compactions)
+        if isinstance(raw_compactions, list)
+        else number(context.get("compaction_count"))
+    )
+    raw_curve = cc.get("step_curve")
+    prompt_samples = [
+        p
+        for row in (raw_curve if isinstance(raw_curve, list) else [])
+        if isinstance(row, Mapping)
+        and (p := number(row.get("prompt_tokens", row.get("input_tokens")))) is not None
+    ]
+    max_prompt = max(prompt_samples) if prompt_samples else number(context.get("max_prompt_tokens"))
+    avg_prompt = (
+        round(sum(prompt_samples) / len(prompt_samples))
+        if prompt_samples
+        else number(context.get("avg_prompt_tokens"))
+    )
+
+    outcome = _as_mapping(audit_doc.get("outcome_and_rework"))
+    evl = _as_mapping(outcome.get("edit_verify_loop"))
     verification = _as_mapping(audit_doc.get("verification"))
+    checks_run = (
+        number(evl.get("verify_runs"))
+        if "verify_runs" in evl
+        else number(verification.get("checks_run"))
+    )
+
+    uf = _as_mapping(outcome.get("user_friction"))
     cancel = _as_mapping(audit_doc.get("cancellations"))
+    cancel_count = (
+        number(uf.get("cancellations_total"))
+        if "cancellations_total" in uf
+        else number(cancel.get("count"))
+    )
+    cancel_late = (
+        number(uf.get("cancellations_late"))
+        if "cancellations_late" in uf
+        else number(cancel.get("late_count"))
+    )
+
+    raw_completeness = audit_doc.get("data_completeness")
+    if raw_completeness == "partial (legacy)":
+        norm_completeness: str | None = "legacy"
+    else:
+        norm_completeness = enum(raw_completeness, ("full", "legacy", "partial"))
+
     subs = _as_mapping(audit_doc.get("subagents")).get("tree")
     cwd = sess.get("cwd")
     return {
         "schema_version": "2.0",
         "content_mode": "stats_only",
-        "data_completeness": enum(
-            audit_doc.get("data_completeness"), ("full", "legacy", "partial")
-        ),
+        "data_completeness": norm_completeness,
         "session": {
             "id": alias("SESSION", sess.get("id")),
             "workspace_alias": alias("WS", cwd.rstrip("/\\") if isinstance(cwd, str) else None),
-            "model": alias("MODEL", sess.get("model")),
+            "model": projected_model,
+            "configured_model": configured_model,
             "provider": alias("PROVIDER", sess.get("provider")),
             "task_archetype": enum(
                 sess.get("task_archetype"),
@@ -1472,6 +1578,8 @@ def project_session_stats_only(
             "cached_tokens": number(usage.get("cached_tokens")),
             "reasoning_tokens": number(usage.get("reasoning_tokens")),
             "total_tokens": number(usage.get("total_tokens")),
+            **({"by_model": safe_by_model} if safe_by_model else {}),
+            **({"aux_by_model": safe_aux_by_model} if safe_aux_by_model else {}),
         },
         "tools": {
             "total_calls": number(tools.get("total_calls", tools.get("total"))),
@@ -1479,9 +1587,9 @@ def project_session_stats_only(
             "by_name": tool_counts,
         },
         "context": {
-            "compaction_count": number(context.get("compaction_count")),
-            "max_prompt_tokens": number(context.get("max_prompt_tokens")),
-            "avg_prompt_tokens": number(context.get("avg_prompt_tokens")),
+            "compaction_count": compaction_count,
+            "max_prompt_tokens": max_prompt,
+            "avg_prompt_tokens": avg_prompt,
         },
         "diagnostics": {
             "health_score": number(diag.get("health_score")),
@@ -1493,19 +1601,19 @@ def project_session_stats_only(
             "verified": verification.get("verified")
             if type(verification.get("verified")) is bool
             else None,
-            "checks_run": number(verification.get("checks_run")),
+            "checks_run": checks_run,
         },
         "cancellations": {
-            "count": number(cancel.get("count")),
-            "late_count": number(cancel.get("late_count")),
+            "count": cancel_count,
+            "late_count": cancel_late,
         },
         **({"cost": project_cost_stats_only(audit_doc)} if include_cost else {}),
         "subagents": {"count": len(subs) if isinstance(subs, list) else None},
     }
 
 
-_SAFE_CANCEL_REASONS: frozenset[str] = frozenset(
-    {"user_cancel", "timeout", "error", "interrupted", "disconnect", "other"}
+_SAFE_CANCEL_REASONS: frozenset[str] = CANONICAL_CANCEL_REASONS | frozenset(
+    {"user_cancel", "error", "interrupted", "disconnect", "other"}
 )
 _SAFE_RSI_STATUSES = frozenset(
     {
@@ -1549,6 +1657,12 @@ _SAFE_RSI_RULES = frozenset(
         "CMD_SANDBOX_DENIED",
         "R13B",
     }
+)
+# Only fixed canonical prefixes are valid legacy diagnostic identifiers.
+_SAFE_LEGACY_DIAGNOSTIC_IDS = frozenset(
+    rule.split("_", 1)[0]
+    for rule in _SAFE_RSI_RULES
+    if re.fullmatch(r"R[0-9]{2}[A-Z]?(?:_.*)?", rule)
 )
 _SAFE_COST_CATEGORIES: frozenset[str] = frozenset(
     {
@@ -1651,7 +1765,10 @@ def project_cost_stats_only(audit_doc: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def project_rsi_stats_only(
-    rsi_doc: Mapping[str, Any], *, include_cost: bool = False
+    rsi_doc: Mapping[str, Any],
+    *,
+    include_cost: bool = False,
+    session: RedactionSession | None = None,
 ) -> dict[str, Any]:
     """RSI 失败登记表专用白名单投影：仅保留规则编号、严重度、计数与优先级数值。"""
     comp = _as_mapping(rsi_doc.get("completeness"))
@@ -1668,6 +1785,7 @@ def project_rsi_stats_only(
     raw_registry = rsi_doc.get("failure_registry", rsi_doc.get("registry"))
     if not isinstance(raw_registry, list):
         raw_registry = rsi_doc.get("entries")
+    aliases = session or RedactionSession(profile="strict", config=RedactRulesConfig())
     safe_registry: list[dict[str, Any]] = []
     for entry in raw_registry if isinstance(raw_registry, list) else []:
         if not isinstance(entry, Mapping):
@@ -1679,9 +1797,16 @@ def project_rsi_stats_only(
         sev = entry.get("severity")
         status = entry.get("review_status", entry.get("status"))
         prio = _safe_nonneg_num(entry.get("priority_score", entry.get("priority")))
+        subgroup_raw = entry.get("key") or entry.get("prefix") or rule
+        group_alias = (
+            aliases.alias("GROUP", str(subgroup_raw))
+            if isinstance(subgroup_raw, str) and subgroup_raw.strip()
+            else aliases.alias("GROUP", rule)
+        )
         safe_registry.append(
             {
                 "rule": rule,
+                "group_alias": group_alias,
                 "severity": sev
                 if isinstance(sev, str)
                 and sev in ("high", "medium", "low", "info", "warning", "error", "critical")
@@ -1749,6 +1874,31 @@ def project_rsi_stats_only(
         },
         "registry": safe_registry,
         "cost_leaderboard": safe_board,
+        "operational_observations": {
+            tag: count
+            for tag in (
+                "compaction_churn",
+                "hard_context_loss",
+                "user_interjection",
+                "late_cancellation",
+            )
+            if (
+                count := _safe_nonneg_int(
+                    _as_mapping(_as_mapping(raw_board_doc).get("operational_observations")).get(tag)
+                )
+            )
+            is not None
+        },
+        "request_identity_basis": {
+            basis: count
+            for basis in ("explicit", "event", "legacy_main_step", "legacy_observation", "unknown")
+            if (
+                count := _safe_nonneg_int(
+                    _as_mapping(_as_mapping(raw_board_doc).get("identity_basis")).get(basis)
+                )
+            )
+            is not None
+        },
         "cost_leaderboard_partial": bool(_as_mapping(raw_board_doc).get("has_more")),
         "omitted_rules": (len(raw_registry) - len(safe_registry))
         if isinstance(raw_registry, list)
@@ -1851,6 +2001,9 @@ def project_traces_stats_only(traces_doc: Mapping[str, Any]) -> dict[str, Any]:
                 _safe_nonneg_int(trunc.get("read_budget_capped_count")) or 0
             ),
             "chars_saved": _safe_nonneg_int(trunc.get("chars_saved")) or 0,
+            "chars_saved_observed": _safe_nonneg_int(trunc.get("chars_saved_observed")),
+            "chars_saved_missing": _safe_nonneg_int(trunc.get("chars_saved_missing")),
+            "chars_saved_conflicts": _safe_nonneg_int(trunc.get("chars_saved_conflicts")),
             "reread_after_cap_count": _safe_nonneg_int(trunc.get("reread_after_cap_count")) or 0,
             "reread_after_cap_rate": _safe_rate(trunc.get("reread_after_cap_rate")),
         },
@@ -1858,6 +2011,12 @@ def project_traces_stats_only(traces_doc: Mapping[str, Any]) -> dict[str, Any]:
             "total": _safe_nonneg_int(effort.get("total")) or 0,
             "escalations": _safe_nonneg_int(effort.get("escalations")) or 0,
             "applied": _safe_nonneg_int(effort.get("applied")) or 0,
+            "by_mode": {
+                k: cnt
+                for k in ("observe", "enforce", "off", "unknown")
+                if k in _as_mapping(effort.get("by_mode"))
+                and (cnt := _safe_nonneg_int(_as_mapping(effort.get("by_mode")).get(k))) is not None
+            },
         },
         "mcp_discovery": {
             "searches": _safe_nonneg_int(mcp.get("searches")) or 0,
