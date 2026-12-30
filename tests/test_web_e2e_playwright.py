@@ -1275,21 +1275,29 @@ def test_web_e2e_model_context_profiles_real_cas_and_fake_turn(
                     api.call = async (op, args, opts) => {
                         const reply = await original(op, args, opts);
                         if (op !== 'settings.get') return reply;
-                        await new Promise(resolve => { window.releaseContextReply = resolve; });
+                        await new Promise(resolve => {
+                            window.releaseContextReply = resolve;
+                            document.documentElement.dataset.testContextReply = 'held';
+                        });
                         api.call = original;
                         return reply;
                     };
                 }"""
             )
             page.locator("button.ctx-meter").click()
-            page.wait_for_function("() => typeof window.releaseContextReply === 'function'")
+            # Locator-based waits avoid Playwright's polling eval under the
+            # production CSP. Do not bypass the CSP for this regression.
+            page.locator('html[data-test-context-reply="held"]').wait_for(state="attached")
             page.evaluate("(sid) => location.hash = sid", other.id)
-            page.wait_for_function(
-                "(sid) => import('/static/js/api.js').then(m => m.state.meta?.id === sid)",
-                arg=other.id,
+            playwright_sync.expect(page.locator(".bc-title")).to_have_text("Context profiles other")
+            page.evaluate(
+                """async () => {
+                    window.releaseContextReply();
+                    // Drain the RPC promise and its consumers before asserting.
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                    delete document.documentElement.dataset.testContextReply;
+                }"""
             )
-            page.evaluate("() => window.releaseContextReply()")
-            page.wait_for_function("() => !document.querySelector('.ctx-popover')")
             assert not quick.is_visible()
             for context in contexts:
                 context.close()
