@@ -213,8 +213,8 @@ _RE_LABELED_ADDRESS = re.compile(
     r"(?P<value>(?!<REDACTED:)[^\r\n\"';；，。]{4,160})"
 )
 _RE_GENERIC_LABELED_ADDRESS = re.compile(
-    r"(?i)(?P<head>(?:(?<![A-Za-z0-9_])\b(?:address|addr)|(?<![\w])地址)\s*[:=：]\s*[\"']?)"
-    r"(?P<value>(?!<REDACTED:)[^\r\n\"';；，。]{4,160})"
+    r"(?i)(?P<head>(?:\b(?:address|addr)|(?<![\w])地址)[\"']?\s*[:=：]\s*[\"']?)"
+    r"(?P<value>(?!<REDACTED:)[^\r\n\"';；。]{4,160})"
 )
 _RE_NON_PHYSICAL_ADDRESS_PREFIX = re.compile(
     r"(?i)(?:\b(?:ip|ipv4|ipv6|mac|memory|mem|email|e-mail|base|return|ret|bind|listen|"
@@ -226,11 +226,13 @@ _RE_NON_PHYSICAL_ADDRESS_PREFIX = re.compile(
 )
 _RE_PHYSICAL_ADDRESS_VALUE = re.compile(
     r"(?i)(?:"
-    r"\b\d{1,6}\s+[A-Za-z0-9.'-]+(?:\s+[A-Za-z0-9.'-]+){0,4}\s+"
+    r"^\d{1,6}\s+[A-Za-z0-9.'-]+(?:\s+[A-Za-z0-9.'-]+){0,4}\s+"
     r"(?:st|street|ave|avenue|rd|road|ln|lane|blvd|boulevard|dr|drive|ct|court|pl|place|"
     r"way|pkwy|parkway|cir|circle|ter|terrace|sq|square|hwy|highway|trl|trail|loop|aly|alley)\b"
-    r"|\b(?:apt|apartment|suite|ste|unit|floor|fl|room|rm|po\s+box|p\.o\.\s+box)\s*#?\s*[A-Za-z0-9-]+"
-    r"|[一-龥]{2,}(?:省|市|区|县|镇|乡|路|街|道|巷|弄|号|室|栋|幢|楼|单元)"
+    r"|^(?:po\s+box|p\.o\.\s+box)\s*#?\s*\d+"
+    r"|^[一-龥]{2,}(?:省|自治区|市|区|县|镇|乡)[，、\s]*[一-龥]{2,}"
+    r"(?:市|区|县|镇|乡|路|街|道|巷|弄)"
+    r"|^[一-龥]{2,}(?:路|街|道|巷|弄)[\s]*[0-9一二三四五六七八九十]+\s*(?:号|室|栋|幢|楼)"
     r")"
 )
 _RE_LABELED_ID_CARD = re.compile(

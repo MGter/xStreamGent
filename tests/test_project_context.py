@@ -132,7 +132,7 @@ def test_bootstrap_note_skipped_outside_git_repo(tmp_path: Path) -> None:
 
 
 def test_bootstrap_note_only_for_top_level_agent(tmp_path: Path) -> None:
-    from xsgent.agent.loop import _project_note
+    from xsgent.agent.prompt_assembly import project_note as _project_note
 
     (tmp_path / ".git").mkdir()
     top = _project_note(tmp_path, 0) or ""

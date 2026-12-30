@@ -212,10 +212,14 @@ def test_generic_physical_address_label_redacts_without_technical_false_positive
         "address: 123 Example Lane, Apt 4B",
         "addr=456 Oak Street, Suite 200",
         "地址：北京市朝阳区建国路 1 号",
+        "地址：北京市朝阳区，建国路1号",
+        '{"address": "123 Example Lane, Apt 4B"}',
+        "address: P.O. Box 1234",
     ):
         res = redact(sample, policy_snapshot=policy, scope=RedactionScope())
         assert "address" in res.counts, sample
         assert "<REDACTED:address>" in res.text, sample
+        assert "建国路" not in res.text and "Example Lane" not in res.text, sample
     for benign in (
         "IP address: 10.12.13.14",
         "MAC address: aa:bb:cc:dd:ee:ff",
@@ -223,6 +227,10 @@ def test_generic_physical_address_label_redacts_without_technical_false_positive
         "address: localhost:8080",
         "bind address: 0.0.0.0:3000",
         "email address: user@example.invalid",
+        "address: 10.23.45.67, device unit 5",
+        "address: api.example.invalid, 中国区节点",
+        "address: 数据通路",
+        "address: fd12::abcd",
     ):
         res = redact(benign, policy_snapshot=policy, scope=RedactionScope())
         assert "address" not in res.counts, benign

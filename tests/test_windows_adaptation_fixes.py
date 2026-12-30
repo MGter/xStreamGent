@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from xsgent.agent.loop import _is_blocked_grant_dir
+from xsgent.agent.grant_requests import _is_blocked_grant_dir
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
 from xsgent.agent.sandbox_windows_exec import (

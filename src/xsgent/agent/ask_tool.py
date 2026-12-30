@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -193,6 +194,7 @@ async def execute_ask_user_tool(
     *,
     ask: Any,
     asks_in_turn: int,
+    on_ask_admitted: Callable[[], None],
     agent_label: str,
     call: Any,
     session: Any,
@@ -202,7 +204,7 @@ async def execute_ask_user_tool(
     emit_status: Any,
     emit_tool_activity: Any,
     current_settlement: Any,
-) -> tuple[str, int]:
+) -> str:
     """执行 ask_user 内置工具（PR-2，显式依赖注入，不传递 Agent 整对象）。"""
     import time
 
@@ -216,20 +218,19 @@ async def execute_ask_user_tool(
         if meta is not None:
             meta.status = ToolStatus.DENIED
             meta.reason_code = ReasonCode.ASK_UNAVAILABLE
-        return "错误：子代理不能向用户提问", asks_in_turn
+        return "错误：子代理不能向用户提问"
     if ask is None:
         if meta is not None:
             meta.status = ToolStatus.DENIED
             meta.reason_code = ReasonCode.ASK_UNAVAILABLE
-        return ASK_UNAVAILABLE_RESULT, asks_in_turn
+        return ASK_UNAVAILABLE_RESULT
     if asks_in_turn >= MAX_ASKS_PER_TURN:
         if meta is not None:
             meta.status = ToolStatus.DENIED
             meta.reason_code = ReasonCode.ASK_LIMIT
         return (
             f"错误：本回合提问次数已达上限（{MAX_ASKS_PER_TURN} 次），"
-            "请自行决定并说明假设，不要再调用 ask_user。",
-            asks_in_turn,
+            "请自行决定并说明假设，不要再调用 ask_user。"
         )
     try:
         args = AskUserArgs.model_validate_json(call.arguments or "{}")
@@ -237,9 +238,11 @@ async def execute_ask_user_tool(
         if meta is not None:
             meta.status = ToolStatus.FAILED
             meta.reason_code = ReasonCode.INVALID_ARGS
-        return f"错误：ask_user 的参数不合法：{exc}", asks_in_turn
+        return f"错误：ask_user 的参数不合法：{exc}"
 
-    asks_in_turn += 1
+    # 在第一个 await 前登记到唯一所有者；取消/异常不回退已经发起的提问，
+    # 并行调用也不能各自从旧计数通过限额。
+    on_ask_admitted()
     request = ask.create_request(
         call_id=call.id,
         agent=agent_label,
@@ -282,4 +285,4 @@ async def execute_ask_user_tool(
         elif response.outcome is AskOutcome.CANCELLED:
             meta.status = ToolStatus.DENIED
             meta.reason_code = ReasonCode.ASK_CANCELLED
-    return format_ask_result(request, response), asks_in_turn
+    return format_ask_result(request, response)

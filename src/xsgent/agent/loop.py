@@ -29,7 +29,7 @@ from xsgent.agent.ask_tool import (
     ASK_TOOL_NAME,
     ask_tool_schema,
     execute_ask_user_tool,  # ask_user 内置提问工具
-    )
+)
 from xsgent.agent.auto_review import AutoReviewHook
 from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     BRANCH_DEPTH_EXCEEDED,
@@ -251,7 +251,6 @@ if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟
     from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
     from xsgent.agent.branch.engine import BranchEngine, BranchHandle, BranchTurnResult
-    from xsgent.agent.branch.router import SignalRouter
     from xsgent.agent.runtime_config import (
         AgentCallbacks,
         AgentDependencies,
@@ -434,25 +433,49 @@ def assistant_message(turn: AssistantTurn) -> ChatCompletionMessageParam:
 
 
 
-def _session_has_branch_recovery_state(session: Session) -> bool:
-    """保守判断会话是否存在需要恢复的非空/未知/损坏分支状态（PR-3b）。"""
-    path = getattr(session, "path", None)
-    if path is None:
+def _session_has_branch_recovery_state(
+    session: Session, *, expected_workers: int | None = None
+) -> bool:
+    """仅在快照确实不存在或已验证无需恢复时跳过引擎；未知状态须走原恢复路径。"""
+    if session.path is None:
         return False
-    state_file = Path(path).with_suffix("") / "branches" / "state.json"
-    if not state_file.exists():
-        return False
+    state_file = session.path.with_suffix("") / "branches" / "state.json"
     try:
         data = json.loads(state_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return True  # 不可读或损坏：保守走原恢复路径
-    if not isinstance(data, dict):
-        return True
-    for key in ("branches", "signals", "messages", "envelopes", "pending_signals"):
-        val = data.get(key)
-        if isinstance(val, (list, dict)) and len(val) > 0:
+    except FileNotFoundError:
+        # 无 state.json 并不证明无恢复资料：孤立快照/graph 可能来自中断。
+        try:
+            return any(state_file.parent.iterdir())
+        except FileNotFoundError:
+            return False
+        except OSError:
             return True
-    return False
+    except (OSError, ValueError):
+        return True
+    # 复用真正的持久化契约；不要把缺字段、未知版本、损坏类型当作空快照。
+    from xsgent.agent.branch.continuation import Continuation
+
+    if not isinstance(data, dict) or set(data) - set(Continuation.model_fields):
+        return True
+    try:
+        state = Continuation.model_validate(data)
+    except ValidationError:
+        return True
+    if (
+        state.session_id != session.id
+        or bool(state.branches or state.signals or state.messages)
+        or state.external_tokens > 0
+        or state.budget is not None
+        or state.mode_default_context is not None
+        or expected_workers is None
+        or state.workers != expected_workers
+    ):
+        return True
+    # 不跳过可能仍有工作树/分支历史的目录；纯空旧快照才可省略构造。
+    try:
+        return any(item.name != state_file.name for item in state_file.parent.iterdir())
+    except OSError:
+        return True
 
 
 class Agent:
@@ -630,6 +653,8 @@ class Agent:
         self._take_interjections = cb.take_interjections
         self._buffered_interjections: list[str | InboxEnvelope] = []
         self._hard_steer_event = bc.hard_steer_event
+        if self._hard_steer_event is None and self._branch_id == "trunk":
+            self._hard_steer_event = asyncio.Event()
         self._web_async: Any | None = None
         self._web_env_seq = 0
         self._active_request_id = ""
@@ -1347,6 +1372,7 @@ class Agent:
         if session.path is not None:
             snapshot_dir = session.path.with_suffix("") / "branches"
 
+        from xsgent.agent.branch import BranchEngine
         from xsgent.agent.runtime_config import (
             BranchEngineLimits,
             BranchReviewPolicy,
@@ -1379,6 +1405,22 @@ class Agent:
             ),
         )
         restored = engine.restore_state()
+        if not restored and snapshot_dir is not None:
+            try:
+                has_recovery_material = any(snapshot_dir.iterdir())
+            except FileNotFoundError:
+                has_recovery_material = False
+            except OSError:
+                has_recovery_material = True
+            if has_recovery_material:
+                # 不绑定、不开启执行器、不调用 aclose() 覆盖原恢复资料。
+                from xsgent.agent.branch import BRANCH_NOT_RESUMABLE
+
+                raise BranchControlError(
+                    BRANCH_NOT_RESUMABLE,
+                    "分支恢复状态缺失或无法验证，已保留原有恢复资料",
+                    next_action="核对本会话分支恢复资料后再继续；勿自动覆盖或重跑",
+                )
         # Trunk 与 BranchEngine 共享同一个硬转向事件，保证 urgency="hard" 零延迟唤醒
         if self._branch_id == "trunk":
             if self._hard_steer_event is None:
@@ -1392,6 +1434,8 @@ class Agent:
             )
         )
         if self._branch_router_enabled:
+            from xsgent.agent.branch import SignalRouter
+
             router_llm_factory = None
             if self._model_pool is not None and (
                 self._branch_router_model is not None
@@ -1431,10 +1475,10 @@ class Agent:
         self._branch_engine = engine
         session.branch_engine = engine
         session.swarm = engine
-        if restored:
-            engine.resume_after_restore()
         if self._current_trunk_goal is not None:
             engine.set_trunk_goal(self._current_trunk_goal)
+        if restored:
+            engine.resume_after_restore()
         return engine
 
     def _worktree_trace_fields(
@@ -1650,6 +1694,7 @@ class Agent:
         initial_messages: list[dict[str, Any]],
     ) -> BranchTurnResult:
         """在真实子会话上执行 BranchEngine 的一轮分支运行（支持复用上下文与 worktree）。"""
+        from xsgent.agent.branch import BranchTurnResult
         from xsgent.agent.branch_turn_phases import (
             BranchExecutionOutcome,
             BranchHandoffRecorder,
@@ -2055,7 +2100,10 @@ class Agent:
                 if (
                     is_swarm_preset
                     or self._branch_engine is not None
-                    or _session_has_branch_recovery_state(session)
+                    or await asyncio.to_thread(
+                        _session_has_branch_recovery_state, session,
+                        expected_workers=self._max_active_branches,
+                    )
                 ):
                     engine = self._ensure_branch_engine(session)
                     engine.set_trunk_goal(question)
@@ -2117,6 +2165,8 @@ class Agent:
             )
             raise
         finally:
+            if session.depth == 0:
+                self._current_trunk_goal = None
             if budget_token is not None:
                 budget = ACTIVE_SPEND_BUDGET.get()
                 if budget is not None:
@@ -4954,9 +5004,13 @@ class Agent:
         self, call: ToolCall, session: Session, *, meta: ToolExecMeta | None = None
     ) -> str:
         """委托 ask_tool.execute_ask_user_tool 执行交互提问。"""
-        result, self._asks_in_turn = await execute_ask_user_tool(
+        def admit_ask() -> None:
+            self._asks_in_turn += 1
+
+        return await execute_ask_user_tool(
             ask=self._ask,
             asks_in_turn=self._asks_in_turn,
+            on_ask_admitted=admit_ask,
             agent_label=self._agent_label,
             call=call,
             session=session,
@@ -4967,7 +5021,6 @@ class Agent:
             emit_tool_activity=self._emit_tool_activity,
             current_settlement=_current_tool_settlement,
         )
-        return result
 
     def _record_branch_receipt(self, call: ToolCall, content: str) -> None:
         if self._branch_engine and call.name in (BRANCH_SPAWN_TOOL, BRANCH_WAIT_TOOL):
@@ -5323,6 +5376,43 @@ class Agent:
                     "error": {"code": "UNKNOWN_OP", "message": f"未知操作 {op}"},
                     "next_action": None,
                 }
+            # 活跃会话的空查询不应创造分支子系统；有恢复资料则保持原控制面语义。
+            read_ops = {
+                "branch.list", "agent.list", "branch.status", "agent.status",
+                "branch.logs", "agent.logs", "branch.signals", "branch.graph",
+            }
+            if (
+                op in read_ops and self._branch_engine is None
+                and not await asyncio.to_thread(
+                    _session_has_branch_recovery_state, session,
+                    expected_workers=self._max_active_branches,
+                )
+                and self._branch_engine is None
+            ):
+                if op in ("branch.list", "agent.list"):
+                    data: Any = []
+                elif op == "branch.signals":
+                    from xsgent.agent.branch import FactLedger
+
+                    data = FactLedger().render_facts_read(
+                        facts_only=bool(args.get("facts_only", False)),
+                        since_signal=int(args.get("since_signal", 0)),
+                    )
+                elif op == "branch.graph":
+                    from xsgent.agent.branch import reconstruct_branch_tree, render_graph_ascii
+
+                    data = {**reconstruct_branch_tree([]), "ascii": render_graph_ascii([])}
+                else:
+                    from xsgent.agent.branch import BRANCH_NOT_FOUND
+
+                    ref = str(args.get("branch_id") or args.get("agent_id") or "")
+                    ref = ref.strip().lstrip("@")
+                    return BranchControlError(
+                        BRANCH_NOT_FOUND,
+                        f"找不到分支：{ref}" if ref else "未提供 branch_id",
+                        next_action="用 branch_list 查询可用分支",
+                    ).to_envelope()
+                return {"ok": True, "data": data, "error": None, "next_action": None}
             engine = self._ensure_branch_engine(session)
             # 统一处理一等 branch.* 与兼容别名 agent.*
             if op in ("branch.list", "agent.list"):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from xsgent.agent.branch.models import (
     ACTIVE_STATES,
@@ -66,6 +66,9 @@ class SavedBranch(BaseModel):
 
 
 class Continuation(BaseModel):
+    # 未知顶层恢复字段不能被旧版本忽略后重新保存成空状态。
+    model_config = ConfigDict(extra="forbid")
+
     session_id: str
     branches: list[SavedBranch]
     signals: list[Signal]

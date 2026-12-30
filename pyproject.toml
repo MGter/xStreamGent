@@ -1,6 +1,6 @@
 [project]
 name = "xsgent"
-version = "0.35.0"
+version = "0.36.0"
 description = "A local-first coding agent harness with CLI, TUI, Web and Windows desktop interfaces"
 readme = "README.md"
 requires-python = ">=3.12"

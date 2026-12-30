@@ -743,6 +743,47 @@ async def test_agent_ask_limit_three_per_turn(tmp_path: Path) -> None:
     assert len(asked_events) == 3
 
 
+async def test_ask_bridge_reserves_count_before_wait_and_does_not_refund_cancel(
+    tmp_path: Path,
+) -> None:
+    """PR-2: count ownership stays with Agent, including queued/cancelled requests."""
+    session = _session(tmp_path)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def responder(_request: AskRequest) -> AskResponse:
+        started.set()
+        await release.wait()
+        return AskResponse(AskOutcome.SKIPPED)
+
+    service = AskService(session, [responder])
+    service.begin_turn()
+    agent = _make_agent(tmp_path, ScriptedLLM([]), session, ask=service)
+
+    def call(index: int) -> ToolCall:
+        return ToolCall(f"ask{index}", ASK_TOOL_NAME, json.dumps(_ask_args()))
+
+    tasks = [
+        asyncio.create_task(agent._run_ask_user_tool(call(index), session))
+        for index in range(1, 4)
+    ]
+    try:
+        await asyncio.wait_for(started.wait(), timeout=3)
+        # All three calls reserve synchronously before the dispatch lock.
+        await asyncio.sleep(0)
+        assert agent._asks_in_turn == 3
+        assert "上限" in await agent._run_ask_user_tool(call(4), session)
+        tasks[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[0]
+        assert agent._asks_in_turn == 3
+        assert "上限" in await agent._run_ask_user_tool(call(5), session)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        service.end_turn()
+        await agent.aclose()
+
+
 async def test_agent_ask_cancellation_settles_pending_as_aborted(tmp_path: Path) -> None:
     """等待回答时取消回合：写 cancelled 审计，批次结算把 ask_pending 记为 aborted。"""
     call = ToolCall(
