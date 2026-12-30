@@ -19,7 +19,7 @@ import json
 import os
 import re
 import shutil
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -91,7 +91,7 @@ class SessionLog(Protocol):
         """尝试从逻辑偏移增量续读；偏移失效或尾签名不匹配时返回 None。"""
         ...
 
-    def iter_lines(self, session_id: str) -> Iterator[bytes]:
+    def iter_lines(self, session_id: str) -> Generator[bytes, None, None]:
         """按逻辑明文流逐行产出事件字节（不含换行符，只产出完整行）。"""
         ...
 
@@ -528,7 +528,7 @@ class LocalSessionLog:
                     line = line[:-1]
                 yield line
 
-    def iter_lines(self, session_id: str) -> Iterator[bytes]:
+    def iter_lines(self, session_id: str) -> Generator[bytes, None, None]:
         yield from self.iter_lines_from(session_id, 0)
 
     def iter_lines_from(self, session_id: str, offset: int) -> Iterator[bytes]:

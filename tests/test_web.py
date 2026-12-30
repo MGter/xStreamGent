@@ -2007,7 +2007,7 @@ async def test_delete_session_confirmed_rpc(site: Site, archived: bool) -> None:
         assert await browser.call("session.delete", session=session.id, confirmed=True) == {
             "ok": True
         }
-        closed = await other.until(lambda e: e.get("type") == "closed" and e.get("deleted"))
+        closed = await other.until(lambda e: e.get("type") == "closed" and e.get("deleted") is True)
         assert closed["session"] == session.id
         assert not site.hub.store.exists(session.id)
         assert "error" in await other.reply("session.open", session=session.id)
