@@ -6,6 +6,7 @@
 ## 架构红线与改动对应表
 - **稳定契约、内部务实演进**：遵循 `docs/architecture/kernel-contract.md`；公开工具语义、权限及持久化/事件契约保持兼容，内部普通类可重构。以明确状态归属、安全不变量和配对评测约束优化，不为形式正交引入框架。
 - **分层单向依赖（L0 → L1 → L2 → L3 → L4）**：L0（`paths`/`config`/`llm` 等）不得 import L1+；`agent/`（L1）不得 import `app/`/`extensions/`/`cli`/`tui`/`web`；`app/`（L3）不得 import UI 层；`tui/` 与 `web/` 不得互相导入。
+- **UI 设计契约（必读）**：新增或修改 Web/Desktop 界面前必须阅读 [Web UI 设计与交互契约](docs/architecture/web-ui-contract.md)，先选择正确入口、容器与操作层级，复用组件/语义 token，验证桌面与移动、键盘、皮肤及异步状态；PR 按第 10 节验收，禁止新增无依据的样式和交互例外。
 - **单一数据源**：核心会话/命令/设置/权限/分支逻辑归属 L1/L3，CLI / TUI / Web / Desktop 四端不各自实现平行业务逻辑。
 - **债务白名单只减不增**：`tests/test_layering.py` 中 `KNOWN_R1_DEBT` / `KNOWN_R3_DEBT` / `KNOWN_R4_DEBT` 严禁新增条目；清除存量依赖后须同步删条目。
 - **改动 → 必跑守卫**：

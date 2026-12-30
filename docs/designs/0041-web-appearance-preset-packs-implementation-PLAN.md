@@ -1,5 +1,7 @@
 # 0041：Web 外观预设包与资源数据化实施手册
 
+> 长期 UI 规范与新增功能验收以 [Web UI 设计与交互契约](../architecture/web-ui-contract.md) 为准；本篇保留为阶段实施计划。
+
 - 状态：**待实施**（本文只确定设计与验收标准，不代表代码已经落地）。
 - 日期：2026-12-29
 - 代码基线：d91f366001eb072ee83d59e9bf6787c1bff9dbb0；[GitHub CI](https://github.com/MGter/xStreamGent/actions/runs/52478921209) 五项全绿，Linux 2824 passed、Windows 281 passed、真实 Chromium 8 passed。
