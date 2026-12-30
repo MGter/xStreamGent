@@ -372,6 +372,7 @@ class SettingsSaveRequest(OpRequest):
     search_sources: Any = Field(default=None, alias="searchSources")
     model_context_profiles: Any = Field(default=None, alias="modelContextProfiles")
     orchestration_preset: Any = Field(default=None, alias="orchestrationPreset")
+    privacy_proxy: Any = Field(default=None, alias="privacyProxy")
     web_network: Any = Field(default=None, alias="webNetwork")
     expected_revision: str | None = Field(default=None, alias="expectedRevision")
     settings_revision: str | None = Field(default=None, alias="settingsRevision")
@@ -901,6 +902,30 @@ class WorktreesEvent(EventBase):
     rows: list[Any] = Field(default_factory=list)
 
 
+class PrivacyEvent(EventBase):
+    type: Literal[
+        "privacy/status",
+        "privacy/request_checked",
+        "privacy/request_sent",
+        "privacy/request_blocked",
+        "privacy/tool_restored",
+        "privacy/tool_blocked",
+        "privacy/scope_reset",
+    ] = "privacy/status"
+    enabled: bool | None = None
+    request_id: str | None = None
+    attempt_id: str | None = None
+    call_id: str | None = None
+    counts: dict[str, int] = Field(default_factory=dict)
+    total_hits: int | None = None
+    secret_hits: int | None = None
+    project_hits: int | None = None
+    restored_count: int | None = None
+    processing_ms: float | None = None
+    scope_generation: int | None = None
+    reason_code: str | None = None
+
+
 EventUnion: TypeAlias = (  # noqa: UP040
     ItemEvent
     | DeltaEvent
@@ -926,6 +951,7 @@ EventUnion: TypeAlias = (  # noqa: UP040
     | ProgressEvent
     | SchedulesEvent
     | WorktreesEvent
+    | PrivacyEvent
 )
 
 EventModel: TypeAlias = Annotated[EventUnion, Field(discriminator="type")]  # noqa: UP040
@@ -956,6 +982,7 @@ EVENT_MODELS: tuple[type[BaseModel], ...] = (
     ProgressEvent,
     SchedulesEvent,
     WorktreesEvent,
+    PrivacyEvent,
 )
 
 

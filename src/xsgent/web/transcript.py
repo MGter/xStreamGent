@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -45,6 +46,8 @@ REPLAY_LIMIT = 200  # 打开会话时最多回放的消息条数
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+
 _ARGS_MAX_CHARS = 100_000  # 详情与审批里展示的参数上限：审批必须看得到完整命令
 
 
@@ -265,9 +268,7 @@ def replay_items(
                 last_assistant_in_turn.data["ratable"] = True
                 last_assistant_in_turn = None
             flush_turn_usage()
-            clean_text, parsed_files = extract_file_attachments(
-                display_text, session_id=session_id
-            )
+            clean_text, parsed_files = extract_file_attachments(display_text, session_id=session_id)
             payload: dict[str, Any] = {"name": user_name, "text": clean_text}
             raw_idx = raw_index_fn(index) if raw_index_fn is not None else index
             if timestamp_for_raw_fn is not None and raw_idx is not None:
@@ -392,6 +393,20 @@ class WebRenderer:
         self._model = ""
         self._permission = ""
         self._last_rate_push = 0.0
+        self._privacy_events: deque[dict[str, Any]] = deque(maxlen=1000)
+
+    def privacy_event(self, event: dict[str, Any]) -> None:
+        """Only safe counter events from the current authorized session renderer."""
+        from xsgent.agent.privacy_context import safe_privacy_event
+
+        projected = safe_privacy_event(event)
+        if projected is None:
+            return
+        self._privacy_events.append(projected)
+        self._publish(projected)
+
+    def privacy_events(self) -> list[dict[str, Any]]:
+        return list(self._privacy_events)
 
     def _mark_changed(self) -> None:
         if self._on_transcript_changed is not None:
@@ -704,6 +719,7 @@ class WebRenderer:
                 "reasoningTokens": usage.reasoning_tokens,
             },
         )
+
     def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None:
         del completed, show_elapsed
         if self._tracker.active:

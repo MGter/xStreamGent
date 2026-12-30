@@ -101,6 +101,29 @@ def command_prefix(command: str) -> str:
     return program
 
 
+def argv_command_prefix(argv: Sequence[str]) -> str:
+    """根据实际 exec argv 提取前缀，不使用 shell 拆词或省略程序名。"""
+    if not argv:
+        return ""
+    program = argv[0].replace("\\", "/").rsplit("/", 1)[-1]
+    if program in _SUBCOMMAND_PROGRAMS and len(argv) > 1 and not argv[1].startswith("/"):
+        return f"{program} {argv[1]}"
+    return program
+
+
+def command_call_prefix(arguments: str) -> str:
+    """使用执行器采用的唯一命令表示；非法、歧义输入没有可记忆的审批规则。"""
+    from xsgent.agent.tools import validate_run_command_payload
+
+    try:
+        args = validate_run_command_payload(arguments)
+    except ValueError:
+        return ""
+    if args.argv is not None:
+        return argv_command_prefix(args.argv)
+    return command_prefix(args.command or "")
+
+
 def approval_rule_for(
     tool_name: str, arguments: str, requested_mode: SandboxMode | None
 ) -> str | None:
@@ -110,11 +133,7 @@ def approval_rule_for(
     """
     target = f"@{requested_mode.value}" if requested_mode is not None else ""
     if tool_name == "run_command":
-        try:
-            command = json.loads(arguments or "{}").get("command", "")
-        except (json.JSONDecodeError, AttributeError):
-            return None
-        prefix = command_prefix(command) if isinstance(command, str) else ""
+        prefix = command_call_prefix(arguments)
         return f"run_command{target}:{prefix}" if prefix else None
     if tool_name == "ssh_exec":
         from xsgent.agent.ssh_tool import parse_ssh_target
@@ -156,11 +175,7 @@ def write_grant_rule_for(
         return None
     roots_key = ",".join(sorted(set(requested_roots)))
     if tool_name == "run_command":
-        try:
-            command = json.loads(arguments or "{}").get("command", "")
-        except (json.JSONDecodeError, AttributeError):
-            return None
-        prefix = command_prefix(command) if isinstance(command, str) else ""
+        prefix = command_call_prefix(arguments)
         return f"run_command@roots({roots_key}):{prefix}" if prefix else None
     return f"{tool_name}@roots({roots_key})"
 
@@ -413,9 +428,7 @@ def terminal_responder() -> ApprovalResponder:
         if request.requested_roots:
             reason = request.display_reason or request.reason or "未说明理由"
             roots_text = "、".join(request.requested_roots)
-            prompt = (
-                f"{source}申请为本次调用开放写入目录：{roots_text}（{reason}）。{prompt}"
-            )
+            prompt = f"{source}申请为本次调用开放写入目录：{roots_text}（{reason}）。{prompt}"
         elif request.requested_mode is not None:
             reason = request.display_reason or request.reason or "未说明理由"
             prompt = (

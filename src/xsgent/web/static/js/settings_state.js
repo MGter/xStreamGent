@@ -397,6 +397,19 @@ export function sourceTestTarget(kind, row, savedProviders, currentProviders) {
   return { draft, origin: url.origin, host: url.hostname.toLowerCase().replace(/^\[|\]$/g, "") };
 }
 
+/** Serialize only the two supported privacy toggles, never unrelated backend options.
+ * @param {unknown} raw
+ * @returns {{enabled: boolean, mask_project_titles: boolean} | null}
+ */
+export function normalizePrivacyProxy(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const config = /** @type {Record<string, unknown>} */ (raw);
+  return {
+    enabled: config.enabled === true,
+    mask_project_titles: config.mask_project_titles !== false,
+  };
+}
+
 /** Context profile helpers intentionally mirror config.resolve_model's provider prefix rules. */
 export const DEFAULT_CONTEXT_RATIOS = Object.freeze({
   warning_pct: 70, auto_compact_pct: 80, keep_recent_pct: 15,
@@ -579,6 +592,7 @@ export function validateModelContextProfiles(profiles) {
  *   initialNetBindHosts?: string,
  *   session?: string,
  *   contextProfilesInitialSerialized?: string,
+ *   privacyProxyInitialSerialized?: string,
  *   sourceInitialSerialized?: Partial<Record<SourceStoreKey, string>>,
  * }} [opts]
  * @returns {{
@@ -669,6 +683,14 @@ export function buildSettingsSubmission(draft, opts = {}) {
     if (opts.contextProfilesInitialSerialized === undefined
         || opts.contextProfilesInitialSerialized !== serial) {
       payload.modelContextProfiles = cloneJson(draft.modelContextProfiles);
+    }
+  }
+  const privacy = normalizePrivacyProxy(draft.privacyProxy);
+  if (privacy) {
+    comparable.privacyProxy = privacy;
+    if (opts.privacyProxyInitialSerialized !== undefined
+        && opts.privacyProxyInitialSerialized !== canonicalStringify(privacy)) {
+      payload.privacyProxy = cloneJson(privacy);
     }
   }
   for (const kind of SOURCE_STORE_KEYS) {

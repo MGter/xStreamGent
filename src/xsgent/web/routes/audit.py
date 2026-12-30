@@ -478,7 +478,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         RedactRevisionConflictError,
         RedactRulesConfig,
         load_redact_rules_config,
-        redact_text,
+        redact_text_detailed,
         save_redact_rules_config,
     )
     from xsgent.app.audit.scoped_export import (
@@ -869,11 +869,19 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 else:
                     raise RedactConfigError(f"keywords[{idx - 1}] 格式非法")
 
+            raw_alias_scope = str(payload.get("alias_scope") or "per_export").strip().lower()
+            if raw_alias_scope not in ("per_export", "recipient_scope"):
+                raise RedactConfigError(f"非法的 alias_scope：{raw_alias_scope}")
+            raw_recipient_scope_id = str(payload.get("recipient_scope_id") or "").strip()
+            mask_project_titles = bool(payload.get("mask_project_titles", True))
             new_cfg = RedactRulesConfig(
                 schema_version=2,
                 default_profile=raw_profile,  # type: ignore[arg-type]
                 builtins=builtins_map,
                 keywords=kw_list,
+                alias_scope=raw_alias_scope,  # type: ignore[arg-type]
+                recipient_scope_id=raw_recipient_scope_id,
+                mask_project_titles=mask_project_titles,
             )
             saved = await asyncio.to_thread(
                 save_redact_rules_config,
@@ -942,30 +950,121 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                     if isinstance(payload.get("builtins"), dict)
                     else dict(base_cfg.builtins)
                 )
+                raw_alias_scope = str(
+                    payload.get("alias_scope") or base_cfg.alias_scope or "per_export"
+                ).strip().lower()
+                if raw_alias_scope not in ("per_export", "recipient_scope"):
+                    raise RedactConfigError(f"非法的 alias_scope：{raw_alias_scope}")
+                mask_project_titles = bool(
+                    payload.get("mask_project_titles", base_cfg.mask_project_titles)
+                )
                 test_cfg = RedactRulesConfig(
                     schema_version=2,
                     default_profile=base_cfg.default_profile,
                     builtins=builtins_map,
                     keywords=kw_list,
                     legacy_regex_patterns=list(base_cfg.legacy_regex_patterns),
+                    alias_scope=raw_alias_scope,  # type: ignore[arg-type]
+                    recipient_scope_id=str(
+                        payload.get("recipient_scope_id") or base_cfg.recipient_scope_id or ""
+                    ).strip(),
+                    mask_project_titles=mask_project_titles,
                 )
                 adhoc = [
                     str(x).strip() for x in (payload.get("adhoc_keywords") or []) if str(x).strip()
                 ]
+                ws_list: list[str] = []
+                if isinstance(payload.get("workspaces"), list):
+                    ws_list.extend(
+                        str(w).strip() for w in payload["workspaces"] if str(w).strip()
+                    )
+                if not ws_list:
+                    from xsgent.app.preferences import load_known_workspaces
+
+                    for item in load_known_workspaces():
+                        ws_val = str(item.get("workspace") or item.get("place") or "").strip()
+                        if ws_val:
+                            ws_list.append(ws_val)
+                extra_projects: list[str] = []
+                if isinstance(payload.get("project_titles"), list):
+                    extra_projects = [
+                        str(t).strip() for t in payload["project_titles"] if str(t).strip()
+                    ]
                 red_session = RedactionSession(
                     profile=raw_profile,  # type: ignore[arg-type]
                     config=test_cfg,
+                    workspaces=ws_list,
+                    project_titles=extra_projects,
                     adhoc_keywords=adhoc,
                 )
                 rep = RedactReport(profile=raw_profile)  # type: ignore[arg-type]
-                redacted = redact_text(
+                result = redact_text_detailed(
                     sample,
                     profile=raw_profile,  # type: ignore[arg-type]
                     report=rep,
                     location="$.sample",
                     session=red_session,
                 )
-                return {"redacted_text": redacted, "redaction": rep.to_dict()}
+                # 组装结构化分段与右侧卡片（L1 凭据绝不暴露原文、首字符、长度或去重数）
+                cards_by_id: dict[str, dict[str, Any]] = {}
+                segments_out: list[dict[str, Any]] = []
+                for seg in result.segments:
+                    card_id: str | None = None
+                    if seg.kind == "alias":
+                        card_id = f"alias:{seg.text}"
+                        if card_id not in cards_by_id:
+                            orig_slice = sample[seg.orig_start : seg.orig_end]
+                            masked_hint = ""
+                            if seg.category in ("custom_term", "project") and len(orig_slice) >= 2:
+                                masked_hint = orig_slice[0] + ("•" * min(len(orig_slice) - 1, 8))
+                            cards_by_id[card_id] = {
+                                "id": card_id,
+                                "kind": "alias",
+                                "alias": seg.text,
+                                "category": seg.category,
+                                "source": seg.source,
+                                "count": 0,
+                                "locations": ["$.sample"],
+                                "masked_hint": masked_hint,
+                            }
+                        cards_by_id[card_id]["count"] += 1
+                    elif seg.kind == "irreversible":
+                        card_id = f"secret:{seg.category}"
+                        if card_id not in cards_by_id:
+                            cards_by_id[card_id] = {
+                                "id": card_id,
+                                "kind": "irreversible",
+                                "placeholder": seg.text,
+                                "category": seg.category,
+                                "source": "builtin",
+                                "count": 0,
+                                "locations": ["$.sample"],
+                            }
+                        cards_by_id[card_id]["count"] += 1
+                    segments_out.append(
+                        {
+                            "kind": seg.kind,
+                            "text": seg.text,
+                            "category": seg.category,
+                            "source": seg.source,
+                            "orig_start": seg.orig_start,
+                            "orig_end": seg.orig_end,
+                            "red_start": seg.red_start,
+                            "red_end": seg.red_end,
+                            "card_id": card_id,
+                        }
+                    )
+                return {
+                    "redacted_text": result.text,
+                    "redaction": rep.to_dict(),
+                    "segments": segments_out,
+                    "cards": list(cards_by_id.values()),
+                    "counts": dict(result.counts),
+                    "revision": base_cfg.revision,
+                    "alias_scope": test_cfg.alias_scope,
+                    "mask_project_titles": test_cfg.mask_project_titles,
+                    "project_count": len(red_session.project_titles),
+                }
 
             out = await asyncio.to_thread(_run_test)
             return JSONResponse(out, headers={"cache-control": "no-store"})

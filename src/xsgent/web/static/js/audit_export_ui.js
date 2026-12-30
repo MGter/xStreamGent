@@ -1,6 +1,7 @@
 // Two-stage audit export. UI never receives raw report bytes before explicit download.
 import { auditExportReducer, buildExportPayload, createInitialAuditExportState } from "./audit_export_state.js";
 import { h, makeDialogDraggable } from "./util.js";
+import { mountRedactPreview } from "./redact_preview.js";
 
 async function auditRequest(path, payload, method = "POST") {
   const res = await fetch(path, {
@@ -36,8 +37,80 @@ export function openAuditExport() {
   let rulesTerms = "";
   let rulesBusy = false;
   let rulesVisible = false;
+  let ruleTestGeneration = 0;
+  let ruleTestBusy = false;
+
+  const testSample = h("textarea", {
+    rows: 4,
+    maxLength: 8192,
+    autocomplete: "off",
+    spellcheck: false,
+    placeholder: "请输入虚构测试文本，请勿粘贴真实凭据",
+    oninput: () => invalidateRuleTest(),
+  });
+  const testOutput = h("div.audit-redact-preview", { "aria-label": "脱敏试测结果" });
+  const testStatus = h("p.dim", { role: "status" });
+  const testRun = button("试测脱敏规则", async () => {
+    if (ruleTestBusy || closed || state.loading || rulesBusy || downloading) return;
+    const sample = testSample.value;
+    if (!sample.trim()) {
+      testStatus.textContent = "请先输入测试文本。";
+      return;
+    }
+    invalidateRuleTest();
+    const generation = ruleTestGeneration;
+    ruleTestBusy = true;
+    testStatus.textContent = "正在试测…";
+    render();
+    try {
+      const payload = {
+        sample,
+        profile: state.redactProfile,
+        alias_scope: "per_export",
+        adhoc_keywords: state.adhocKeywords,
+      };
+      // If the user loaded/edited the local rules, test that draft without
+      // writing disk. Otherwise the server loads authoritative local rules.
+      if (rulesVisible && rules) {
+        const current = new Map((rules.keywords || []).map(kw => [kw.term, kw]));
+        payload.keywords = [...new Set(rulesTerms.split("\n").map(v => v.trim()).filter(Boolean))]
+          .map(term => current.get(term) || { term });
+      }
+      const data = await (await auditRequest("/api/audit/redact-rules/test", payload)).json();
+      if (closed || generation !== ruleTestGeneration) return;
+      if (!Array.isArray(data?.segments) || !data.segments.length || typeof data.redacted_text !== "string") {
+        throw new Error("invalid preview");
+      }
+      mountRedactPreview(testOutput, { ...data, originalText: sample });
+      testStatus.textContent = "本机试测完成。与正式导出使用独立别名作用域；请另行运行导出预审。";
+    } catch {
+      if (!closed && generation === ruleTestGeneration) {
+        testOutput.replaceChildren();
+        testStatus.textContent = "规则试测失败或响应不完整，请检查规则后重试。";
+      }
+    } finally {
+      if (!closed && generation === ruleTestGeneration) {
+        ruleTestBusy = false;
+        render();
+      }
+    }
+  });
+  const testPanel = h("details.audit-export-group", {},
+    h("summary", {}, "脱敏规则试测（本机、虚构示例）"),
+    h("p.dim", {}, "只使用本次输入文本，不读取会话原文，不修改词库，不生成导出包。不可逆内容在对照中隐藏。"),
+    h("label.audit-export-field", {}, "试测文本", testSample),
+    testRun, testStatus, testOutput,
+  );
+
+  function invalidateRuleTest() {
+    ++ruleTestGeneration;
+    ruleTestBusy = false;
+    testOutput.replaceChildren();
+    testStatus.textContent = "";
+  }
 
   function dispatch(action) {
+    if (action.type === "SET_REDACT_PROFILE") invalidateRuleTest();
     state = auditExportReducer(state, action);
     confirmation = false;
     error = "";
@@ -116,6 +189,7 @@ export function openAuditExport() {
   }
 
   async function loadRules() {
+    invalidateRuleTest();
     rulesBusy = true;
     render();
     try {
@@ -128,6 +202,7 @@ export function openAuditExport() {
   }
 
   async function saveRules() {
+    invalidateRuleTest();
     rulesBusy = true;
     render();
     try {
@@ -136,6 +211,8 @@ export function openAuditExport() {
       rules = await (await auditRequest("/api/audit/redact-rules", {
         expectedRevision: rules.revision, operationId: Array.from(crypto.getRandomValues(new Uint8Array(16)), v => v.toString(16).padStart(2, "0")).join(""),
         default_profile: rules.default_profile, builtins: rules.builtins,
+        alias_scope: rules.alias_scope, recipient_scope_id: rules.recipient_scope_id,
+        mask_project_titles: rules.mask_project_titles,
         keywords: terms.map((term) => current.get(term) || { term }),
       }, "PUT")).json();
 
@@ -146,7 +223,9 @@ export function openAuditExport() {
   }
 
   function render() {
-    const locked = downloading || rulesBusy;
+    const locked = downloading || rulesBusy || ruleTestBusy;
+    testSample.disabled = locked;
+    testRun.disabled = locked || state.loading;
     const filters = h("fieldset.audit-export-group", { disabled: locked },
       h("legend", {}, "1. 时间窗与筛选（日期含当日）"),
       field("开始日期", "date", state.filters.from, (v) => setFilter("from", v)),
@@ -191,6 +270,7 @@ export function openAuditExport() {
         h("textarea", {
           rows: 3, value: state.adhocKeywords.join("\n"),
           onchange: (e) => {
+            invalidateRuleTest();
             state = { ...state, adhocKeywords: e.target.value.split("\n").map((v) => v.trim()).filter(Boolean),
               dryRun: null, activeRequestId: state.activeRequestId + 1, loading: false };
             confirmation = false; render();
@@ -211,11 +291,11 @@ export function openAuditExport() {
       button("读取词库", loadRules, locked || !!state.loading),
       rulesVisible && rules ? h("div", {},
         h("label.audit-export-field", {}, "持久字面词（一行一词）",
-          h("textarea", { rows: 5, value: rulesTerms, oninput: (e) => { rulesTerms = e.target.value; } })),
+          h("textarea", { rows: 5, value: rulesTerms, oninput: (e) => { rulesTerms = e.target.value; invalidateRuleTest(); } })),
         button("保存词库", saveRules, locked),
       ) : null,
     );
-    body.replaceChildren(filters, sessions, content, approval, rulePanel,
+    body.replaceChildren(filters, sessions, content, approval, rulePanel, testPanel,
       h("p.audit-export-status", { role: "status" }, downloading ? "正在接收 ZIP…" :
         state.loading ? "正在处理…" : error || state.error || ""));
   }
@@ -223,7 +303,12 @@ export function openAuditExport() {
   const header = h("header", {}, h("strong", {}, "作用域审计导出"), button("关闭", () => dlg.close()));
   dlg.append(header, body);
   makeDialogDraggable(dlg, header);
-  dlg.addEventListener("close", () => { closed = true; dlg.remove(); });
+  dlg.addEventListener("close", () => {
+    closed = true;
+    invalidateRuleTest();
+    testSample.value = "";
+    dlg.remove();
+  });
   document.body.append(dlg);
   render();
   dlg.showModal();

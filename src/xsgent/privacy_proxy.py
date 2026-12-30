@@ -1,0 +1,975 @@
+"""L0 运行时 LLM 隐私脱敏代理核心（设计 0047 批次 47-C）。
+
+纯函数与无 IO 内存作用域，严格位于 L0（仅依赖标准库与 ``xsgent.redact_engine``）：
+- ``PrivacyPolicySnapshot``：单次请求不可变策略快照（默认关闭，开启时默认脱敏 Project 标题）；
+- ``PrivacyScope``：会话/进程级仅内存短码作用域，支持 generation 轮换与精确反查；
+- ``transform_outbound_request``：在协议序列化之前脱敏消息与工具定义，保留协议结构字段，
+  遇到不支持的非文本附件（图片/音频/文件/base64）或扫描器超限时 Fail-closed；
+- ``StreamRehydrator``：语法受限的流式展示还原器，仅还原当前作用域签发的合法别名，
+  绝不触碰 L1 ``<REDACTED:...>`` 占位符或未知占位符。
+"""
+
+from __future__ import annotations
+
+import contextvars
+import hmac
+import json
+import re
+import secrets
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal
+
+from xsgent.redact_engine import (
+    CustomRegexRule,
+    CustomTermRule,
+    RedactionError,
+    RedactionPolicySnapshot,
+    RedactionScope,
+    collect_credential_values,
+    is_sensitive_field,
+    normalize_field_name,
+    redact,
+)
+
+# 仅匹配可能的别名起始前缀，用于 StreamRehydrator 有限前瞻（最大长度 32 字符）
+_MAX_ALIAS_LEN = 36
+_RE_EXACT_ALIAS = re.compile(
+    r"(?:\{\{(?:(?:WS|PATH|USER|HOST|IP|EMAIL|URL|SSH|TERM|KEY)_[a-z2-7]{12}|Project_[a-z2-7]{12})\}\}|Project_[a-z2-7]{12})"
+)
+_RE_DATA_BINARY_URL = re.compile(
+    r"data:[^,\s]*;base64,",
+    re.I,
+)
+# 协议控制与签名字段：绝不改写
+_PROTECTED_MESSAGE_KEYS: frozenset[str] = frozenset(
+    {
+        "role",
+        "id",
+        "call_id",
+        "tool_call_id",
+        "type",
+        "name",
+        "finish_reason",
+        "encrypted_content",
+        "signature",
+        "thought_signature",
+        "reasoning_signature",
+        "index",
+    }
+)
+
+
+class PrivacyProxyError(ValueError):
+    """隐私代理 Fail-closed 异常（绝不在消息中携带敏感原文）。"""
+
+    def __init__(self, message: str, *, code: str = "PRIVACY_OUTBOUND_BLOCKED") -> None:
+        self.code = code
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class PrivacyPolicySnapshot:
+    """不可变运行时隐私代理策略快照。"""
+
+    enabled: bool = False
+    profile: Literal["standard", "strict"] = "strict"
+    mask_secrets: bool = True
+    mask_project_titles: bool = True
+    mask_workspaces: bool = True
+    mask_paths: bool = True
+    mask_emails: bool = True
+    mask_urls: bool = True
+    mask_hosts: bool = True
+    mask_ips: bool = True
+    mask_custom_terms: bool = True
+    providers: tuple[str, ...] = ()
+    workspaces: tuple[str, ...] = field(default=(), repr=False)
+    project_titles: tuple[str, ...] = field(default=(), repr=False)
+    custom_terms: tuple[CustomTermRule, ...] = field(default=(), repr=False)
+    custom_regexes: tuple[CustomRegexRule, ...] = field(default=(), repr=False)
+    home_dir: str = field(default="", repr=False)
+    keep_safe_stats: bool = True
+    rehydrate_display_stream: bool = True
+    config_revision: str = ""
+
+    def applies_to_provider(self, provider: str) -> bool:
+        if not self.enabled:
+            return False
+        if not self.providers:
+            return True
+        norm = (provider or "").strip().lower()
+        return norm in {p.strip().lower() for p in self.providers if p.strip()}
+
+    def to_redaction_policy(self) -> RedactionPolicySnapshot:
+        return RedactionPolicySnapshot(
+            profile=self.profile,
+            mask_secrets=True,  # 开启代理时 L1 强制开启
+            mask_project_titles=self.mask_project_titles,
+            mask_paths=self.mask_paths,
+            mask_emails=self.mask_emails,
+            mask_urls=self.mask_urls,
+            mask_hosts=self.mask_hosts,
+            mask_ips=self.mask_ips,
+            mask_custom_terms=self.mask_custom_terms,
+            workspaces=self.workspaces if self.mask_workspaces else (),
+            project_titles=self.project_titles,
+            custom_terms=self.custom_terms,
+            custom_regexes=self.custom_regexes,
+            home_dir=self.home_dir,
+        )
+
+
+class PrivacyScope:
+    """仅内存会话级隐私短码作用域，支持 generation 轮换与精确查找。"""
+
+    def __init__(
+        self,
+        *,
+        scope_id: str | None = None,
+        key: bytes | None = None,
+    ) -> None:
+        self.scope_id: str = scope_id or f"proxy-{uuid.uuid4().hex[:12]}"
+        self._lock = threading.RLock()
+        self._generation: int = 1
+        self._root_key = key if key is not None else secrets.token_bytes(32)
+        self._partitions: dict[bytes, PrivacyScope] = {}
+        self._accepted_aliases: set[str] = set()
+        self.chat_reasoning: dict[str, str] = {}
+        self.protocol_states: dict[str, dict[str, Any]] = {}
+        self._engine_scope = RedactionScope(
+            key=self._root_key,
+            purpose="proxy",
+            scope_id=f"{self.scope_id}:g{self._generation}",
+        )
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    @property
+    def engine_scope(self) -> RedactionScope:
+        with self._lock:
+            return self._engine_scope
+
+    def partition(
+        self,
+        provider_id: str,
+        endpoint: str,
+        credential: str,
+        protocol: str,
+        *,
+        session_id: str = "",
+    ) -> PrivacyScope:
+        """Receiver scopes; keys and endpoint/account never enter metadata."""
+        payload = json.dumps(
+            [session_id, provider_id, endpoint, credential, protocol], ensure_ascii=False
+        )
+        with self._lock:
+            identity = hmac.digest(self._root_key, payload.encode(), "sha256")
+            child = self._partitions.get(identity)
+            if child is None:
+                # Limit retained receiver endpoints rather than ever recycling a live scope.
+                if len(self._partitions) >= 64:
+                    raise PrivacyProxyError(
+                        "Privacy receiver scope limit exceeded", code="PRIVACY_LIMIT"
+                    )
+                child = PrivacyScope(
+                    key=hmac.digest(self._root_key, b"receiver:" + identity, "sha256"),
+                    scope_id=f"{self.scope_id}:receiver:{identity.hex()[:24]}",
+                )
+                self._partitions[identity] = child
+            return child
+
+    def reset(self, *, reason: str = "manual") -> dict[str, Any]:
+        """轮换内存随机密钥并递增 generation，使旧别名立即失效。"""
+        with self._lock:
+            old_gen = self._generation
+            self._generation += 1
+            for child in self._partitions.values():
+                child.reset(reason=reason)
+            self._partitions.clear()
+            self._accepted_aliases.clear()
+            self.chat_reasoning.clear()
+            self.protocol_states.clear()
+            self._root_key = secrets.token_bytes(32)
+            self._engine_scope = RedactionScope(
+                key=self._root_key,
+                purpose="proxy",
+                scope_id=f"{self.scope_id}:g{self._generation}",
+            )
+            new_gen = self._generation
+        return {
+            "type": "privacy/scope_reset",
+            "scope_id": self.scope_id,
+            "previous_generation": old_gen,
+            "generation": new_gen,
+            "reason": reason,
+            "timestamp": time.time(),
+        }
+
+    def resolve_alias(
+        self,
+        alias: str,
+        *,
+        expected_generation: int | None = None,
+        issued_aliases: AbstractSet[str] | None = None,
+    ) -> str | None:
+        """精确反查当前作用域已签发别名；generation 不匹配或未知别名返回 None。"""
+        with self._lock:
+            if expected_generation is not None and expected_generation != self._generation:
+                return None
+            return self._engine_scope.resolve_exact(alias, issued_aliases=issued_aliases)
+
+    def confirm_issued(self, aliases: AbstractSet[str], generation: int) -> None:
+        with self._lock:
+            if generation == self._generation:
+                self._accepted_aliases.update(aliases)
+
+    def confirmed_aliases(self, generation: int) -> frozenset[str]:
+        with self._lock:
+            return (
+                frozenset(self._accepted_aliases) if generation == self._generation else frozenset()
+            )
+
+    def has_alias(self, alias: str) -> bool:
+        return self.resolve_alias(alias) is not None
+
+
+@dataclass(frozen=True)
+class RequestView:
+    """单次出站请求脱敏结果与安全统计视图（零原文）。"""
+
+    request_id: str
+    attempt_id: str
+    call_site: str
+    provider: str
+    protocol: str
+    scope_generation: int
+    redacted_messages: list[dict[str, Any]]
+    redacted_tools: list[dict[str, Any]] | None
+    counts: dict[str, int]
+    total_hits: int
+    secret_hits: int
+    project_hits: int
+    issued_aliases: frozenset[str] = field(default_factory=frozenset)
+    safe_events: tuple[dict[str, Any], ...] = ()
+    redacted_response_format: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class CallPrivacyBinding:
+    scope: PrivacyScope
+    generation: int
+    issued_aliases: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ActivePrivacyContext:
+    """通过 ContextVar 在主循环与旁路辅助调用之间透传的隐私代理上下文。"""
+
+    policy: PrivacyPolicySnapshot
+    scope: PrivacyScope
+    call_site: str = "main_turn"
+    event_sink: Callable[[dict[str, Any]], None] | None = None
+    session_id: str = ""
+    _bindings: dict[str, CallPrivacyBinding | None] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
+
+    def bind_calls(self, call_ids: Sequence[str], binding: CallPrivacyBinding) -> None:
+        with self._lock:
+            for call_id in call_ids:
+                # A reused call id is ambiguous: neither response can authorize restoration.
+                self._bindings[call_id] = None if call_id in self._bindings else binding
+
+    def binding_for(self, call_id: str) -> CallPrivacyBinding | None:
+        with self._lock:
+            return self._bindings.get(call_id)
+
+
+ACTIVE_PRIVACY_CONTEXT: contextvars.ContextVar[ActivePrivacyContext | None] = (
+    contextvars.ContextVar("xsgent_active_privacy_context", default=None)
+)
+
+_SECRET_COUNT_KEYS: frozenset[str] = frozenset(
+    {
+        "private_key",
+        "jwt",
+        "api_key_sk",
+        "github_token",
+        "slack_token",
+        "google_api_key",
+        "aws_access_key",
+        "aws_key",
+        "auth_header",
+        "cookie_header",
+        "bearer",
+        "url_credential",
+        "secret_kv",
+        "secret_kv_numeric",
+        "secret",
+        "url_secret",
+    }
+)
+
+
+def _merge_counts(dst: dict[str, int], src: Mapping[str, int]) -> None:
+    for k, v in src.items():
+        dst[k] = dst.get(k, 0) + int(v)
+
+
+def _redact_string(
+    text: str,
+    *,
+    policy: RedactionPolicySnapshot,
+    scope: RedactionScope,
+    counts: dict[str, int],
+    issued: set[str],
+    structured_field_kind: str | None = None,
+) -> str:
+    if not text:
+        return text
+    if _RE_DATA_BINARY_URL.search(text):
+        raise PrivacyProxyError(
+            "Unsupported inline binary/image data URL blocked by privacy proxy",
+            code="PRIVACY_UNSUPPORTED",
+        )
+    try:
+        res = redact(
+            text,
+            policy_snapshot=policy,
+            scope=scope,
+            structured_field_kind=structured_field_kind,
+        )
+    except RedactionError as exc:
+        raise PrivacyProxyError(str(exc), code=exc.code) from exc
+    _merge_counts(counts, res.counts)
+    issued.update(res.issued_aliases)
+    return res.text
+
+
+_BINARY_FIELD = frozenset(
+    {
+        "image_url",
+        "input_audio",
+        "inline_data",
+        "file_data",
+        "audio_data",
+        "video_data",
+        "base64",
+        "binary_data",
+        "attachment",
+        "attachments",
+    }
+)
+_PLACEHOLDER_SECRET = "<REDACTED:secret>"
+
+
+def _collect_credential_values(value: Any, schema_roots: Sequence[Any] = ()) -> tuple[str, ...]:
+    try:
+        return collect_credential_values(value, schema_roots)
+    except RedactionError as exc:
+        raise PrivacyProxyError(str(exc), code=exc.code) from None
+
+
+def _redact_credential_value(value: Any, counts: dict[str, int]) -> Any:
+    """Discard the complete nonempty credential field, including nested/space-containing values."""
+    if value is None or value == "" or value == _PLACEHOLDER_SECRET:
+        return value
+    counts["secret"] = counts.get("secret", 0) + 1
+    return _PLACEHOLDER_SECRET
+
+
+def _assert_safe_control(
+    value: Any, *, policy: RedactionPolicySnapshot, scope: RedactionScope
+) -> None:
+    """Don't silently mutate protocol identities/constraints; block detected private content."""
+    if isinstance(value, str):
+        result = _redact_string(value, policy=policy, scope=scope, counts={}, issued=set())
+        if result != value:
+            raise PrivacyProxyError(
+                "Sensitive data in a protocol control or schema constraint",
+                code="PRIVACY_UNSUPPORTED",
+            )
+    elif isinstance(value, list):
+        for item in value:
+            _assert_safe_control(item, policy=policy, scope=scope)
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            _assert_safe_control(key, policy=policy, scope=scope)
+            _assert_safe_control(item, policy=policy, scope=scope)
+
+
+def _redact_json_values(
+    obj: Any,
+    *,
+    policy: RedactionPolicySnapshot,
+    scope: RedactionScope,
+    counts: dict[str, int],
+    issued: set[str],
+) -> Any:
+    """Recursively redact data values with field context, not a key-blind string walk."""
+    if isinstance(obj, str):
+        # Tool results/parameters sometimes contain JSON serialized as a string.
+        if obj.lstrip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(obj)
+            except (json.JSONDecodeError, RecursionError):
+                pass
+            else:
+                if isinstance(parsed, dict | list):
+                    transformed = _redact_json_values(
+                        parsed, policy=policy, scope=scope, counts=counts, issued=issued
+                    )
+                    return (
+                        obj
+                        if transformed == parsed
+                        else json.dumps(transformed, ensure_ascii=False)
+                    )
+        return _redact_string(obj, policy=policy, scope=scope, counts=counts, issued=issued)
+    if isinstance(obj, list):
+        return [
+            _redact_json_values(v, policy=policy, scope=scope, counts=counts, issued=issued)
+            for v in obj
+        ]
+    if isinstance(obj, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise PrivacyProxyError("Unsupported non-string field", code="PRIVACY_UNSUPPORTED")
+            _assert_safe_control(k, policy=policy, scope=scope)
+            if normalize_field_name(k) in _BINARY_FIELD and v is not None:
+                raise PrivacyProxyError("Unsupported binary field", code="PRIVACY_UNSUPPORTED")
+            out[k] = (
+                _redact_credential_value(v, counts)
+                if is_sensitive_field(k)
+                else _redact_json_values(
+                    v, policy=policy, scope=scope, counts=counts, issued=issued
+                )
+            )
+        return out
+    return obj
+
+
+def _redact_content_part(
+    part: Any,
+    *,
+    policy: RedactionPolicySnapshot,
+    scope: RedactionScope,
+    counts: dict[str, int],
+    issued: set[str],
+) -> Any:
+    if isinstance(part, str):
+        return _redact_json_values(part, policy=policy, scope=scope, counts=counts, issued=issued)
+    if not isinstance(part, Mapping) or part.get("type") not in {
+        "text",
+        "input_text",
+        "output_text",
+    }:
+        raise PrivacyProxyError(
+            "Unsupported non-text content part blocked by privacy proxy",
+            code="PRIVACY_UNSUPPORTED",
+        )
+    if set(part) - {"type", "text"} or not isinstance(part.get("text"), str):
+        raise PrivacyProxyError("Unsupported text part fields", code="PRIVACY_UNSUPPORTED")
+    return {
+        "type": part["type"],
+        "text": _redact_json_values(
+            part["text"], policy=policy, scope=scope, counts=counts, issued=issued
+        ),
+    }
+
+
+def _redact_message(
+    msg: Mapping[str, Any],
+    *,
+    policy: RedactionPolicySnapshot,
+    scope: RedactionScope,
+    counts: dict[str, int],
+    issued: set[str],
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in msg.items():
+        if k in _PROTECTED_MESSAGE_KEYS:
+            # Canonical input is not authenticated provider state; never let opaque
+            # fields smuggle arbitrary nested data.
+            if (
+                k in {"signature", "thought_signature", "reasoning_signature", "encrypted_content"}
+                and not isinstance(v, str)
+                and v is not None
+            ):
+                raise PrivacyProxyError(
+                    "Unsupported opaque message field", code="PRIVACY_UNSUPPORTED"
+                )
+            _assert_safe_control(v, policy=policy, scope=scope)
+            out[k] = v
+            continue
+        if k == "content":
+            if isinstance(v, str):
+                out[k] = _redact_json_values(
+                    v, policy=policy, scope=scope, counts=counts, issued=issued
+                )
+            elif isinstance(v, list):
+                out[k] = [
+                    _redact_content_part(
+                        p, policy=policy, scope=scope, counts=counts, issued=issued
+                    )
+                    for p in v
+                ]
+            elif v is None:
+                out[k] = v
+            else:
+                raise PrivacyProxyError("Unsupported message content", code="PRIVACY_UNSUPPORTED")
+            continue
+        if k in {"reasoning_content", "refusal"} and (isinstance(v, str) or v is None):
+            out[k] = _redact_json_values(
+                v, policy=policy, scope=scope, counts=counts, issued=issued
+            )
+            continue
+        if k == "tool_calls" and isinstance(v, list):
+            red_calls: list[Any] = []
+            for tc in v:
+                if not isinstance(tc, Mapping) or set(tc) - {"id", "type", "function"}:
+                    raise PrivacyProxyError("Unsupported tool call", code="PRIVACY_UNSUPPORTED")
+                fn = tc.get("function")
+                if not isinstance(fn, Mapping) or set(fn) - {"name", "arguments"}:
+                    raise PrivacyProxyError("Unsupported function call", code="PRIVACY_UNSUPPORTED")
+                tc_copy = dict(tc)
+                for control in ("id", "type"):
+                    _assert_safe_control(tc.get(control), policy=policy, scope=scope)
+                _assert_safe_control(fn.get("name"), policy=policy, scope=scope)
+                fn_copy = dict(fn)
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, str) and raw_args.strip():
+                    try:
+                        parsed = json.loads(raw_args)
+                    except json.JSONDecodeError as exc:
+                        raise PrivacyProxyError(
+                            "Invalid structured tool argument history",
+                            code="PRIVACY_UNSUPPORTED",
+                        ) from exc
+                    if not isinstance(parsed, dict):
+                        raise PrivacyProxyError(
+                            "Unsupported tool argument shape", code="PRIVACY_UNSUPPORTED"
+                        )
+                    red_parsed = _redact_json_values(
+                        parsed, policy=policy, scope=scope, counts=counts, issued=issued
+                    )
+                    fn_copy["arguments"] = json.dumps(red_parsed, ensure_ascii=False)
+                elif raw_args not in ("", None):
+                    raise PrivacyProxyError(
+                        "Unsupported tool argument history", code="PRIVACY_UNSUPPORTED"
+                    )
+                tc_copy["function"] = fn_copy
+                red_calls.append(tc_copy)
+            out[k] = red_calls
+            continue
+        # No raw passthrough for unknown message keys, e.g. proprietary file attachments.
+        if v is not None:
+            raise PrivacyProxyError("Unsupported message field", code="PRIVACY_UNSUPPORTED")
+        out[k] = v
+    return out
+
+
+def _redact_schema(
+    node: Any,
+    *,
+    policy: RedactionPolicySnapshot,
+    scope: RedactionScope,
+    counts: dict[str, int],
+    issued: set[str],
+    credential_field: bool = False,
+) -> Any:
+    """Preserve schema structure; mask annotation examples, reject sensitive constraints."""
+    if not isinstance(node, Mapping):
+        return node
+    res: dict[str, Any] = {}
+    for k, v in node.items():
+        if k in {"description", "title", "$comment", "example", "examples", "default"}:
+            if credential_field and k in {"example", "examples", "default"}:
+                res[k] = _redact_credential_value(v, counts)
+            else:
+                res[k] = _redact_json_values(
+                    v, policy=policy, scope=scope, counts=counts, issued=issued
+                )
+        elif k in {
+            "properties",
+            "$defs",
+            "definitions",
+            "patternProperties",
+            "dependentSchemas",
+        } and isinstance(v, Mapping):
+            children = {}
+            for pk, pv in v.items():
+                _assert_safe_control(pk, policy=policy, scope=scope)
+                children[pk] = _redact_schema(
+                    pv,
+                    policy=policy,
+                    scope=scope,
+                    counts=counts,
+                    issued=issued,
+                    credential_field=is_sensitive_field(pk),
+                )
+            res[k] = children
+        elif k in {
+            "items",
+            "additionalProperties",
+            "not",
+            "if",
+            "then",
+            "else",
+            "contains",
+            "propertyNames",
+        } and isinstance(v, Mapping):
+            res[k] = _redact_schema(
+                v,
+                policy=policy,
+                scope=scope,
+                counts=counts,
+                issued=issued,
+                credential_field=credential_field,
+            )
+        elif k in {"anyOf", "oneOf", "allOf", "prefixItems", "items"} and isinstance(v, list):
+            res[k] = [
+                _redact_schema(
+                    sub,
+                    policy=policy,
+                    scope=scope,
+                    counts=counts,
+                    issued=issued,
+                    credential_field=credential_field,
+                )
+                for sub in v
+            ]
+        else:
+            if credential_field and k in {"enum", "const"}:
+                raise PrivacyProxyError(
+                    "Credential in schema constraint", code="PRIVACY_UNSUPPORTED"
+                )
+            _assert_safe_control(v, policy=policy, scope=scope)
+            res[k] = v
+    return res
+
+
+def _redact_tool_schema(
+    tool: Mapping[str, Any],
+    *,
+    policy: RedactionPolicySnapshot,
+    scope: RedactionScope,
+    counts: dict[str, int],
+    issued: set[str],
+) -> dict[str, Any]:
+    if tool.get("type") != "function" or set(tool) - {"type", "function"}:
+        raise PrivacyProxyError("Unsupported tool schema", code="PRIVACY_UNSUPPORTED")
+    fn = tool.get("function")
+    if not isinstance(fn, Mapping):
+        raise PrivacyProxyError("Unsupported function schema", code="PRIVACY_UNSUPPORTED")
+    out_fn: dict[str, Any] = {}
+    for k, v in fn.items():
+        if k == "parameters":
+            out_fn[k] = _redact_schema(v, policy=policy, scope=scope, counts=counts, issued=issued)
+        elif k == "description":
+            out_fn[k] = _redact_json_values(
+                v, policy=policy, scope=scope, counts=counts, issued=issued
+            )
+        else:
+            _assert_safe_control(v, policy=policy, scope=scope)
+            out_fn[k] = v
+    return {"type": "function", "function": out_fn}
+
+
+def _redact_response_format(
+    value: Mapping[str, Any] | None,
+    *,
+    policy: RedactionPolicySnapshot,
+    scope: RedactionScope,
+    counts: dict[str, int],
+    issued: set[str],
+) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    kind = value.get("type")
+    if kind == "json_schema" and isinstance(value.get("json_schema"), Mapping):
+        schema = {}
+        for k, v in value["json_schema"].items():
+            if k == "schema":
+                schema[k] = _redact_schema(
+                    v, policy=policy, scope=scope, counts=counts, issued=issued
+                )
+            elif k == "description":
+                schema[k] = _redact_json_values(
+                    v, policy=policy, scope=scope, counts=counts, issued=issued
+                )
+            else:
+                _assert_safe_control(v, policy=policy, scope=scope)
+                schema[k] = v
+        if set(value) - {"type", "json_schema"}:
+            raise PrivacyProxyError(
+                "Unsupported response format fields", code="PRIVACY_UNSUPPORTED"
+            )
+        return {"type": kind, "json_schema": schema}
+    if kind in {"text", "json_object"} and set(value) == {"type"}:
+        return dict(value)
+    raise PrivacyProxyError("Unsupported response format", code="PRIVACY_UNSUPPORTED")
+
+
+def transform_outbound_request(
+    messages: Sequence[Mapping[str, Any]],
+    tools: Sequence[Mapping[str, Any]] | None,
+    *,
+    policy: PrivacyPolicySnapshot,
+    scope: PrivacyScope,
+    request_id: str | None = None,
+    attempt_id: str | None = None,
+    call_site: str = "main_turn",
+    provider: str = "",
+    protocol: str = "chat_completions",
+    response_format: Mapping[str, Any] | None = None,
+    session_id: str = "",
+) -> RequestView:
+    """在出站请求发送前脱敏所有消息与工具描述，返回不可变 RequestView 与安全遥测事件。"""
+    req_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
+    att_id = attempt_id or f"att_{uuid.uuid4().hex[:12]}"
+    if protocol not in {
+        "openai-chat",
+        "chat_completions",
+        "openai-responses",
+        "anthropic",
+        "gemini",
+    }:
+        raise PrivacyProxyError("Unsupported model protocol", code="PRIVACY_UNSUPPORTED")
+    started = time.monotonic()
+    red_policy = replace(
+        policy.to_redaction_policy(),
+        secret_values=_collect_credential_values(
+            list(messages), [list(tools or ()), response_format]
+        ),
+    )
+    engine_scope = scope.engine_scope
+    gen = scope.generation
+
+    counts: dict[str, int] = {}
+    issued: set[str] = set()
+
+    # Replayed model-authored history may retain aliases from an earlier accepted
+    # request, especially after context compaction. Only this receiver's confirmed
+    # tokens can be granted again, and never a newly identified credential.
+    confirmed = scope.confirmed_aliases(gen)
+
+    def filter_history(value: Any) -> Any:
+        if isinstance(value, str):
+
+            def replace_alias(match: re.Match[str]) -> str:
+                alias = match.group(0)
+                if alias not in confirmed:
+                    return "<REDACTED:alias>"
+                raw = scope.resolve_alias(alias, expected_generation=gen, issued_aliases=confirmed)
+                if raw is None or any(
+                    secret and secret in raw for secret in red_policy.secret_values
+                ):
+                    return "<REDACTED:alias>"
+                issued.add(alias)
+                return alias
+
+            return _RE_EXACT_ALIAS.sub(replace_alias, value)
+        if isinstance(value, list):
+            return [filter_history(item) for item in value]
+        if isinstance(value, Mapping):
+            return {k: filter_history(v) for k, v in value.items()}
+        return value
+
+    red_messages = []
+    for message in messages:
+        if message.get("role") == "assistant":
+            # Only model-authored data channels are eligible; never IDs or signatures.
+            message = {
+                k: filter_history(v) if k in {"content", "tool_calls", "reasoning_content"} else v
+                for k, v in message.items()
+            }
+        red_messages.append(
+            _redact_message(
+                message, policy=red_policy, scope=engine_scope, counts=counts, issued=issued
+            )
+        )
+    red_tools: list[dict[str, Any]] | None = None
+    if tools is not None:
+        red_tools = [
+            _redact_tool_schema(
+                t, policy=red_policy, scope=engine_scope, counts=counts, issued=issued
+            )
+            for t in tools
+        ]
+
+    red_format = _redact_response_format(
+        response_format, policy=red_policy, scope=engine_scope, counts=counts, issued=issued
+    )
+    total_hits = sum(counts.values())
+    secret_hits = sum(v for k, v in counts.items() if k in _SECRET_COUNT_KEYS)
+    project_hits = counts.get("project", 0)
+
+    # 仅保留聚合后的类别计数，严禁任何原文或秘密去重数
+    safe_counts = dict(counts)
+    now = time.time()
+    checked_event = {
+        "type": "privacy/request_checked",
+        "request_id": req_id,
+        "attempt_id": att_id,
+        "call_site": call_site,
+        "session_id": session_id,
+        "provider": provider,
+        "protocol": protocol,
+        "scope_generation": gen,
+        "counts": safe_counts,
+        "total_hits": total_hits,
+        "secret_hits": secret_hits,
+        "project_hits": project_hits,
+        "processing_ms": round((time.monotonic() - started) * 1000, 3),
+        "outcome": "checked",
+        "timestamp": now,
+    }
+    return RequestView(
+        request_id=req_id,
+        attempt_id=att_id,
+        call_site=call_site,
+        provider=provider,
+        protocol=protocol,
+        scope_generation=gen,
+        redacted_messages=red_messages,
+        redacted_tools=red_tools,
+        counts=safe_counts,
+        total_hits=total_hits,
+        secret_hits=secret_hits,
+        project_hits=project_hits,
+        issued_aliases=frozenset(issued),
+        safe_events=(checked_event,),
+        redacted_response_format=red_format,
+    )
+
+
+def aliases_in_wire(body: Any, issued_aliases: AbstractSet[str]) -> frozenset[str]:
+    """Only aliases present in the accepted wire request may be resolved in its reply."""
+    serialized = json.dumps(body, ensure_ascii=False)
+    return frozenset(m.group(0) for m in _RE_EXACT_ALIAS.finditer(serialized)) & issued_aliases
+
+
+def guard_protocol_body(
+    body: Mapping[str, Any],
+    policy: PrivacyPolicySnapshot,
+    scope: PrivacyScope,
+) -> None:
+    """Check adapter-inserted opaque thinking blocks and reject binary during privacy mode.
+
+    The adapters construct all ordinary content from the already transformed canonical
+    messages/schemas. The signed thinking replay is the one exception: it cannot be
+    modified without corrupting its signature, so reject detected sensitive values.
+    """
+    red_policy = policy.to_redaction_policy()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, Mapping):
+            kind = value.get("type")
+            if isinstance(kind, str) and kind in {
+                "image",
+                "input_image",
+                "audio",
+                "file",
+                "document",
+            }:
+                raise PrivacyProxyError("Unsupported protocol binary", code="PRIVACY_UNSUPPORTED")
+            if "inlineData" in value or "image_url" in value:
+                raise PrivacyProxyError("Unsupported protocol binary", code="PRIVACY_UNSUPPORTED")
+            if value.get("type") == "thinking":
+                thought = value.get("thinking")
+                _assert_safe_control(thought, policy=red_policy, scope=scope.engine_scope)
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    for key in ("messages", "input", "contents"):
+        if key in body:
+            walk(body[key])
+
+
+class StreamRehydrator:
+    """语法受限的流式展示还原器（设计 0047 §4.6 / R28）。
+
+    - 仅在遇到可能的 ``{{...}}`` 或 ``Project_`` 前缀时暂存最多 36 字符；
+    - 仅还原当前 ``PrivacyScope`` 已签发的合法别名；
+    - L1 ``<REDACTED:...>`` 与未知别名原样透传，绝不错误拼接或阻塞正常文本。
+    """
+
+    def __init__(
+        self,
+        scope: PrivacyScope,
+        *,
+        expected_generation: int | None = None,
+        issued_aliases: AbstractSet[str] | None = None,
+    ) -> None:
+        self._scope = scope
+        self._issued_aliases = issued_aliases
+        self._expected_generation = expected_generation
+        self._buf: str = ""
+
+    def _replace_complete(self, text: str) -> str:
+        def _sub(match: re.Match[str]) -> str:
+            token = match.group(0)
+            resolved = self._scope.resolve_alias(
+                token,
+                expected_generation=self._expected_generation,
+                issued_aliases=self._issued_aliases,
+            )
+            if resolved is None:
+                return token
+            return resolved
+
+        return _RE_EXACT_ALIAS.sub(_sub, text)
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        data = self._buf + chunk
+        self._buf = ""
+
+        # 查找尾部可能未闭合的 "{{" 或 "Project_" 前缀
+        hold_from = len(data)
+        tail_start = max(0, len(data) - _MAX_ALIAS_LEN)
+        tail = data[tail_start:]
+
+        # 检查尾部是否以 "{"、"{{" 或未闭合的 "{{..." 结尾
+        brace_idx = tail.rfind("{{")
+        if brace_idx != -1 and "}}" not in tail[brace_idx:]:
+            hold_from = min(hold_from, tail_start + brace_idx)
+        elif data.endswith("{"):
+            hold_from = min(hold_from, len(data) - 1)
+
+        # 检查尾部是否以未完整的 "Project_" 别名结尾（总长 20 = 8 + 12）
+        proj_idx = tail.rfind("Project_")
+        if proj_idx != -1:
+            rem = tail[proj_idx:]
+            if len(rem) < 20 and re.fullmatch(r"Project_[a-z2-7]*", rem):
+                hold_from = min(hold_from, tail_start + proj_idx)
+        else:
+            for prefix in ("Project", "Projec", "Proje", "Proj", "Pro", "Pr", "P"):
+                if data.endswith(prefix):
+                    hold_from = min(hold_from, len(data) - len(prefix))
+                    break
+
+        emit_part = data[:hold_from]
+        self._buf = data[hold_from:]
+        return self._replace_complete(emit_part)
+
+    def flush(self) -> str:
+        if not self._buf:
+            return ""
+        rem = self._buf
+        self._buf = ""
+        return self._replace_complete(rem)

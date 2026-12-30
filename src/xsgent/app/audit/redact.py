@@ -25,14 +25,25 @@ import tempfile
 import tomllib
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from xsgent.agent.output_filter import redact as base_redact
 from xsgent.agent.storage.locks import hold_io_lock
 from xsgent.app.audit.events import TASK_ARCHETYPES
 from xsgent.config import xsgent_home
+from xsgent.redact_engine import (
+    CustomRegexRule,
+    CustomTermRule,
+    RedactionError,
+    RedactionPolicySnapshot,
+    RedactionResult,
+    RedactionScope,
+    collect_credential_values,
+    is_sensitive_field,
+    project_title_from_workspace,
+)
+from xsgent.redact_engine import redact as engine_redact
 
 RedactProfile = Literal["standard", "strict", "none"]
 
@@ -46,8 +57,10 @@ DEFAULT_BUILTINS: dict[str, bool] = {
     "ips": True,
     "hosts": True,
     "emails": True,
+    "urls": True,
     "paths": True,
     "usernames": True,
+    "projects": True,
     "identifiers": True,
 }
 
@@ -263,6 +276,9 @@ class KeywordRule:
         return out
 
 
+AliasScopeMode = Literal["per_export", "recipient_scope"]
+
+
 @dataclass
 class RedactRulesConfig:
     """``audit_redact.toml`` 的结构化配置（兼容 v1 与 v2）。"""
@@ -273,6 +289,9 @@ class RedactRulesConfig:
     keywords: list[KeywordRule] = field(default_factory=list)
     legacy_regex_patterns: list[str] = field(default_factory=list)
     revision: str = "empty"
+    alias_scope: AliasScopeMode = "per_export"
+    recipient_scope_id: str = ""
+    mask_project_titles: bool = True
 
     def to_api_dict(self) -> dict[str, Any]:
         return {
@@ -282,6 +301,9 @@ class RedactRulesConfig:
             "builtins": dict(self.builtins),
             "keywords": [kw.to_dict() for kw in self.keywords],
             "legacy_regex_count": len(self.legacy_regex_patterns),
+            "alias_scope": self.alias_scope,
+            "recipient_scope_id": self.recipient_scope_id,
+            "mask_project_titles": self.mask_project_titles,
         }
 
 
@@ -385,6 +407,68 @@ def _compute_revision(raw_text: str, target: Path) -> str:
         if os.name == "posix" and stat.S_IMODE(key.stat().st_mode) & 0o077:
             raise RedactConfigError("规则版本密钥权限不安全")
     return hmac.new(material, raw_text.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+_RE_SAFE_SCOPE_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def load_or_create_recipient_scope_key(
+    scope_id: str,
+    *,
+    base_dir: Path | None = None,
+) -> bytes:
+    """为显式 ``recipient_scope`` 审计模式原子加载或创建独立 32 字节 HMAC 密钥（0600）。"""
+    cleaned = scope_id.strip()
+    if not _RE_SAFE_SCOPE_ID.fullmatch(cleaned):
+        raise RedactConfigError("recipient_scope_id 非法：仅允许 1–64 位字母、数字、._-")
+    # The portable per-export mode never needs this persistent secret.
+    # Until native ACL verification exists, do not pretend chmod(0600) on
+    # Windows provides a private persistent recipient key.
+    if os.name != "posix":
+        raise RedactConfigError("当前平台未验证持久作用域密钥权限；请使用单包随机短码")
+    key_dir = (base_dir if base_dir is not None else xsgent_home() / "privacy").absolute()
+    key_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    dir_stat = key_dir.lstat()
+    if (
+        not stat.S_ISDIR(dir_stat.st_mode)
+        or stat.S_ISLNK(dir_stat.st_mode)
+        or dir_stat.st_uid != os.getuid()
+        or stat.S_IMODE(dir_stat.st_mode) & 0o077
+    ):
+        raise RedactConfigError("密钥目录不可信或权限不安全（需要私有 0700 目录）")
+    target = key_dir / f"audit-scope-{cleaned}.key"
+    lock = key_dir / f".audit-scope-{cleaned}.key.lock"
+    _safe_regular_file(lock)
+    with hold_io_lock(lock, exclusive=True, blocking=True) as acquired:
+        if not acquired:
+            raise RedactConfigError("无法获取审计作用域密钥锁")
+        try:
+            material = _read_private(target, 32)
+        except FileNotFoundError:
+            material = secrets.token_bytes(32)
+            fd = os.open(
+                target,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    fd = -1
+                    handle.write(material)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        if len(material) != 32:
+            raise RedactConfigError("审计作用域密钥损坏")
+        if os.name == "posix":
+            st = target.lstat()
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                raise RedactConfigError("审计作用域密钥权限不安全（必须 0600）")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise RedactConfigError("审计作用域密钥属主不匹配")
+    return material
 
 
 def load_redact_rules_config(
@@ -506,6 +590,19 @@ def load_redact_rules_config(
     if len(legacy_patterns) > MAX_CUSTOM_PATTERNS:
         raise RedactConfigError(f"自定义正则数量超过上限（{MAX_CUSTOM_PATTERNS}）")
 
+    alias_scope_raw = str(data.get("alias_scope") or "per_export").strip().lower()
+    if alias_scope_raw not in ("per_export", "recipient_scope"):
+        raise RedactConfigError(f"不支持的 alias_scope：{alias_scope_raw!r}")
+    alias_scope: AliasScopeMode = (
+        "recipient_scope" if alias_scope_raw == "recipient_scope" else "per_export"
+    )
+    recipient_scope_id = str(data.get("recipient_scope_id") or "").strip()
+    if alias_scope == "recipient_scope" and not _RE_SAFE_SCOPE_ID.fullmatch(recipient_scope_id):
+        raise RedactConfigError("recipient_scope 模式必须提供合法的 recipient_scope_id")
+    raw_mask_projects = data.get("mask_project_titles", builtins.get("projects", True))
+    if not isinstance(raw_mask_projects, bool):
+        raise RedactConfigError("mask_project_titles 必须是布尔值")
+
     return RedactRulesConfig(
         schema_version=schema_version,
         default_profile=default_profile,
@@ -513,6 +610,9 @@ def load_redact_rules_config(
         keywords=keywords,
         legacy_regex_patterns=legacy_patterns,
         revision=revision,
+        alias_scope=alias_scope,
+        recipient_scope_id=recipient_scope_id,
+        mask_project_titles=raw_mask_projects,
     )
 
 
@@ -532,7 +632,11 @@ def serialize_redact_rules_toml(config: RedactRulesConfig) -> str:
     lines = [
         "schema_version = 2",
         f"default_profile = {_toml_quote(config.default_profile)}",
+        f"alias_scope = {_toml_quote(config.alias_scope)}",
+        f"mask_project_titles = {'true' if config.mask_project_titles else 'false'}",
     ]
+    if config.recipient_scope_id:
+        lines.append(f"recipient_scope_id = {_toml_quote(config.recipient_scope_id)}")
     # TOML root keys must precede table headers, or patterns are silently
     # interpreted as builtins. A save must preserve the legacy regex rules.
     if config.legacy_regex_patterns:
@@ -604,6 +708,9 @@ def save_redact_rules_config(
                 if preserve_legacy_regex
                 else list(config.legacy_regex_patterns)
             ),
+            alias_scope=config.alias_scope,
+            recipient_scope_id=config.recipient_scope_id,
+            mask_project_titles=config.mask_project_titles,
         )
         toml_text = serialize_redact_rules_toml(to_write)
         if len(toml_text.encode("utf-8")) > 256 * 1024:
@@ -747,12 +854,22 @@ class RedactionSession:
         config: RedactRulesConfig | None = None,
         adhoc_keywords: Sequence[str | KeywordRule] = (),
         workspaces: Iterable[str] = (),
+        project_titles: Iterable[str] = (),
         home: str | None = None,
+        alias_scope: AliasScopeMode | None = None,
+        recipient_scope_id: str | None = None,
+        scope_key: bytes | None = None,
     ) -> None:
         self.profile: RedactProfile = profile
         self.config: RedactRulesConfig = (
             config if config is not None else load_redact_rules_config(strict_fail=True)
         )
+        self._adhoc_keywords: list[KeywordRule] = [
+            item if isinstance(item, KeywordRule) else KeywordRule(term=str(item).strip())
+            for item in adhoc_keywords
+            if (isinstance(item, KeywordRule) and item.term.strip())
+            or (isinstance(item, str) and item.strip())
+        ]
         self.compiled_rules: list[CompiledCustomRule] = compile_custom_rules(
             self.config, adhoc_keywords=adhoc_keywords
         )
@@ -760,8 +877,40 @@ class RedactionSession:
         self._maps: dict[str, dict[str, str]] = {}
         self._counters: dict[str, int] = {}
         self._workspaces: list[str] = []
+        self._project_titles: list[str] = []
+        self.alias_scope: AliasScopeMode = alias_scope or self.config.alias_scope
+        self.recipient_scope_id: str = (
+            recipient_scope_id if recipient_scope_id is not None else self.config.recipient_scope_id
+        )
+        if scope_key is not None:
+            resolved_key = scope_key
+            resolved_scope_id = self.recipient_scope_id or "custom"
+        elif self.alias_scope == "recipient_scope" and self.recipient_scope_id:
+            resolved_key = load_or_create_recipient_scope_key(self.recipient_scope_id)
+            resolved_scope_id = f"recipient:{self.recipient_scope_id}"
+        else:
+            resolved_key = secrets.token_bytes(32)
+            resolved_scope_id = "per_export"
+        self.engine_scope: RedactionScope = RedactionScope(
+            key=resolved_key,
+            purpose="audit",
+            scope_id=resolved_scope_id,
+        )
         for ws in workspaces:
             self.register_workspace(ws)
+        for title in project_titles:
+            self.register_project_title(title)
+
+    def register_project_title(self, title: str | None) -> None:
+        if not title:
+            return
+        cleaned = title.strip()
+        if cleaned and cleaned not in self._project_titles:
+            self._project_titles.append(cleaned)
+
+    @property
+    def project_titles(self) -> list[str]:
+        return list(self._project_titles)
 
     def register_workspace(self, workspace: str | None) -> str | None:
         if not workspace:
@@ -772,7 +921,83 @@ class RedactionSession:
         if norm not in self._workspaces:
             self._workspaces.append(norm)
             self._workspaces.sort(key=len, reverse=True)
+        derived_title = project_title_from_workspace(norm)
+        if derived_title:
+            self.register_project_title(derived_title)
         return self.alias("WS", norm)
+
+    def to_policy_snapshot(
+        self,
+        *,
+        profile: RedactProfile | None = None,
+        extra_workspace: str | None = None,
+        extra_home: str | None = None,
+        custom_patterns: list[tuple[str, re.Pattern[str]]] | list[CompiledCustomRule] | None = None,
+    ) -> RedactionPolicySnapshot:
+        prof = profile if profile is not None else self.profile
+        builtins = self.config.builtins
+        ws_list = list(self._workspaces)
+        proj_list = list(self._project_titles)
+        if extra_workspace:
+            ws_norm = extra_workspace.rstrip("/\\")
+            if ws_norm and ws_norm not in ws_list:
+                ws_list.append(ws_norm)
+            t = project_title_from_workspace(ws_norm)
+            if t and t not in proj_list:
+                proj_list.append(t)
+
+        custom_terms: list[CustomTermRule] = []
+        custom_regexes: list[CustomRegexRule] = []
+        if custom_patterns is not None:
+            for item in _normalize_custom_rules(custom_patterns, self):
+                custom_regexes.append(
+                    CustomRegexRule(
+                        pattern=item.pattern,
+                        kind=item.kind,
+                        reversible=False,
+                    )
+                )
+        else:
+            for kw in (*self.config.keywords, *self._adhoc_keywords):
+                if kw.enabled and kw.term.strip():
+                    custom_terms.append(
+                        CustomTermRule(
+                            term=kw.term.strip(),
+                            rule_id=kw.id,
+                            case_sensitive=kw.case_sensitive,
+                            word_boundary=kw.word_boundary,
+                            enabled=True,
+                        )
+                    )
+            for idx, raw_pat in enumerate(self.config.legacy_regex_patterns, start=1):
+                custom_regexes.append(
+                    CustomRegexRule(
+                        pattern=validate_safe_regex(raw_pat),
+                        kind=f"custom_regex_{idx}",
+                        reversible=False,
+                    )
+                )
+
+        return RedactionPolicySnapshot(
+            profile=prof,
+            mask_secrets=True,
+            mask_project_titles=bool(
+                self.config.mask_project_titles and builtins.get("projects", True)
+            ),
+            mask_paths=bool(builtins.get("paths", True)),
+            mask_hosts=bool(builtins.get("hosts", True)),
+            mask_ips=bool(builtins.get("ips", True)),
+            mask_users=bool(builtins.get("usernames", True)),
+            mask_emails=bool(builtins.get("emails", True)),
+            mask_urls=bool(builtins.get("urls", True)),
+            mask_custom_terms=True,
+            workspaces=tuple(ws_list),
+            project_titles=tuple(proj_list),
+            home_dir=extra_home if extra_home is not None else self.home,
+            custom_terms=tuple(custom_terms),
+            custom_regexes=tuple(custom_regexes),
+            revision=self.config.revision,
+        )
 
     @property
     def workspaces(self) -> list[str]:
@@ -913,6 +1138,74 @@ def _sanitize_location_standalone(
     return ".".join(safe_parts)
 
 
+def redact_text_detailed(
+    text: str,
+    *,
+    profile: RedactProfile = "standard",
+    workspace: str | None = None,
+    home: str | None = None,
+    custom_patterns: list[tuple[str, re.Pattern[str]]] | list[CompiledCustomRule] | None = None,
+    report: RedactReport | None = None,
+    location: str | None = None,
+    session: RedactionSession | None = None,
+    structured_field_kind: str | None = None,
+    secret_values: tuple[str, ...] = (),
+) -> RedactionResult:
+    """委托 L0 统一引擎执行结构化脱敏，返回含安全分段与计数的 ``RedactionResult``。"""
+    if not text:
+        return RedactionResult(text="", segments=(), counts={}, status="ok")
+    if profile == "none":
+        if report is not None:
+            report.unredacted = True
+        return engine_redact(
+            text,
+            policy_snapshot=RedactionPolicySnapshot(profile="none"),
+            scope=session.engine_scope if session is not None else RedactionScope(),
+        )
+
+    safe_loc = _sanitize_location_standalone(location, session)
+    if session is not None:
+        policy = session.to_policy_snapshot(
+            profile=profile,
+            extra_workspace=workspace,
+            extra_home=home,
+            custom_patterns=custom_patterns,
+        )
+        scope = session.engine_scope
+    else:
+        cfg = load_redact_rules_config(strict_fail=True)
+        temp_sess = RedactionSession(
+            profile=profile,
+            config=cfg,
+            workspaces=[workspace] if workspace else (),
+            home=home,
+        )
+        policy = temp_sess.to_policy_snapshot(
+            profile=profile,
+            extra_workspace=workspace,
+            extra_home=home,
+            custom_patterns=custom_patterns,
+        )
+        scope = temp_sess.engine_scope
+
+    if secret_values:
+        policy = replace(policy, secret_values=secret_values)
+    try:
+        result = engine_redact(
+            text,
+            policy_snapshot=policy,
+            scope=scope,
+            structured_field_kind=structured_field_kind,
+        )
+    except RedactionError as exc:
+        raise RedactConfigError(f"脱敏引擎中止（{exc.code}）") from exc
+
+    if report is not None:
+        for kind, count in result.counts.items():
+            report.add(kind, count, safe_loc)
+    return result
+
+
 def redact_text(
     text: str,
     *,
@@ -923,242 +1216,20 @@ def redact_text(
     report: RedactReport | None = None,
     location: str | None = None,
     session: RedactionSession | None = None,
+    secret_values: tuple[str, ...] = (),
 ) -> str:
-    """按档位脱敏一段文本；可选写入 ``report``。"""
-    if not text:
-        return text
-    if profile == "none":
-        if report is not None:
-            report.unredacted = True
-        return text
-
-    safe_loc = _sanitize_location_standalone(location, session)
-    out = text
-
-    # ---------- L1: 私钥、JWT、主流 API Token 与凭据（standard/strict 强制开启） ----------
-    for kind, pattern in (
-        ("private_key", _RE_PRIVATE_KEY),
-        ("jwt", _RE_JWT),
-        ("api_key_sk", _RE_SK_KEY),
-        ("github_token", _RE_GITHUB_TOKEN),
-        ("slack_token", _RE_SLACK_TOKEN),
-        ("google_api_key", _RE_GOOGLE_API_KEY),
-    ):
-        out, n = pattern.subn(f"<REDACTED:{kind}>", out)
-        if report is not None and n:
-            report.add(kind, n, safe_loc)
-
-    before = out
-    for kind, pattern in _COUNT_PATTERNS[6:]:
-        matches = len(pattern.findall(before))
-        if report is not None and matches:
-            report.add(kind, matches, safe_loc)
-    out = base_redact(out)
-    out = re.sub(
-        r"""(?i)\b(password|passwd|passphrase|secret|api[_-]?key|token|credential)
-                    ["']?\s*[:=]\s*["']?\d+\b""",
-        "<REDACTED:secret>",
-        out,
-        flags=re.X,
-    )
-
-    # ---------- L2/L3: strict 档位（路径、用户名、IP、主机名、域名、邮箱） ----------
-    if profile == "strict":
-        builtins = session.config.builtins if session is not None else DEFAULT_BUILTINS
-
-        if builtins.get("paths", True):
-            ws_candidates: list[str] = []
-            if workspace:
-                ws_norm = workspace.rstrip("/\\")
-                if ws_norm:
-                    ws_candidates.append(ws_norm)
-            if session is not None:
-                for ws_item in session.workspaces:
-                    if ws_item not in ws_candidates:
-                        ws_candidates.append(ws_item)
-            ws_candidates.sort(key=len, reverse=True)
-            for ws_norm in ws_candidates:
-                if ws_norm and ws_norm in out:
-                    n = out.count(ws_norm)
-                    placeholder = (
-                        session.alias_tag("WS", ws_norm) if session is not None else "<WORKSPACE>"
-                    )
-                    out = out.replace(ws_norm, placeholder)
-                    if report is not None:
-                        report.add("workspace_path", n, safe_loc)
-
-            home_dir = (
-                home
-                if home is not None
-                else (session.home if session is not None else str(Path.home()))
-            )
-            if home_dir:
-                hm = home_dir.rstrip("/\\")
-                if hm and hm in out:
-                    n = out.count(hm)
-                    out = out.replace(hm, "<HOME>")
-                    if report is not None:
-                        report.add("home_path", n, safe_loc)
-
-        if builtins.get("usernames", True):
-            n_user = 0
-
-            def _sub_unix_user(m: re.Match[str]) -> str:
-                nonlocal n_user
-                uname = m.group(2)
-                if uname.startswith("<") and uname.endswith(">"):
-                    return m.group(0)
-                n_user += 1
-                tag = session.alias_tag("USER", uname) if session is not None else "<USER>"
-                return f"{m.group(1)}{tag}"
-
-            out = _RE_UNIX_USER_PATH.sub(_sub_unix_user, out)
-
-            def _sub_win_user(m: re.Match[str]) -> str:
-                nonlocal n_user
-                uname = m.group(2)
-                if uname.startswith("<") and uname.endswith(">"):
-                    return m.group(0)
-                n_user += 1
-                tag = session.alias_tag("USER", uname) if session is not None else "<USER>"
-                return f"{m.group(1)}{tag}"
-
-            out = _RE_WIN_USER_PATH.sub(_sub_win_user, out)
-            if report is not None and n_user:
-                report.add("username_path", n_user, safe_loc)
-
-        if builtins.get("hosts", True):
-            ephemeral_hosts: dict[str, str] = {}
-
-            def sub_host(m: re.Match[str]) -> str:
-                host = m.group(2)
-                if session is not None:
-                    alias = session.alias("HOST", host)
-                else:
-                    if host not in ephemeral_hosts:
-                        ephemeral_hosts[host] = f"HOST_{len(ephemeral_hosts) + 1:03d}"
-                    alias = ephemeral_hosts[host]
-                return f"{m.group(1)}@{alias}:{m.group(3)}"
-
-            out, n_host = _RE_WRITER_HOST.subn(sub_host, out)
-            if report is not None and n_host:
-                report.add("hostname", n_host, safe_loc)
-
-            def sub_internal_domain(m: re.Match[str]) -> str:
-                dom = m.group(0)
-                return (
-                    session.alias_tag("HOST", dom.lower())
-                    if session is not None
-                    else "<INTERNAL_HOST>"
-                )
-
-            out, n_dom = _RE_INTERNAL_DOMAIN.subn(sub_internal_domain, out)
-            if report is not None and n_dom:
-                report.add("internal_domain", n_dom, safe_loc)
-
-        if builtins.get("ips", True):
-            n_ssh = 0
-
-            def sub_ssh_target(m: re.Match[str]) -> str:
-                nonlocal n_ssh
-                octets = _parse_ipv4_octets(m.group(2))
-                if octets is None or _is_preserved_ipv4(octets):
-                    return m.group(0)
-                port_raw = m.group(3)
-                if port_raw is not None:
-                    port_val = int(port_raw)
-                    if port_val < 1 or port_val > 65535:
-                        return m.group(0)
-                n_ssh += 1
-                return "<ssh_target>"
-
-            out = _RE_SSH_TARGET.sub(sub_ssh_target, out)
-            if report is not None and n_ssh:
-                report.add("ssh_target", n_ssh, safe_loc)
-
-            if session is not None:
-                n_priv = 0
-
-                def sub_priv_ip(m: re.Match[str]) -> str:
-                    nonlocal n_priv
-                    n_priv += 1
-                    return session.alias_tag("IP", m.group(0))
-
-                out = _RE_PRIVATE_IP.sub(sub_priv_ip, out)
-                if report is not None and n_priv:
-                    report.add("internal_ip", n_priv, safe_loc)
-            else:
-                out, n_ip = _RE_PRIVATE_IP.subn("<INTERNAL_IP>", out)
-                if report is not None and n_ip:
-                    report.add("internal_ip", n_ip, safe_loc)
-
-            n_pub_ip = 0
-
-            def sub_public_ip(m: re.Match[str]) -> str:
-                nonlocal n_pub_ip
-                octets = _parse_ipv4_octets(m.group(1))
-                if octets is None or _is_preserved_ipv4(octets) or _is_private_ipv4(octets):
-                    return m.group(0)
-                n_pub_ip += 1
-                return session.alias_tag("IP", m.group(1)) if session is not None else "<PUBLIC_IP>"
-
-            out = _RE_PUBLIC_IPV4.sub(sub_public_ip, out)
-            if report is not None and n_pub_ip:
-                report.add("public_ipv4", n_pub_ip, safe_loc)
-
-        if builtins.get("emails", True):
-            n_email = 0
-
-            def sub_email(m: re.Match[str]) -> str:
-                nonlocal n_email
-                n_email += 1
-                return (
-                    session.alias_tag("EMAIL", m.group(0).lower())
-                    if session is not None
-                    else "<EMAIL>"
-                )
-
-            out = _RE_EMAIL.sub(sub_email, out)
-            if report is not None and n_email:
-                report.add("email", n_email, safe_loc)
-
-    # ---------- L4: 自定义关键词与受限正则（standard 与 strict 均生效） ----------
-    rules = _normalize_custom_rules(custom_patterns, session)
-    for rule in rules:
-        if rule.replacement:
-            out, n_custom = rule.pattern.subn(rule.replacement, out)
-        elif session is not None and rule.is_keyword:
-            n_custom = 0
-
-            def _sub_kw(m: re.Match[str]) -> str:
-                nonlocal n_custom
-                n_custom += 1
-                return session.alias_tag("KW", m.group(0).lower())
-
-            out = rule.pattern.sub(_sub_kw, out)
-        else:
-            out, n_custom = rule.pattern.subn("<REDACTED:custom>", out)
-        if report is not None and n_custom:
-            report.add(rule.kind, n_custom, safe_loc)
-
-    # Overlapping built-in redactions can split a business term such that a
-    # second search no longer sees it. If one disappears without producing a
-    # custom hit, omit the original string rather than leave its suffix.
-    if rules and any(rule.pattern.search(text) and not rule.pattern.search(out) for rule in rules):
-        # The normal replacement above handled visible matches. Conservatively
-        # replace a string only where an original rule overlaps a built-in
-        # secret or a workspace path, which would otherwise leak fragments.
-        spans = [(m.start(), m.end()) for _, p in _COUNT_PATTERNS for m in p.finditer(text)]
-        for ws in session.workspaces if session is not None else []:
-            spans.extend((m.start(), m.end()) for m in re.finditer(re.escape(ws), text))
-        if any(
-            m.start() < end and start < m.end()
-            for rule in rules
-            for m in rule.pattern.finditer(text)
-            for start, end in spans
-        ):
-            return "<REDACTED:overlap>"
-    return out
+    """按档位脱敏一段文本；可选写入 ``report``（统一委托 L0 脱敏引擎）。"""
+    return redact_text_detailed(
+        text,
+        profile=profile,
+        workspace=workspace,
+        home=home,
+        custom_patterns=custom_patterns,
+        report=report,
+        location=location,
+        session=session,
+        secret_values=secret_values,
+    ).text
 
 
 def redact_obj(
@@ -1171,6 +1242,7 @@ def redact_obj(
     report: RedactReport | None = None,
     path: str = "$",
     session: RedactionSession | None = None,
+    _known_secrets: tuple[str, ...] | None = None,
 ) -> Any:
     """递归脱敏 JSON 兼容对象中的字符串与动态字典键。"""
     if profile == "none":
@@ -1178,6 +1250,15 @@ def redact_obj(
             report.unredacted = True
         return value
 
+    if _known_secrets is None:
+        if session is None:
+            session = RedactionSession(
+                profile=profile, workspaces=(workspace,) if workspace else (), home=home
+            )
+        try:
+            _known_secrets = collect_credential_values(value)
+        except RedactionError as exc:
+            raise RedactConfigError(f"脱敏引擎中止（{exc.code}）") from None
     rules = _normalize_custom_rules(custom_patterns, session)
 
     if isinstance(value, str):
@@ -1190,6 +1271,7 @@ def redact_obj(
             report=report,
             location=path,
             session=session,
+            secret_values=_known_secrets,
         )
     if isinstance(value, list):
         return [
@@ -1202,6 +1284,7 @@ def redact_obj(
                 report=report,
                 path=f"{path}[{idx}]",
                 session=session,
+                _known_secrets=_known_secrets,
             )
             for idx, item in enumerate(value)
         ]
@@ -1218,20 +1301,46 @@ def redact_obj(
                     report=report,
                     location=f"{path}.<key>",
                     session=session,
+                    secret_values=_known_secrets,
                 )
             else:
                 red_key = key
             child_path = f"{path}.{key}"
-            red_val = redact_obj(
-                item,
-                profile=profile,
-                workspace=workspace,
-                home=home,
-                custom_patterns=rules,
-                report=report,
-                path=child_path,
-                session=session,
-            )
+            if isinstance(key, str) and is_sensitive_field(key) and item not in (None, ""):
+                # Structured credential names carry context the bare value lacks.
+                # Mask the whole value, including lists/objects and numbers.
+                red_val = "<REDACTED:secret>"
+                if report is not None:
+                    report.add("secret", 1, _sanitize_location_standalone(child_path, session))
+            elif (
+                isinstance(key, str)
+                and key in {"project_title", "project_name"}
+                and isinstance(item, str)
+            ):
+                red_val = redact_text_detailed(
+                    item,
+                    profile=profile,
+                    workspace=workspace,
+                    home=home,
+                    custom_patterns=rules,
+                    report=report,
+                    location=child_path,
+                    session=session,
+                    structured_field_kind="PROJECT",
+                    secret_values=_known_secrets,
+                ).text
+            else:
+                red_val = redact_obj(
+                    item,
+                    profile=profile,
+                    workspace=workspace,
+                    home=home,
+                    custom_patterns=rules,
+                    report=report,
+                    path=child_path,
+                    session=session,
+                    _known_secrets=_known_secrets,
+                )
             if red_key in result and isinstance(red_key, str):
                 suffix = 2
                 while f"{red_key}__dup{suffix}" in result:

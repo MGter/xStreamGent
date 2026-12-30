@@ -74,6 +74,7 @@ from xsgent.config import (
     AuxModelsConfig,
     ConfigError,
     OrchestrationConfig,
+    PrivacyProxySettings,
     ProviderConfig,
     Settings,
     WebSearchConfig,
@@ -92,6 +93,7 @@ from xsgent.config import (
     normalize_web_search_base,
     parse_model_context_profiles,
     parse_orchestration,
+    parse_privacy_proxy,
     project_web_search_sources_store,
     read_web_search_toml,
     resolve_web_search_config,
@@ -188,6 +190,7 @@ class SettingsSaveRequest:
     policy_modes: Mapping[str, Any] | None = None
     model_context_profiles: Any = _SENTINEL
     orchestration_preset: Any = _SENTINEL
+    privacy_proxy: Any = _SENTINEL
     env: Mapping[str, str] | None = None
     config_file_path: Path | None = None
     expected_revision: str | None = None
@@ -1055,6 +1058,22 @@ def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], Setting
             choices["orchestration"] = raw_orch
         else:
             raise ValueError("orchestration_preset 配置非法")
+
+    if request.privacy_proxy is not _SENTINEL:
+        raw_pp = request.privacy_proxy
+        if isinstance(raw_pp, PrivacyProxySettings):
+            choices["privacy_proxy"] = raw_pp
+        elif isinstance(raw_pp, Mapping):
+            try:
+                merged_pp = {
+                    **current.privacy_proxy.model_dump(mode="json"),
+                    **dict(raw_pp),
+                }
+                choices["privacy_proxy"] = parse_privacy_proxy(merged_pp)
+            except ConfigError as exc:
+                raise ValueError(str(exc)) from exc
+        else:
+            raise ValueError("privacy_proxy 配置非法")
 
     if isinstance(request.policy_modes, Mapping):
         valid_policy_keys = (

@@ -695,6 +695,12 @@ class SettingsScreen(ModalScreen[SettingsResult]):
 
     def _compose_chat(self) -> ComposeResult:
         with Horizontal(classes="switch-row"):
+            yield Switch(self.current.privacy_proxy.enabled, id="privacy-proxy")
+            yield Static("模型请求脱敏 · 默认关闭；本地工具按权限还原")
+        with Horizontal(classes="switch-row"):
+            yield Switch(self.current.privacy_proxy.mask_project_titles, id="privacy-project")
+            yield Static("Project 标题脱敏 · 仅开启代理后生效")
+        with Horizontal(classes="switch-row"):
             yield Switch(self.current.suggest_next, id="suggest-next")
             yield Static("下一问建议 · 每次回答后额外请求一次模型，生成可能的后续提问")
         yield Static("每次生成条数（默认 3，1-5 条）")
@@ -896,6 +902,10 @@ class SettingsScreen(ModalScreen[SettingsResult]):
     def _reset_active_tab(self) -> None:
         active = self.query_one(TabbedContent).active
         if active == "tab-chat":
+            self.query_one("#privacy-proxy", Switch).value = self.base.privacy_proxy.enabled
+            self.query_one(
+                "#privacy-project", Switch
+            ).value = self.base.privacy_proxy.mask_project_titles
             self.query_one("#suggest-next", Switch).value = self.base.suggest_next
             with self.query_one("#suggest-count", Select).prevent(Select.Changed):
                 self.query_one("#suggest-count", Select).value = str(
@@ -1004,6 +1014,10 @@ class SettingsScreen(ModalScreen[SettingsResult]):
                     user_name=self.query_one("#user-name", Input).value,
                     agent_name=self.query_one("#agent-name", Input).value,
                     suggest_next=self.query_one("#suggest-next", Switch).value,
+                    privacy_proxy={
+                        "enabled": self.query_one("#privacy-proxy", Switch).value,
+                        "mask_project_titles": self.query_one("#privacy-project", Switch).value,
+                    },
                     suggest_count=self.query_one("#suggest-count", Select).value,
                     animate_status=self.query_one("#animate-status", Switch).value,
                     experts=experts,

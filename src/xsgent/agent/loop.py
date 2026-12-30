@@ -24,7 +24,6 @@ from pydantic import ValidationError  # 校验 subagent 参数
 from xsgent.agent.approval import (  # 审批服务、结果与审批记忆
     ApprovalOutcome,
     approval_rule_for,
-    command_prefix,
     is_allowed,
     write_grant_rule_for,
 )
@@ -2324,7 +2323,23 @@ class Agent:
         expiry_event = asyncio.Event()
 
         DEFAULT_FREEZE_REGISTRY.link_child(parent_session.id, prepared.child.id)
-        child_task = asyncio.create_task(prepared.child_agent.run(prepared.child, prepared.prompt))
+
+        from xsgent.privacy_proxy import ACTIVE_PRIVACY_CONTEXT
+
+        privacy = ACTIVE_PRIVACY_CONTEXT.get()
+        if privacy is not None and privacy.policy.enabled:
+
+            async def run_child() -> str:
+                from xsgent.agent.privacy_context import isolate_inherited_privacy
+
+                with isolate_inherited_privacy(prepared.child, root=prepared.child.cwd):
+                    return await prepared.child_agent.run(prepared.child, prepared.prompt)
+
+            child_task = asyncio.create_task(run_child())
+        else:
+            child_task = asyncio.create_task(
+                prepared.child_agent.run(prepared.child, prepared.prompt)
+            )
         helper_tasks = start_branch_monitors(
             self,
             parent_session,
@@ -2888,7 +2903,15 @@ class Agent:
         prompt = question
         self._last_status = None
         self._last_activity = None
-        hooks = None if session.permission.strict_isolation else self._features.hooks
+        from xsgent.privacy_proxy import ACTIVE_PRIVACY_CONTEXT
+
+        privacy = ACTIVE_PRIVACY_CONTEXT.get()
+        hooks = (
+            None
+            if session.permission.strict_isolation
+            or (privacy is not None and privacy.policy.enabled)
+            else self._features.hooks
+        )
         if hooks is not None:
             decision = await hooks.user_prompt(session.id, question)
             hook_ms = self._record_hook_records(session, decision.records)
@@ -4752,7 +4775,15 @@ class Agent:
         started = time.monotonic()
         _log.info("工具开始 session=%s %s 参数%d字节", session.id, call.name, len(call.arguments))
         _log.debug("工具参数 %s：%s", call.name, call.arguments)
-        hooks = None if session.permission.strict_isolation else self._features.hooks
+        from xsgent.privacy_proxy import ACTIVE_PRIVACY_CONTEXT
+
+        privacy = ACTIVE_PRIVACY_CONTEXT.get()
+        hooks = (
+            None
+            if session.permission.strict_isolation
+            or (privacy is not None and privacy.policy.enabled)
+            else self._features.hooks
+        )
         meta = ToolExecMeta()
         meta.discovery = discovery
         tool = self._registry.get(call.name)
@@ -4761,6 +4792,89 @@ class Agent:
         pre_hook_ms = 0
         post_hook_ms = 0
         activity_key = self._activity_bucket(call)
+        from xsgent.agent.tools import (
+            REQUIRED_PRIVATE_NETWORK_ISOLATION,
+            validate_run_command_payload,
+        )
+
+        privacy_ctx = ACTIVE_PRIVACY_CONTEXT.get()
+        prepared = None
+        preparation_error: str | None = None
+        if call.name == "run_command":
+            try:
+                validate_run_command_payload(call.arguments)
+            except ValueError:
+                preparation_error = "run_command 参数不合法：command 与 argv 必须恰好提供一个。"
+        if preparation_error is None and privacy_ctx is not None and privacy_ctx.policy.enabled:
+            from xsgent.agent.privacy_execution import PrivacyExecution, PrivacyExecutionError
+
+            try:
+                binding = privacy_ctx.binding_for(call.id)
+                # The current backend must prove network denial. Compatibility modes
+                # merely expressing network_mode=deny do NOT provide isolation.
+                permission = session.permission
+                provider = self._registry.provider
+                backend = provider.describe() if provider is not None else None
+                caps = backend.capabilities if backend is not None else None
+                isolated = bool(
+                    permission.strict_isolation
+                    and permission.network_mode == "deny"
+                    and permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+                    and caps is not None
+                    and caps.network == "verified"
+                    and self._registry.remote is None
+                )
+                prepared = PrivacyExecution.prepare(
+                    call,
+                    policy=privacy_ctx.policy,
+                    scope=binding.scope if binding is not None else privacy_ctx.scope,
+                    issued_aliases=binding.issued_aliases if binding is not None else frozenset(),
+                    expected_generation=binding.generation if binding is not None else None,
+                    network_isolated=isolated,
+                    workspace_root=self._registry.root,
+                    local_target=self._registry.remote is None
+                    and tool is not None
+                    and tool.source == "builtin",
+                )
+                call = prepared.restored_call
+                if call.name == "run_command":
+                    validate_run_command_payload(call.arguments)
+            except PrivacyExecutionError as exc:
+                preparation_error = f"[{exc.code}] {exc}"
+            except ValueError:
+                preparation_error = "[PRIVACY_INVALID_ARGS] 还原后参数不合法。"
+        if preparation_error is not None:
+            meta.status = ToolStatus.BLOCKED
+            meta.reason_code = ReasonCode.INVALID_ARGS
+            meta.pre_mutation_failure = True
+            if privacy_ctx is not None and privacy_ctx.event_sink is not None:
+                privacy_ctx.event_sink(
+                    {
+                        "type": "privacy/tool_blocked",
+                        "call_id": call.id,
+                        "tool_name": call.name,
+                        "reason_code": "PRIVACY_INVALID_ARGS",
+                    }
+                )
+            result = "错误：" + preparation_error
+            outcome = finalize_tool_result(call.name, result, meta)
+            self._emit_tool_telemetry(
+                session,
+                call,
+                meta,
+                result,
+                activity_key=activity_key,
+                batch_id=batch_id,
+                batch_size=batch_size,
+                repeat_count=repeat_count,
+                duration_ms=ms_since(started),
+                exec_ms=0,
+                pre_hook_ms=0,
+                post_hook_ms=0,
+                tool_result=outcome,
+            )
+            stats_for(session).record_tool(call.name, result, 0.0, status=outcome.status)
+            return outcome, 0
         try:
             if hooks is not None:
                 h_start = time.monotonic()
@@ -4792,7 +4906,22 @@ class Agent:
                         tool_result=outcome,
                     )
                     return outcome, 0
-            result = await self._execute_tool_inner(call, session, meta=meta)
+            if prepared is not None and prepared.requires_network_isolation:
+                isolation_token = REQUIRED_PRIVATE_NETWORK_ISOLATION.set(True)
+                try:
+                    result = await self._execute_tool_inner(call, session, meta=meta)
+                finally:
+                    REQUIRED_PRIVATE_NETWORK_ISOLATION.reset(isolation_token)
+            else:
+                result = await self._execute_tool_inner(call, session, meta=meta)
+            if (
+                prepared is not None
+                and prepared.safe_event is not None
+                and privacy_ctx is not None
+                and privacy_ctx.event_sink is not None
+                and meta.status not in (ToolStatus.BLOCKED, ToolStatus.DENIED, ToolStatus.CANCELLED)
+            ):
+                privacy_ctx.event_sink(prepared.safe_event)
             if hooks is not None:
                 h_start = time.monotonic()
                 try:
@@ -5056,16 +5185,9 @@ class Agent:
     def _permission_command_prefix(self, call: ToolCall) -> str | None:
         """提取权限规则匹配用的命令前缀（run_command 子命令 / ssh_exec 目标主机）。"""
         if call.name == "run_command":
-            try:
-                payload = json.loads(call.arguments or "{}")
-            except (json.JSONDecodeError, TypeError):
-                return None
-            if not isinstance(payload, dict):
-                return None
-            command = payload.get("command")
-            if not isinstance(command, str):
-                return None
-            return command_prefix(command) or None
+            from xsgent.agent.approval import command_call_prefix
+
+            return command_call_prefix(call.arguments) or None
         if call.name == "ssh_exec":
             rule = approval_rule_for(call.name, call.arguments, None)
             if rule is not None and rule.startswith("ssh_exec:"):
@@ -5431,6 +5553,11 @@ class Agent:
                 },
             )
 
+        if session.permission != permission:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.PERMISSION_RULE_DENY
+            return "错误：审批期间权限已变化，执行未开始，请重新确认。"
         executor = self._registry if tool is not None else self._visible_registry
         settle_ctx = _current_tool_settlement(session, call)
         return await self._tool_runtime.execute_tool_call(

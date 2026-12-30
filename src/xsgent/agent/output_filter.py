@@ -116,21 +116,10 @@ _RE_URL_CREDENTIAL = re.compile(r"(?P<head>\b[a-zA-Z][\w+.-]*://[^\s:/@]+:)[^\s@
 
 
 def redact(text: str) -> str:
-    """把常见敏感信息替换为 ``***``。"""
-    if not text:
-        return text
-    text = _RE_AUTH_HEADER.sub(
-        lambda m: f"{m.group('head')}{m.group('scheme') or ''}***",
-        text,
-    )
-    text = _RE_COOKIE_HEADER.sub(lambda m: f"{m.group('head')}***", text)
-    text = _RE_BEARER.sub(lambda m: f"{m.group('head')}***", text)
-    text = _RE_KEY_VALUE.sub(
-        lambda m: f"{m.group('key')}{m.group('sep')}{m.group('quote')}***",
-        text,
-    )
-    text = _RE_AWS_KEY.sub("***", text)
-    return _RE_URL_CREDENTIAL.sub(lambda m: f"{m.group('head')}***", text)
+    """把常见敏感信息替换为 ``***``（复用 L0 统一凭据识别）。"""
+    from xsgent.redact_engine import fast_redact_secrets
+
+    return fast_redact_secrets(text)
 
 
 # ---------------------------------------------------------------------------

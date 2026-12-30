@@ -16,11 +16,13 @@ from __future__ import annotations
 import asyncio  # 断流重试前的退避等待
 import contextlib
 import contextvars
+import hashlib
 import json
 import logging
 import math
 import re
 import time
+import uuid
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -29,6 +31,7 @@ from collections.abc import (
     Sequence,  # 异步迭代器类型，表示可用 async for 遍历, Sequence
 )
 from dataclasses import dataclass, field, replace  # 定义数据结构的小工具
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from xsgent.config import (
@@ -42,6 +45,18 @@ from xsgent.config import (
     resolve_model,
 )
 from xsgent.errors import ErrorKind, classify_error
+from xsgent.privacy_proxy import (
+    ACTIVE_PRIVACY_CONTEXT,
+    CallPrivacyBinding,
+    PrivacyPolicySnapshot,
+    PrivacyProxyError,
+    PrivacyScope,
+    RequestView,
+    StreamRehydrator,
+    aliases_in_wire,
+    guard_protocol_body,
+    transform_outbound_request,
+)
 from xsgent.request_budget import (
     DEFAULT_MAX_ATTEMPTS,
     AttemptTrace,
@@ -508,6 +523,8 @@ class _HttpRetryTracker:
     requests: int = 0
     last_response_mono: float | None = None
     backoff_ms: int = 0
+    on_response: Callable[[bool], None] | None = None
+    responses: int = 0
 
 
 _HTTP_RETRY_TRACKER: contextvars.ContextVar[_HttpRetryTracker | None] = contextvars.ContextVar(
@@ -531,6 +548,9 @@ async def _on_http_response(_response: Any) -> None:
     if tracker is None:
         return
     tracker.last_response_mono = time.monotonic()
+    tracker.responses += 1
+    if tracker.on_response is not None:
+        tracker.on_response(200 <= _response.status_code < 300)
 
 
 # 一轮流式回复可能产出的事件类型
@@ -904,13 +924,105 @@ class LLM:
         # 设计 0030：最近一次逻辑请求的尝试明细、请求 ID 与可注入时钟
         self._last_attempts: list[dict[str, Any]] = []
         self._last_request_id: str = ""
-        self._provider_clients: dict[tuple[str, int], AsyncOpenAI] = {}
+        self._provider_clients: dict[tuple[Any, ...], AsyncOpenAI] = {}
         self._clock: Callable[[], float] = time.monotonic
+        # 设计 0047：运行时 LLM 隐私代理作用域与最近一次请求脱敏视图（默认关闭，零开销）
+        self._privacy_scope: PrivacyScope | None = None
+        self._privacy_policy_override: PrivacyPolicySnapshot | None = None
+        self._privacy_event_sink: Callable[[dict[str, Any]], None] | None = None
+        self._last_privacy_view: RequestView | None = None
 
     @property
     def last_attempts(self) -> list[dict[str, Any]]:
         """最近一次逻辑调用的尝试明细（llm/attempt 事件来源）。"""
         return [dict(row) for row in self._last_attempts]
+
+    @property
+    def last_privacy_view(self) -> RequestView | None:
+        """最近一次开启隐私代理时的出站脱敏视图（零原文）。"""
+        return self._last_privacy_view
+
+    def configure_privacy(
+        self,
+        *,
+        policy: PrivacyPolicySnapshot | None = None,
+        scope: PrivacyScope | None = None,
+        event_sink: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        """为当前 LLM 实例绑定显式隐私代理策略、作用域或安全统计回调。"""
+        if policy is not None:
+            self._privacy_policy_override = policy
+        if scope is not None:
+            self._privacy_scope = scope
+        if event_sink is not None:
+            self._privacy_event_sink = event_sink
+
+    def _resolve_privacy_runtime(
+        self,
+        options: _RequestOptions,
+    ) -> (
+        tuple[
+            PrivacyPolicySnapshot,
+            PrivacyScope,
+            str,
+            Callable[[dict[str, Any]], None] | None,
+        ]
+        | None
+    ):
+        active = ACTIVE_PRIVACY_CONTEXT.get()
+        if active is not None:
+            policy = active.policy
+            scope = active.scope
+            call_site = active.call_site
+            sink = active.event_sink or self._privacy_event_sink
+        elif self._privacy_policy_override is not None:
+            policy = self._privacy_policy_override
+            if self._privacy_scope is None:
+                self._privacy_scope = PrivacyScope()
+            scope = self._privacy_scope
+            call_site = "main_turn"
+            sink = self._privacy_event_sink
+        else:
+            cfg = options.settings.privacy_proxy
+            if not cfg.enabled:
+                return None
+            policy = PrivacyPolicySnapshot(
+                enabled=True,
+                profile=cfg.profile,
+                mask_secrets=True,
+                mask_project_titles=cfg.mask_project_titles,
+                mask_workspaces=cfg.mask_workspaces,
+                mask_paths=cfg.mask_paths,
+                mask_emails=cfg.mask_emails,
+                mask_urls=cfg.mask_urls,
+                mask_hosts=cfg.mask_hosts,
+                mask_ips=cfg.mask_ips,
+                mask_custom_terms=cfg.mask_custom_terms,
+                providers=tuple(cfg.providers),
+                keep_safe_stats=cfg.keep_safe_stats,
+                rehydrate_display_stream=cfg.rehydrate_display_stream,
+            )
+            # Without an explicitly bound session, never reuse a previous implicit scope.
+            scope = PrivacyScope()
+            call_site = "main_turn"
+            sink = self._privacy_event_sink
+
+        if not policy.enabled:
+            if options.settings.privacy_proxy.enabled:
+                raise PrivacyProxyError("Privacy settings and active request policy disagree")
+            return None
+        provider = options.route.provider
+        if not policy.applies_to_provider(provider.id):
+            raise PrivacyProxyError("Privacy-enabled request selected an unprotected provider")
+        credential = _require_provider_key(provider)
+        receiver = scope.partition(
+            provider.id,
+            provider.base_url,
+            credential,
+            provider.api,
+            session_id=active.session_id if active is not None else "",
+        )
+        return policy, receiver, call_site, sink
 
     @property
     def last_request_id(self) -> str:
@@ -992,7 +1104,9 @@ class LLM:
         """最近一次逻辑调用的传输/限流重试原因列表。"""
         return self._last_retry_reasons
 
-    def _api(self, options: _RequestOptions | None = None) -> AsyncOpenAI:
+    def _api(
+        self, options: _RequestOptions | None = None, *, privacy_enabled: bool = False
+    ) -> AsyncOpenAI:
         """按请求路由及 SDK 重试模式复用正确的连接池。"""
         if not self._owns_client and self._client is not None:
             return self._client
@@ -1003,17 +1117,28 @@ class LLM:
         opts = options or self._request_options()
         settings, provider = opts.settings, opts.route.provider
         retries = 0 if opts.sdk_retries_disabled else settings.llm_max_retries
-        key = (provider.id, retries)
+        api_key = _require_provider_key(provider)
+        proxy_url, trust_env = resolve_provider_proxy(settings, provider)
+        key = (
+            provider.id,
+            retries,
+            provider.base_url,
+            hashlib.sha256(api_key.encode()).digest(),
+            proxy_url,
+            trust_env,
+            settings.llm_timeout_seconds,
+            privacy_enabled,
+        )
         client = self._provider_clients.get(key)
         if client is None:
-            api_key = _require_provider_key(provider)
             hooks = {"request": [_on_http_request], "response": [_on_http_response]}
-            proxy_url, trust_env = resolve_provider_proxy(settings, provider)
-            http_client = (
-                DefaultAsyncHttpxClient(proxy=proxy_url, trust_env=trust_env, event_hooks=hooks)
-                if proxy_url
-                else DefaultAsyncHttpxClient(trust_env=trust_env, event_hooks=hooks)
-            )
+            transport_options: dict[str, Any] = {"trust_env": trust_env, "event_hooks": hooks}
+            if privacy_enabled:
+                # Receiver scope is bound to the configured endpoint; do not follow redirects.
+                transport_options["follow_redirects"] = False
+            if proxy_url:
+                transport_options["proxy"] = proxy_url
+            http_client = DefaultAsyncHttpxClient(**transport_options)
             client = AsyncOpenAI(
                 api_key=api_key,
                 base_url=provider.base_url,
@@ -1578,14 +1703,18 @@ class LLM:
                 raise
 
     def _attach_chat_reasoning(
-        self, messages: list[ChatCompletionMessageParam]
+        self,
+        messages: list[ChatCompletionMessageParam],
+        *,
+        store: dict[str, str] | None = None,
     ) -> tuple[list[ChatCompletionMessageParam], bool]:
         """在当前未结束的工具循环内，为带 tool_calls 的助手消息回填 reasoning_content。
 
         仅作用于最后一条普通 user 消息之后的消息（符合 DeepSeek 官方 thinking+tools
         规范：跨新用户回合不需要旧思考链）；若网关曾以 HTTP 400 拒绝则不再注入。
         """
-        if self._chat_reasoning_rejected or not self._chat_reasoning:
+        store = self._chat_reasoning if store is None else store
+        if self._chat_reasoning_rejected or not store:
             return messages, False
         last_user_idx = -1
         for idx, msg in enumerate(messages):
@@ -1608,7 +1737,7 @@ class LLM:
             first_id = tcs[0].get("id") if isinstance(tcs[0], dict) else None
             if not isinstance(first_id, str):
                 continue
-            saved = self._chat_reasoning.get(first_id)
+            saved = store.get(first_id)
             if not saved:
                 continue
             copied = dict(raw_msg)
@@ -1617,14 +1746,21 @@ class LLM:
             injected = True
         return (out, True) if injected else (messages, False)
 
-    def _remember_chat_reasoning(self, tool_calls: list[ToolCall], reasoning: str) -> None:
+    def _remember_chat_reasoning(
+        self,
+        tool_calls: list[ToolCall],
+        reasoning: str,
+        *,
+        store: dict[str, str] | None = None,
+    ) -> None:
         """记住带工具调用轮次的思考内容（上限 128 条，仅内存）。"""
         if self._chat_reasoning_rejected or not tool_calls or not reasoning:
             return
-        self._chat_reasoning[tool_calls[0].id] = reasoning
-        while len(self._chat_reasoning) > 128:
-            oldest = next(iter(self._chat_reasoning))
-            del self._chat_reasoning[oldest]
+        store = self._chat_reasoning if store is None else store
+        store[tool_calls[0].id] = reasoning
+        while len(store) > 128:
+            oldest = next(iter(store))
+            del store[oldest]
 
     async def _stream_once(
         self,
@@ -1639,6 +1775,179 @@ class LLM:
         attempt_tracker: _HttpRetryTracker | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         """发一次流式请求并产出事件；读流时出错抛 _StreamInterrupted。"""
+        self._last_privacy_view = None
+        try:
+            privacy_runtime = self._resolve_privacy_runtime(options)
+        except PrivacyProxyError as exc:
+            raise LLMError(str(exc), kind=exc.code, retryable=False, recoverable=False) from None
+        if privacy_runtime is None:
+            async with contextlib.aclosing(
+                self._stream_once_wire(
+                    messages,
+                    tools,
+                    response_format,
+                    retry_stats=retry_stats,
+                    retry_reasons=retry_reasons,
+                    strict_tool_json=strict_tool_json,
+                    options=options,
+                    attempt_tracker=attempt_tracker,
+                )
+            ) as stream:
+                async for event in stream:
+                    yield event
+            return
+
+        policy, scope, call_site, sink = privacy_runtime
+        provider_name = options.route.provider.id
+        active = ACTIVE_PRIVACY_CONTEXT.get()
+        session_id = active.session_id if active is not None else ""
+        sdk_path = options.route.provider.api == DEFAULT_API_KIND or not self._owns_client
+        injected_reasoning = False
+        if sdk_path:
+            # The privacy transform must see vendor-bound remembered reasoning as well.
+            messages, injected_reasoning = self._attach_chat_reasoning(
+                messages, store=scope.chat_reasoning
+            )
+        try:
+            view = await asyncio.to_thread(
+                transform_outbound_request,
+                messages,
+                tools,
+                policy=policy,
+                scope=scope,
+                request_id=self._last_request_id or None,
+                call_site=call_site,
+                provider=provider_name,
+                protocol=options.route.provider.api,
+                response_format=response_format,
+                session_id=session_id,
+            )
+        except (PrivacyProxyError, RecursionError, UnicodeError, TypeError, ValueError) as exc:
+            code = getattr(exc, "code", "PRIVACY_OUTBOUND_BLOCKED")
+            if sink is not None and policy.keep_safe_stats:
+                sink(
+                    {
+                        "type": "privacy/request_blocked",
+                        "session_id": session_id,
+                        "request_id": self._last_request_id,
+                        "attempt_id": uuid.uuid4().hex,
+                        "outcome": "blocked",
+                        "reason_code": code,
+                    }
+                )
+            raise LLMError(
+                "Privacy request blocked", kind=code, retryable=False, recoverable=False
+            ) from None
+
+        self._last_privacy_view = view
+        if sink is not None and policy.keep_safe_stats:
+            for ev in view.safe_events:
+                sink(ev)
+
+        sent_attempts = 0
+
+        accepted_aliases: set[str] = set()
+
+        def on_sent(body: dict[str, Any], accepted: bool) -> None:
+            nonlocal sent_attempts
+            if accepted:
+                accepted_aliases.clear()
+                accepted_aliases.update(aliases_in_wire(body, view.issued_aliases))
+                scope.confirm_issued(accepted_aliases, view.scope_generation)
+            checked = view.safe_events[0]
+            if sent_attempts:
+                checked = {**checked, "attempt_id": uuid.uuid4().hex}
+                if sink is not None and policy.keep_safe_stats:
+                    sink(checked)
+            sent_attempts += 1
+            if sink is not None and policy.keep_safe_stats:
+                sink(
+                    {
+                        **checked,
+                        "type": "privacy/request_sent",
+                        "outcome": "masked",
+                        "timestamp": time.time(),
+                    }
+                )
+
+        text_rehydrator = (
+            StreamRehydrator(
+                scope, expected_generation=view.scope_generation, issued_aliases=accepted_aliases
+            )
+            if policy.rehydrate_display_stream
+            else None
+        )
+        reason_rehydrator = (
+            StreamRehydrator(
+                scope, expected_generation=view.scope_generation, issued_aliases=accepted_aliases
+            )
+            if policy.rehydrate_display_stream
+            else None
+        )
+        async with contextlib.aclosing(
+            self._stream_once_wire(
+                view.redacted_messages,  # type: ignore[arg-type]
+                view.redacted_tools,  # type: ignore[arg-type]
+                view.redacted_response_format,
+                retry_stats=retry_stats,
+                retry_reasons=retry_reasons,
+                strict_tool_json=strict_tool_json,
+                options=options,
+                attempt_tracker=attempt_tracker,
+                privacy_scope=scope,
+                privacy_reasoning_injected=injected_reasoning,
+                on_sent=on_sent,
+                privacy_policy=policy,
+            )
+        ) as stream:
+            async for event in stream:
+                if text_rehydrator is not None and isinstance(event, TextDelta):
+                    out_txt = text_rehydrator.feed(event.text)
+                    if out_txt:
+                        yield TextDelta(out_txt)
+                    continue
+                if reason_rehydrator is not None and isinstance(event, ReasoningDelta):
+                    out_rsn = reason_rehydrator.feed(event.text)
+                    if out_rsn:
+                        yield ReasoningDelta(out_rsn)
+                    continue
+                if isinstance(event, TurnComplete):
+                    if active is not None and sent_attempts:
+                        active.bind_calls(
+                            [call.id for call in event.turn.tool_calls],
+                            CallPrivacyBinding(
+                                scope, view.scope_generation, frozenset(accepted_aliases)
+                            ),
+                        )
+                    if reason_rehydrator is not None:
+                        rem_r = reason_rehydrator.flush()
+                        if rem_r:
+                            yield ReasoningDelta(rem_r)
+                    if text_rehydrator is not None:
+                        rem_t = text_rehydrator.flush()
+                        if rem_t:
+                            yield TextDelta(rem_t)
+                    yield event
+                    continue
+                yield event
+
+    async def _stream_once_wire(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        tools: list[ChatCompletionToolParam] | None,
+        response_format: dict[str, Any] | None = None,
+        *,
+        retry_stats: dict[str, int] | None = None,
+        retry_reasons: list[str] | None = None,
+        strict_tool_json: bool = False,
+        options: _RequestOptions,
+        attempt_tracker: _HttpRetryTracker | None = None,
+        privacy_scope: PrivacyScope | None = None,
+        privacy_reasoning_injected: bool = False,
+        on_sent: Callable[[dict[str, Any], bool], None] | None = None,
+        privacy_policy: PrivacyPolicySnapshot | None = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        """实际协议传输层：已通过隐私代理（或代理关闭）后执行真实发送。"""
         # 注入了假客户端的测试一律走 SDK 路径；真实请求按来源的接口形式分发
         if options.route.provider.api != DEFAULT_API_KIND and self._owns_client:
             async with contextlib.aclosing(
@@ -1650,6 +1959,9 @@ class LLM:
                     retry_reasons=retry_reasons,
                     strict_tool_json=strict_tool_json,
                     options=options,
+                    privacy_scope=privacy_scope,
+                    on_sent=on_sent,
+                    privacy_policy=privacy_policy,
                 )
             ) as stream:
                 async for event in stream:
@@ -1657,9 +1969,21 @@ class LLM:
             return
         from openai import APIStatusError, OpenAIError
 
-        client = self._api(options)
+        client = self._api(options, privacy_enabled=True) if privacy_scope else self._api(options)
         base_messages = _ensure_tool_calls_paired(_preprocess_message_images(messages))
-        wire_messages, injected_reasoning = self._attach_chat_reasoning(base_messages)
+        if privacy_scope is None:
+            wire_messages, injected_reasoning = self._attach_chat_reasoning(base_messages)
+        else:
+            # Already transformed: no raw reasoning can be appended now or on fallback.
+            wire_messages, injected_reasoning = base_messages, privacy_reasoning_injected
+            if injected_reasoning:
+                base_messages = [
+                    cast(
+                        "ChatCompletionMessageParam",
+                        {k: v for k, v in m.items() if k != "reasoning_content"},
+                    )
+                    for m in wire_messages
+                ]
         route_key = (
             options.route.provider.base_url or "",
             options.route.model,
@@ -1702,11 +2026,17 @@ class LLM:
         # 首次 + 最多分别剥离 stream_options / parallel_tool_calls / reasoning_content 各重试一次
         for _ in range(4):
             tracker = _HttpRetryTracker()
+            if on_sent is not None:
+                tracker.on_response = lambda accepted: on_sent(create_kwargs, accepted)
             token = _HTTP_RETRY_TRACKER.set(tracker)
             try:
                 stream = await client.chat.completions.create(**create_kwargs)
+                if on_sent is not None and not tracker.responses:
+                    on_sent(create_kwargs, True)
                 break
             except APIStatusError as exc:
+                if on_sent is not None and not tracker.responses:
+                    on_sent(create_kwargs, False)  # HTTP response proves transmission.
                 err_text = f"{exc.message} {exc.body}".lower()
                 if (
                     exc.status_code == 400
@@ -1718,11 +2048,15 @@ class LLM:
                     # steps may avoid this rejected level; explicit baseline still errors.
                     self._rejected_reasoning_efforts.add(effort)
                     raise LLMError(
-                        _format_error(exc),
+                        (
+                            "Privacy-enabled API request failed"
+                            if privacy_scope is not None
+                            else _format_error(exc)
+                        ),
                         status_code=400,
                         retryable=False,
                         kind="bad_request",
-                    ) from exc
+                    ) from None if privacy_scope is not None else exc
                 if (
                     exc.status_code == 400
                     and sent_stream_options
@@ -1750,7 +2084,11 @@ class LLM:
                 if exc.status_code == 400 and injected_reasoning:
                     _log.warning("网关拒绝回传 reasoning_content（HTTP 400），本会话后续不再回传")
                     self._chat_reasoning_rejected = True
-                    self._chat_reasoning.clear()
+                    (
+                        privacy_scope.chat_reasoning
+                        if privacy_scope is not None
+                        else self._chat_reasoning
+                    ).clear()
                     create_kwargs["messages"] = base_messages
                     injected_reasoning = False
                     if retry_stats is not None:
@@ -1769,12 +2107,16 @@ class LLM:
                         )
                     continue
                 raise LLMError(
-                    _format_error(exc),
+                    (
+                        "Privacy-enabled API request failed"
+                        if privacy_scope is not None
+                        else _format_error(exc)
+                    ),
                     status_code=exc.status_code,
                     retryable=_is_retryable(exc),
                     retry_after=_retry_after_seconds(exc),
                     kind=classify_request_error(exc.status_code, retryable=_is_retryable(exc)).kind,
-                ) from exc
+                ) from None if privacy_scope is not None else exc
             except OpenAIError as exc:  # 建立连接、发请求阶段失败（SDK 已按 max_retries 重试过）
                 # 转成自己的异常类型，CLI 只认 LLMError，不依赖 SDK 细节
                 retryable = _is_retryable(exc)
@@ -1784,11 +2126,15 @@ class LLM:
                     kind="connection" if retryable else None,
                 )
                 raise LLMError(
-                    _format_error(exc),
+                    (
+                        "Privacy-enabled API request failed"
+                        if privacy_scope is not None
+                        else _format_error(exc)
+                    ),
                     status_code=getattr(exc, "status_code", None),
                     retryable=info.retryable,
                     kind=info.kind,
-                ) from exc
+                ) from None if privacy_scope is not None else exc
             finally:
                 _HTTP_RETRY_TRACKER.reset(token)
                 if attempt_tracker is not None:
@@ -1843,7 +2189,14 @@ class LLM:
                         tool_call_started = True
                         yield ToolCallDelta(resolved_idx)
         except OpenAIError as exc:  # 读取流的过程中出错：交给 stream_turn 决定是否重试
-            raise _StreamInterrupted(LLMError(_format_error(exc)), exc) from exc
+            raise _StreamInterrupted(
+                LLMError(
+                    "Privacy-enabled API request failed"
+                    if privacy_scope is not None
+                    else _format_error(exc)
+                ),
+                exc,
+            ) from None if privacy_scope is not None else exc
         finally:  # 无论正常结束、抛出异常还是被取消，都会执行
             await stream.close()  # 关闭 HTTP 流，释放连接
 
@@ -1865,7 +2218,11 @@ class LLM:
                 recoverable=True,
                 partial_text="".join(text_parts),
             )
-        self._remember_chat_reasoning(tool_calls, reasoning_text)
+        self._remember_chat_reasoning(
+            tool_calls,
+            reasoning_text,
+            store=privacy_scope.chat_reasoning if privacy_scope else None,
+        )
         yield TurnComplete(
             AssistantTurn(
                 content="".join(text_parts),
@@ -1887,6 +2244,9 @@ class LLM:
         retry_reasons: list[str] | None = None,
         strict_tool_json: bool = False,
         options: _RequestOptions,
+        privacy_scope: PrivacyScope | None = None,
+        on_sent: Callable[[dict[str, Any], bool], None] | None = None,
+        privacy_policy: PrivacyPolicySnapshot | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         """OpenAI Chat Completions 之外的接口形式：交给协议适配器转换并请求。"""
         from xsgent import protocols
@@ -1923,8 +2283,20 @@ class LLM:
                     cast("list[dict[str, Any]]", messages),
                     cast("list[dict[str, Any]] | None", tools),
                     response_format=response_format,
-                    state=self._protocol_states.setdefault((provider.id, options.route.model), {}),
+                    state=(
+                        privacy_scope.protocol_states.setdefault(options.route.model, {})
+                        if privacy_scope is not None
+                        else self._protocol_states.setdefault(
+                            (provider.id, options.route.model), {}
+                        )
+                    ),
                     retry_stats=retry_stats,
+                    on_sent=on_sent,
+                    guard_body=(
+                        partial(guard_protocol_body, policy=privacy_policy, scope=privacy_scope)
+                        if privacy_policy is not None and privacy_scope is not None
+                        else None
+                    ),
                 ):
                     if strict_tool_json and isinstance(event, TurnComplete):
                         calls = [(c.name, c.arguments) for c in event.turn.tool_calls]
@@ -1942,18 +2314,20 @@ class LLM:
                     if added > 0:
                         retry_reasons.extend(["http_retry"] * added)
                 return
+            except PrivacyProxyError as exc:
+                raise LLMError("Privacy request blocked", kind=exc.code, retryable=False) from None
             except LLMError:
                 raise
             except protocols.ProtocolStreamError as exc:  # 读流途中出错：交给外层决定是否重试
                 raise _StreamInterrupted(
                     LLMError(
-                        str(exc),
+                        "Privacy-enabled API stream interrupted" if privacy_scope else str(exc),
                         status_code=exc.status_code,
                         retryable=True,
                         kind="stream_drop",
                     ),
                     exc,
-                ) from exc
+                ) from None if privacy_scope is not None else exc
             except protocols.ProtocolError as exc:  # 请求阶段失败（适配器已按次数重试过）
                 if retry_stats is not None and retry_reasons is not None:
                     added = retry_stats.get("retry_count", 0) - before_count
@@ -1966,7 +2340,7 @@ class LLM:
                             "输出上限被拒，调低 max_output_tokens (%s -> %d) 后重试：%s",
                             max_output_tokens,
                             lower,
-                            exc,
+                            "<redacted>" if privacy_scope else exc,
                         )
                         max_output_tokens = lower
                         if retry_stats is not None:
@@ -1980,11 +2354,11 @@ class LLM:
                     retry_after=_retry_after_seconds(exc),
                 )
                 raise LLMError(
-                    str(exc),
+                    "Privacy-enabled API request failed" if privacy_scope else str(exc),
                     status_code=exc.status_code,
                     retryable=info.retryable,
                     kind=info.kind,
-                ) from exc
+                ) from None if privacy_scope is not None else exc
 
     async def aclose(self) -> None:
         """关闭自己创建的 HTTP 客户端，释放连接。"""

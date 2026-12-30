@@ -28,6 +28,7 @@ from xsgent.config import (
     normalize_suggest_count,
     parse_model_context_profiles,
     parse_orchestration,
+    parse_privacy_proxy,
     xsgent_home,
 )
 from xsgent.remote.active import origin_for
@@ -486,6 +487,8 @@ def save_settings(base: Settings, settings: Settings) -> None:
         }
     if settings.orchestration != base.orchestration:
         changes["orchestration"] = settings.orchestration.model_dump(mode="json", exclude_none=True)
+    if settings.privacy_proxy != base.privacy_proxy:
+        changes["privacy_proxy"] = settings.privacy_proxy.model_dump(mode="json", exclude_none=True)
     _write(xsgent_home() / "tui-settings.json", changes)
 
 
@@ -516,6 +519,7 @@ def load_tui_settings(base: Settings) -> Settings:
         dirs_raw = data.pop("additional_dirs", None)
         profiles_raw = data.pop("model_context_profiles", None)
         orchestration_raw = data.pop("orchestration", None)
+        privacy_proxy_raw = data.pop("privacy_proxy", None)
         flags = {k: data.pop(k) for k in _BOOL_FIELDS if k in data}
         choices = {k: data.pop(k) for k in _CHOICE_FIELDS if k in data}
         ints = {k: data.pop(k) for k in _INT_FIELDS if k in data}
@@ -640,6 +644,8 @@ def load_tui_settings(base: Settings) -> Settings:
             flags["model_context_profiles"] = parse_model_context_profiles(profiles_raw)
         if orchestration_raw is not None:
             flags["orchestration"] = parse_orchestration(orchestration_raw)
+        if privacy_proxy_raw is not None:
+            flags["privacy_proxy"] = parse_privacy_proxy(privacy_proxy_raw)
         if any(not isinstance(flags[k], bool) for k in _BOOL_FIELDS if k in flags) or any(
             v is not None and not isinstance(v, str) for v in data.values()
         ):

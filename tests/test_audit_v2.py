@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -84,9 +85,7 @@ def test_version_and_archetype_classification(tmp_path: Path) -> None:
         classify_task_archetype({"cmd_prefix_calls": {"ssh": 3, "ls": 1}, "cmd_total": 4})
         == "remote_ops"
     )
-    assert (
-        classify_task_archetype({"cmd_prefixes": ["pytest"], "fix_cycles": 1}) == "build_debug"
-    )
+    assert classify_task_archetype({"cmd_prefixes": ["pytest"], "fix_cycles": 1}) == "build_debug"
     assert classify_task_archetype({"edited_files_count": 4}) == "multi_file_refactor"
     assert classify_task_archetype({"edited_files_count": 2}) == "single_file_edit"
     assert (
@@ -757,9 +756,12 @@ def test_multi_cohort_rsi_and_redaction(tmp_path: Path) -> None:
     cleaned = redact_obj(
         payload, profile="strict", workspace="/home/alice/repo", home="/home/alice"
     )
-    assert cleaned["repeat_edited_files"][0]["path"] == "<WORKSPACE>/src/a.py"
-    assert cleaned["sample_files"] == ["<WORKSPACE>/src/b.py"]
-    assert cleaned["conflict_files"] == ["<WORKSPACE>/src/c.py"]
+    path = cleaned["repeat_edited_files"][0]["path"]
+    match = re.fullmatch(r"(\{\{WS_[a-z2-7]{12}\}\})/src/a\.py", path)
+    assert match is not None
+    scope = match.group(1)
+    assert cleaned["sample_files"] == [f"{scope}/src/b.py"]
+    assert cleaned["conflict_files"] == [f"{scope}/src/c.py"]
 
 
 def test_phase3_text_html_markdown_reports_and_zero_external_links(tmp_path: Path) -> None:

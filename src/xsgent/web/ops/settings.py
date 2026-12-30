@@ -464,6 +464,7 @@ def _settings_payload(hub: Any, client: Client, args: dict[str, Any]) -> dict[st
         ),
         "modelContextGlobalWindow": current.max_context_tokens,
         "orchestrationPreset": current.orchestration.mode,
+        "privacyProxy": current.privacy_proxy.model_dump(mode="json"),
         "orchestrationEffectiveMode": effective_orchestration_mode(current),
         "orchestrationImplementedModes": ["direct"],
         "orchestrationCandidateOnly": current.orchestration.mode != "direct",
@@ -631,6 +632,8 @@ async def _settings_save(hub: Any, req: SettingsSaveRequest) -> Any:
         request_kwargs["model_context_profiles"] = args["modelContextProfiles"]
     if "orchestrationPreset" in args and args["orchestrationPreset"] is not None:
         request_kwargs["orchestration_preset"] = args["orchestrationPreset"]
+    if "privacyProxy" in args and args["privacyProxy"] is not None:
+        request_kwargs["privacy_proxy"] = args["privacyProxy"]
     if "worktreePostApplyCmd" in args:
         request_kwargs["worktree_post_apply_cmd"] = text_arg(args, "worktreePostApplyCmd")
     if "policyModes" in args and isinstance(args["policyModes"], dict):

@@ -20,7 +20,7 @@ from pathlib import Path  # 面向对象的文件路径
 from typing import Any, Literal
 from urllib.parse import urlsplit  # 校验 API 地址
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr  # 配置模型、冻结配置、密钥包装
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from xsgent.context_policy import (
     ContextPolicyError,
@@ -561,6 +561,46 @@ def parse_model_context_profiles(raw: object) -> dict[str, ModelContextProfile]:
     return profiles
 
 
+
+class PrivacyProxySettings(BaseModel):
+    """运行时 LLM 隐私脱敏代理配置（设计 0047：默认关闭，绝不因升级自动开启）。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    profile: Literal["standard", "strict"] = "strict"
+    mask_secrets: bool = True
+    mask_project_titles: bool = True
+    mask_workspaces: bool = True
+    mask_paths: bool = True
+    mask_emails: bool = True
+    mask_urls: bool = True
+    mask_hosts: bool = True
+    mask_ips: bool = True
+    mask_custom_terms: bool = True
+    providers: list[str] = Field(default_factory=list)
+    keep_safe_stats: bool = True
+    rehydrate_display_stream: bool = True
+
+    @model_validator(mode="after")
+    def _enforce_l1_secrets(self) -> PrivacyProxySettings:
+        # L1 凭据不可关闭
+        self.mask_secrets = True
+        self.providers = [str(p).strip() for p in self.providers if str(p).strip()]
+        return self
+
+
+def parse_privacy_proxy(raw: object) -> PrivacyProxySettings:
+    """解析 config.toml 中的 ``[privacy_proxy]`` 表；缺省时返回默认关闭配置。"""
+    if raw is None:
+        return PrivacyProxySettings()
+    if not isinstance(raw, dict):
+        raise ConfigError("privacy_proxy 必须为 TOML table")
+    try:
+        return PrivacyProxySettings.model_validate(raw)
+    except ValidationError as exc:
+        raise ConfigError(f"privacy_proxy 配置非法：{exc}") from exc
+
 class Settings(BaseModel):
     """最终交给 LLM 使用的配置；继承 BaseModel 后字段会在创建时自动校验。"""
 
@@ -580,6 +620,7 @@ class Settings(BaseModel):
     context_ratio_profile: ContextRatioProfile | None = None  # None 保持旧提前压缩规则
     model_context_profiles: dict[str, ModelContextProfile] = Field(default_factory=dict)
     orchestration: OrchestrationConfig = Field(default_factory=OrchestrationConfig)
+    privacy_proxy: PrivacyProxySettings = Field(default_factory=PrivacyProxySettings)
     compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS  # 压缩保留原文量（显式配置时使用）
     compact_keep_tokens_explicit: bool = False  # True 表示用户显式指定，否则按模型上下文比例计算
     goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS  # 单个目标最多自动推进轮数
@@ -3185,6 +3226,7 @@ def load_settings(
     context_ratio_profile = _parse_ratio_profile(file_cfg.get("context_ratio_profile"))
     model_context_profiles = parse_model_context_profiles(file_cfg.get("model_context_profiles"))
     orchestration = parse_orchestration(file_cfg.get("orchestration"))
+    privacy_proxy = parse_privacy_proxy(file_cfg.get("privacy_proxy"))
     compact_keep_tokens_explicit = (
         any(env.get(name, "").strip() for name in COMPACT_KEEP_TOKENS_ENV)
         or "compact_keep_tokens" in file_cfg
@@ -3472,6 +3514,7 @@ def load_settings(
         context_ratio_profile=context_ratio_profile,
         model_context_profiles=model_context_profiles,
         orchestration=orchestration,
+        privacy_proxy=privacy_proxy,
         compact_keep_tokens=compact_keep_tokens,
         compact_keep_tokens_explicit=compact_keep_tokens_explicit,
         goal_max_rounds=goal_max_rounds,

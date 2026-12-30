@@ -1406,3 +1406,110 @@ def test_web_e2e_update_click_polls_real_rpc_progress(
             browser.close()
     finally:
         server.stop()
+
+
+def test_web_e2e_privacy_settings_stats_and_audit_preview(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """0047: actual settings CAS, safe WS events, session switch, and audit preview."""
+    import asyncio
+
+    del isolated_home
+    server = LiveWebE2EServer(tmp_path)
+    first = server.store.create(server.root)
+    second = server.store.create(server.root)
+    first.set_title("Privacy first")
+    second.set_title("Privacy second")
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            _, page_errors, _ = _login_and_wait_hello(page, server.base_url, server.token)
+
+            def open_session(session_id: str) -> None:
+                page.evaluate("(sid) => location.hash = sid", session_id)
+                page.wait_for_function(
+                    "(sid) => import('/static/js/api.js').then(m => m.state.meta?.id === sid)",
+                    arg=session_id,
+                )
+
+            def open_privacy_settings() -> Any:
+                page.locator('button[data-hint="settings"]').click()
+                box = page.locator("dialog.settings")
+                box.wait_for(state="visible")
+                box.get_by_role("button", name="隐私与脱敏", exact=True).click()
+                return box
+
+            open_session(first.id)
+            box = open_privacy_settings()
+            enabled = box.get_by_role("checkbox", name="启用模型请求脱敏", exact=False)
+            project = box.get_by_role("checkbox", name="自动脱敏 Project 名称", exact=False)
+            assert not enabled.is_checked()
+            assert project.is_checked()
+            enabled.check()
+            project.uncheck()
+            box.get_by_role("button", name="保存", exact=True).click()
+            box.wait_for(state="hidden", timeout=10000)
+            box = open_privacy_settings()
+            assert box.get_by_role("checkbox", name="启用模型请求脱敏", exact=False).is_checked()
+            assert not box.get_by_role(
+                "checkbox", name="自动脱敏 Project 名称", exact=False
+            ).is_checked()
+            box.get_by_role("button", name="取消", exact=True).click()
+            box.wait_for(state="hidden")
+
+            page.locator('button[title="本会话实时隐私代理计数"]').click(timeout=10_000)
+            panel = page.locator(".privacy-stats-panel")
+            panel.wait_for(state="visible")
+
+            async def publish_events() -> None:
+                # Real renderer projection and per-session WS event dispatch.
+                view = server.hub.views[first.id]
+                event = {
+                    "request_id": "req_first",
+                    "attempt_id": "attempt_first",
+                    "counts": {"project": 2},
+                    "total_hits": 2,
+                    "project_hits": 2,
+                    "processing_ms": 7,
+                    "prompt": "do-not-render-canary",
+                }
+                view.renderer.privacy_event({"type": "privacy/status", "enabled": True})
+                view.renderer.privacy_event({"type": "privacy/request_checked", **event})
+                view.renderer.privacy_event({"type": "privacy/request_sent", **event})
+                view.renderer.privacy_event({"type": "privacy/request_sent", **event})
+
+            assert server._loop is not None
+            asyncio.run_coroutine_threadsafe(publish_events(), server._loop).result(timeout=5)
+            sent = panel.locator(".privacy-kpi-card").filter(has_text="已发送请求")
+            playwright_sync.expect(sent.locator(".privacy-kpi-value")).to_have_text("1")
+            assert "do-not-render-canary" not in panel.inner_text()
+
+            open_session(second.id)
+            page.locator('button[title="本会话实时隐私代理计数"]').click(timeout=10_000)
+            panel.wait_for(state="visible")
+            playwright_sync.expect(
+                panel.locator(".privacy-kpi-card").filter(has_text="已发送请求").locator(".privacy-kpi-value")
+            ).to_have_text("0")
+            # Via actual audit panel, not a detached component or a mocked HTTP route.
+            page.locator(".privacy-panel").press("Escape")
+            page.locator('button[title="会话行为审计与导出"]').click(timeout=10_000)
+            page.get_by_role("button", name="作用域导出").click()
+            dialog = page.get_by_role("dialog", name="作用域审计导出")
+            dialog.get_by_text("脱敏规则试测（本机、虚构示例）", exact=True).click()
+            marker = "testcanarypreviewabcdef"
+            dialog.get_by_label("试测文本", exact=True).fill(
+                f"😀 Authorization: Bearer {marker}\n中文"
+            )
+            dialog.get_by_role("button", name="试测脱敏规则").click()
+            diff = dialog.locator(".redact-preview-root")
+            diff.wait_for(state="visible")
+            assert marker not in diff.inner_text()
+            assert "😀" in diff.inner_text()
+            assert not page_errors
+            context.close()
+            browser.close()
+    finally:
+        server.stop()

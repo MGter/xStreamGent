@@ -161,6 +161,7 @@ const PICKER_ITEMS = [
   { id: "terminal", label: "终端", glyph: "terminal", desc: "本机或 SSH 终端（可开多个）" },
   { id: "agents", label: "子代理", glyph: "agents", desc: "查看子代理状态与内部调用" },
   { id: "metrics", label: "统计", glyph: "metrics", desc: "用量、tok/s 走势与缓存命中" },
+  { id: "privacy", label: "脱敏统计", glyph: "shield", desc: "本会话实时隐私代理计数" },
   { id: "audit", label: "审计", glyph: "chart", desc: "会话行为审计与导出" },
 ];
 

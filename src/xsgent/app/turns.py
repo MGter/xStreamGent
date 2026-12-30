@@ -591,6 +591,17 @@ async def run_agent_turn_unlocked(
     """
     make_llm: LLMFactory = LLM if llm_cls is None else llm_cls
     stdin_interactive = _default_is_interactive if is_interactive is None else is_interactive
+    from xsgent.app.privacy import privacy_policy_for_session
+    from xsgent.privacy_proxy import PrivacyProxyError
+
+    try:
+        privacy_policy = await asyncio.to_thread(
+            privacy_policy_for_session, settings, session, roots=(str(registry.root),)
+        )
+    except PrivacyProxyError as exc:
+        from xsgent.llm import LLMError
+
+        raise LLMError(str(exc), kind=exc.code, retryable=False) from None
     # 会话显式指定了模型就用会话模型，否则用全局默认配置
     model = session.model or settings.model
     # 真正使用内置 LLM 客户端时，在任何耗时准备（MCP 握手、检查点、系统提示词、思考状态）之前
@@ -873,63 +884,73 @@ async def run_agent_turn_unlocked(
             on_schedules_changed=on_schedules_changed,
         ),
     )
-    completed = False
-    answer: str | None = None
-    printer.start_status()  # 开始本轮状态行与计时
-    try:
-        answer = await agent.run(
-            session,
-            question,
-            attachments=attachments,
-            trigger="swarm_preset" if swarm_workers is not None else None,
-            request_id=request_id,
-            **swarm_kwargs(swarm_workers, budget=swarm_budget, context=swarm_context),
-        )
-        completed = True
-    finally:
-        printer.finish(completed=completed)  # 收掉状态行、出错或被取消时也收好行尾
+    from xsgent.agent.privacy_context import bind_session_privacy
+
+    privacy_emit = getattr(printer, "privacy_event", None)
+    if callable(privacy_emit):
+        privacy_emit({"type": "privacy/status", "enabled": privacy_policy.enabled})
+    with bind_session_privacy(
+        session,
+        privacy_policy,
+        event_sink=cast(Callable[[dict[str, Any]], None] | None, privacy_emit),
+    ):
+        completed = False
+        answer: str | None = None
+        printer.start_status()  # 开始本轮状态行与计时
         try:
-            if completed and session.title is None and max_budget_usd is None:
-                title_model = resolve_aux_model(settings, "title", fallback=model)
-                title_llm: Any = None
-                try:
-                    # 标题生成属于轻量辅助调用：默认关闭思考，复用主连接避免额外建连
-                    if title_model != model:
-                        title_llm = make_llm(
-                            turn_settings.model_copy(
-                                update={"model": title_model, "reasoning_effort": "off"}
-                            )
-                        )
-                        title = await ensure_session_title(title_llm, session)
-                    else:
-                        cm: contextlib.AbstractContextManager[None] = (
-                            llm.override_reasoning_effort("off")
-                            if hasattr(llm, "override_reasoning_effort")
-                            and turn_settings.reasoning_effort != "off"
-                            else contextlib.nullcontext()
-                        )
-                        with cm:
-                            title = await ensure_session_title(llm, session)
-                except Exception:
-                    title = None
-                finally:
-                    if title_llm is not None:
-                        await title_llm.aclose()
-                if title:
-                    printer.info(f"会话标题：{title}")
+            answer = await agent.run(
+                session,
+                question,
+                attachments=attachments,
+                trigger="swarm_preset" if swarm_workers is not None else None,
+                request_id=request_id,
+                **swarm_kwargs(swarm_workers, budget=swarm_budget, context=swarm_context),
+            )
+            completed = True
         finally:
+            printer.finish(completed=completed)  # 收掉状态行、出错或被取消时也收好行尾
             try:
-                await agent.aclose(
-                    preserve_branches=session.depth == 0
-                )  # 保留未完成分支，下一回合新 Agent 按模型配置恢复
+                if completed and session.title is None and max_budget_usd is None:
+                    title_model = resolve_aux_model(settings, "title", fallback=model)
+                    title_llm: Any = None
+                    try:
+                        # 标题生成属于轻量辅助调用：默认关闭思考，复用主连接避免额外建连
+                        if title_model != model:
+                            title_llm = make_llm(
+                                turn_settings.model_copy(
+                                    update={"model": title_model, "reasoning_effort": "off"}
+                                )
+                            )
+                            title = await ensure_session_title(title_llm, session)
+                        else:
+                            cm: contextlib.AbstractContextManager[None] = (
+                                llm.override_reasoning_effort("off")
+                                if hasattr(llm, "override_reasoning_effort")
+                                and turn_settings.reasoning_effort != "off"
+                                else contextlib.nullcontext()
+                            )
+                            with cm:
+                                title = await ensure_session_title(llm, session)
+                    except Exception:
+                        title = None
+                    finally:
+                        if title_llm is not None:
+                            await title_llm.aclose()
+                    if title:
+                        printer.info(f"会话标题：{title}")
             finally:
-                if compact_llm is not None:
-                    await compact_llm.aclose()
-                if judge_llm is not None:
-                    await judge_llm.aclose()  # 单独的评估器客户端也要关闭
-                if cleaning_llm is not None:
-                    await cleaning_llm.aclose()
-                await llm.aclose()  # 关闭 HTTP 客户端，释放连接
+                try:
+                    await agent.aclose(
+                        preserve_branches=session.depth == 0
+                    )  # 保留未完成分支，下一回合新 Agent 按模型配置恢复
+                finally:
+                    if compact_llm is not None:
+                        await compact_llm.aclose()
+                    if judge_llm is not None:
+                        await judge_llm.aclose()  # 单独的评估器客户端也要关闭
+                    if cleaning_llm is not None:
+                        await cleaning_llm.aclose()
+                    await llm.aclose()  # 关闭 HTTP 客户端，释放连接
     return answer
 
 
@@ -1051,15 +1072,25 @@ async def compact_session_turn(
     try:
         try:
             try:
-                result = await compact_session(
-                    llm,
+                from xsgent.agent.privacy_context import bind_session_privacy
+                from xsgent.app.privacy import privacy_policy_for_session
+
+                privacy_policy = privacy_policy_for_session(settings, session)
+                with bind_session_privacy(
                     session,
-                    max_context_tokens=effective_budget,
-                    keep_tokens=effective_keep,
-                    trigger="manual",
-                    instruction=instruction or None,
-                    force=True,
-                )
+                    privacy_policy,
+                    call_site="compaction",
+                    event_sink=getattr(renderer, "privacy_event", None),
+                ):
+                    result = await compact_session(
+                        llm,
+                        session,
+                        max_context_tokens=effective_budget,
+                        keep_tokens=effective_keep,
+                        trigger="manual",
+                        instruction=instruction or None,
+                        force=True,
+                    )
             except (CompactionError, ValueError) as exc:
                 renderer.error(f"压缩失败：{exc}")
                 return

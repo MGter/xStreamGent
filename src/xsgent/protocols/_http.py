@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -184,6 +185,7 @@ async def send(
     params: dict[str, str] | None = None,
     body: Any = None,
     retry_stats: dict[str, int] | None = None,
+    on_sent: Callable[[dict[str, Any], bool], None] | None = None,
 ) -> httpx2.Response:
     """发出请求，返回 2xx 响应；正文还没有读，调用方负责 ``aclose()``。
 
@@ -229,6 +231,8 @@ async def send(
         except httpx2.HTTPError as exc:
             raise ProtocolError(f"API 请求失败：{describe_transport_error(exc)}") from exc
         else:
+            if on_sent is not None and isinstance(body, dict):
+                on_sent(body, response.is_success)
             if response.is_success:
                 return response
             try:
@@ -244,10 +248,15 @@ async def send(
         attempt += 1
         if retry_stats is not None:
             retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + 1
-            retry_stats["retry_backoff_ms"] = (
-                retry_stats.get("retry_backoff_ms", 0) + round(delay * 1000)
+            retry_stats["retry_backoff_ms"] = retry_stats.get("retry_backoff_ms", 0) + round(
+                delay * 1000
             )
-        _log.warning("模型接口请求失败，%.1fs 后重试（第 %d 次）：%s", delay, attempt, failure)
+        _log.warning(
+            "模型接口请求失败，%.1fs 后重试（第 %d 次）：%s",
+            delay,
+            attempt,
+            "<redacted>" if on_sent is not None else failure,
+        )
         await _sleep(delay)
 
 

@@ -445,3 +445,22 @@ test("profile edits preserve invalid drafts and deterministically derive legal l
   assert.equal(validateModelContextProfiles({ "default/m": { ratios: { ...ratios, phase_early_pct: 39, ordinary_early_pct: 30 } } }) !== null, true);
   assert.equal(validateModelContextProfiles({ "default/m": { ratios: { ...ratios, ordinary_early_pct: null } } }), null);
 });
+
+test("0047 privacy toggles participate in dirty detection and CAS, omit untouched or unsupported settings", () => {
+  const draft = makeSampleDraft();
+  draft.privacyProxy = { enabled: false, mask_project_titles: true, providers: ["configured-only"], keep_safe_stats: false };
+  const opts = { privacyProxyInitialSerialized: '{"enabled":false,"mask_project_titles":true}' };
+  const initial = buildSettingsSubmission(draft, opts);
+  assert.equal(Object.hasOwn(initial.payload, "privacyProxy"), false);
+  assert.deepEqual(initial.comparable.privacyProxy, { enabled: false, mask_project_titles: true });
+  draft.privacyProxy.enabled = true;
+  draft.privacyProxy.mask_project_titles = false;
+  const next = buildSettingsSubmission(draft, opts);
+  assert.equal(isSettingsDirty(initial.comparable, next.comparable), true);
+  assert.deepEqual(next.payload.privacyProxy, { enabled: true, mask_project_titles: false });
+  const clean = advanceBaselineToSubmitted(next.comparable);
+  assert.equal(reconcileAfterUnknownOutcome(clean, next.comparable), "confirmed");
+  assert.equal(reconcileAfterUnknownOutcome(clean, initial.comparable), "diverged");
+  delete draft.privacyProxy;
+  assert.equal(Object.hasOwn(buildSettingsSubmission(draft, opts).payload, "privacyProxy"), false);
+});

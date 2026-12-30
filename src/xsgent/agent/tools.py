@@ -33,7 +33,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path  # 文件路径
 from typing import TYPE_CHECKING, Any, Literal  # 任意类型, Literal
 
-from pydantic import BaseModel, Field, ValidationError  # 参数校验
+from pydantic import BaseModel, Field, ValidationError, model_validator  # 参数校验
 
 from xsgent.agent.file_state import FileRecord as FileRecord
 from xsgent.agent.file_state import FileStateTracker as FileStateTracker
@@ -94,6 +94,12 @@ MAX_EDIT_DIFF_LINES = 80
 # Swarm 上下文标记：为 True 时明显的长验证命令自动转后台（主干在 loop.py 中设置与 reset）
 SWARM_BACKGROUND: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "xsgent_swarm_background", default=False
+)
+
+# 隐私还原后的任意命令必须在实际启动边界再验证严格断网能力。
+# 仅由可信的 Agent 运行时绑定，不在工具 JSON schema 中暴露。
+REQUIRED_PRIVATE_NETWORK_ISOLATION: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "xsgent_required_private_network_isolation", default=False
 )
 
 
@@ -222,9 +228,16 @@ class MultiEditArgs(_EditTarget):
 
 
 class RunCommandArgs(BaseModel):
-    """在工作目录中执行一条 shell 命令；可选地申请一次性升权。"""
+    """在工作目录中执行一条 shell 命令（或直接传入 argv 跳过 shell 展开）；可选地申请一次性升权。"""
 
-    command: str = Field(description="要执行的 shell 命令")
+    command: str | None = Field(default=None, description="要执行的 shell 命令；与 argv 二选一")
+    argv: list[str] | None = Field(
+        default=None,
+        description=(
+            "直接以参数数组执行（跳过 shell 展开，经沙箱 confine 与 exec 启动）；"
+            "与 command 二选一。"
+        ),
+    )
     timeout_seconds: float | None = Field(
         default=None,
         gt=0,
@@ -262,6 +275,41 @@ class RunCommandArgs(BaseModel):
     justification: str | None = Field(
         default=None,
         description="申请升权的一句话理由，会展示给用户并写入审计日志。",
+    )
+
+    @model_validator(mode="after")
+    def validate_command_source(self) -> RunCommandArgs:
+        # 代理开/关都使用同一契约：审批的参数必须与真正执行的参数唯一对应。
+        if (self.command is None) == (self.argv is None):
+            raise ValueError("run_command 必须且只能提供 command 或 argv 中的一项")
+        if self.argv is not None:
+            if not self.argv or not self.argv[0].strip():
+                raise ValueError("run_command argv 必须是非空参数数组且含程序名")
+            if any("\0" in arg for arg in self.argv):
+                raise ValueError("run_command argv 不允许 NUL 字符")
+        elif self.command is None or not self.command.strip() or "\0" in self.command:
+            raise ValueError("run_command command 必须是非空命令且不含 NUL 字符")
+        return self
+
+    @property
+    def display_command(self) -> str:
+        """仅供显示和输出分类；直接 argv 的权限判断不得依赖此 shell 表示。"""
+        return self.command if self.command is not None else shlex.join(self.argv or [])
+
+
+def validate_run_command_payload(arguments: str) -> RunCommandArgs:
+    """在权限门控与执行器共用同一解析过程；拒绝重复 JSON 键和歧义参数。"""
+
+    def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("run_command 参数含重复 JSON 键")
+            result[key] = value
+        return result
+
+    return RunCommandArgs.model_validate(
+        json.loads(arguments or "{}", object_pairs_hook=unique_pairs)
     )
 
 
@@ -1548,7 +1596,7 @@ def _should_auto_background(args: RunCommandArgs) -> bool:
     return (
         SWARM_BACKGROUND.get()
         and "background" not in args.model_fields_set
-        and _is_long_verify_command(args.command)
+        and _is_long_verify_command(args.display_command)
     )
 
 
@@ -1557,23 +1605,40 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     from xsgent.agent.telemetry import ReasonCode, ToolStatus
 
     policy = context.effective_policy
+    if REQUIRED_PRIVATE_NETWORK_ISOLATION.get():
+        backend = context.provider.describe() if context.provider is not None else None
+        if (
+            not policy.strict_isolation
+            or policy.network_mode != "deny"
+            or policy.mode is SandboxMode.DANGER_FULL_ACCESS
+            or backend is None
+            or backend.capabilities is None
+            or backend.capabilities.network != "verified"
+        ):
+            raise ToolError("PRIVACY_EGRESS_BLOCKED：命令执行时没有已验证的严格断网隔离")
+        try:
+            require_strict_capabilities(policy, backend)
+        except SandboxUnavailable as exc:
+            raise ToolError("PRIVACY_EGRESS_BLOCKED：严格隔离能力不满足") from exc
     meta = context.telemetry
+    display_command = args.display_command
     auto_background = _should_auto_background(args)
     use_background = args.background or auto_background
     # 审计修复 #7：主会话中未显式传超时的长验证命令自动抬升默认超时下限至 180s
     if (
         not use_background
         and "timeout_seconds" not in args.model_fields_set
-        and _is_long_verify_command(args.command)
+        and _is_long_verify_command(display_command)
     ):
         timeout = max(timeout, 180.0)
-    cmd = meta.ensure_cmd(args.command, timeout_seconds=timeout) if meta is not None else None
+    cmd = meta.ensure_cmd(display_command, timeout_seconds=timeout) if meta is not None else None
     if cmd is not None:
         cmd.sandbox_mode = policy.mode.value
         cmd.escalated = args.sandbox_permissions is not None or bool(args.writable_roots)
         cmd.background = use_background
+    direct_argv = list(args.argv) if args.argv is not None else None
     confined: ConfinedArgv | None = None
-    exec_argv: list[str] | None = None
+    exec_argv: list[str] | None = direct_argv
     if policy.mode is not SandboxMode.DANGER_FULL_ACCESS:
         provider = context.provider
         if provider is None:
@@ -1586,7 +1651,8 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
                 + escalation_hint(policy.mode, tool_name="run_command")
             )
         try:
-            confined = provider.confine(shell_argv(args.command), policy)
+            target_argv = direct_argv if direct_argv is not None else shell_argv(display_command)
+            confined = provider.confine(target_argv, policy)
         except SandboxUnavailable as exc:
             if meta is not None:
                 meta.status = ToolStatus.DENIED
@@ -1598,7 +1664,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         exec_argv = confined.argv
 
     try:
-        proc = await _spawn_command(args.command, exec_argv, context)
+        proc = await _spawn_command(display_command, exec_argv, context)
     except OSError as exc:  # 无法启动进程
         if meta is not None:
             meta.status = ToolStatus.FAILED
@@ -1623,7 +1689,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
                 else None
             )
             job = await JOBS.start(
-                args.command,
+                display_command,
                 proc,
                 description=(args.description or "").strip(),
                 on_exit=context.on_bg_job_exit,
@@ -1638,7 +1704,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
             raise ToolError(str(exc)) from exc
         if cmd is not None:
             cmd.job_id = job.id
-        shown = f"{job.description}（{args.command}）" if job.description else args.command
+        shown = f"{job.description}（{display_command}）" if job.description else display_command
         auto_note = f"，长验证命令自动转后台，保留超时 {timeout:g} 秒" if auto_background else ""
         return (
             f"已在后台启动 {job.id}（pid {proc.pid}{auto_note}）：{shown}\n"
@@ -1661,9 +1727,9 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
             meta.status = ToolStatus.TIMEOUT
             meta.reason_code = ReasonCode.COMMAND_TIMEOUT
         hint = ""
-        if "git status" in args.command:
+        if "git status" in display_command:
             hint = "（若为大仓库或锁文件阻塞，可检查 .git/index.lock 或加 --untracked-files=no）"
-        elif _is_long_verify_command(args.command):
+        elif _is_long_verify_command(display_command):
             hint = "（长测试/构建建议传 background=true 或调大 timeout_seconds）"
         settlement = "已终止" if proc.returncode is not None else "终止请求已发出，退出尚未确认"
         raise ToolError(f"命令执行超时（{timeout:g} 秒），{settlement}{hint}") from exc
@@ -1682,7 +1748,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     stdout = _decode(raw_stdout)
     stderr = _decode(raw_stderr)
     combined = _combine_output(stdout, stderr)
-    output = await asyncio.to_thread(_compact_command_output, combined, args.command, context)
+    output = await asyncio.to_thread(_compact_command_output, combined, display_command, context)
     returncode = proc.returncode if proc.returncode is not None else 1
     if cmd is not None:
         cmd.exit_code = returncode
@@ -1711,7 +1777,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     if returncode == 0 and cmd is not None and cmd.is_verify:
         from xsgent.agent.telemetry import detect_masked_verify_failure
 
-        masked_failure = detect_masked_verify_failure(args.command, combined)
+        masked_failure = detect_masked_verify_failure(display_command, combined)
         if masked_failure is not None:
             cmd.masked_failure = masked_failure
             if meta is not None:
@@ -1725,7 +1791,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
             meta.reason_code = ReasonCode.TOOL_EXCEPTION
 
     if returncode == 0 and not truncated and context.files is not None:
-        _sync_readonly_shell_file_read(args.command, context)
+        _sync_readonly_shell_file_read(display_command, context)
 
     if returncode != 0 and meta is not None:
         meta.status = ToolStatus.FAILED
@@ -1736,7 +1802,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         if masked_failure is not None
         else ""
     )
-    poll_note = _polling_shell_hint(args.command) if returncode == 0 else ""
+    poll_note = _polling_shell_hint(display_command) if returncode == 0 else ""
     if output:
         return f"退出码：{returncode}\n{output}{note}{poll_note}"
     return f"退出码：{returncode}（无输出）{note}{poll_note}"
@@ -1986,12 +2052,20 @@ class ToolRegistry:
         if tool.args_model is not None:
             try:
                 # 把模型给的 JSON 字符串解析并校验成对应的 Pydantic 对象
-                args = tool.args_model.model_validate_json(arguments or "{}")
-            except ValidationError as exc:
+                args = (
+                    validate_run_command_payload(arguments)
+                    if name == "run_command" and tool.args_model is RunCommandArgs
+                    else tool.args_model.model_validate_json(arguments or "{}")
+                )
+            except (ValidationError, ValueError) as exc:
                 if telemetry is not None:
                     telemetry.status = ToolStatus.FAILED
                     telemetry.reason_code = ReasonCode.INVALID_ARGS
                     telemetry.pre_mutation_failure = True
+                if name == "run_command":
+                    raise ToolError(
+                        "run_command 参数非法：command 与 argv 必须二选一，且内容有效"
+                    ) from exc
                 raise ToolError(f"工具 {name} 的参数不合法：{exc}") from exc
         else:
             try:
@@ -2223,7 +2297,8 @@ def build_default_registry(
         Tool(
             name="run_command",
             description=(
-                f"执行一条 shell 命令（{shell_label}），返回退出码和输出。"
+                f"执行一条 shell 命令（{shell_label}）或直接传 argv 字面量参数数组"
+                "（不经 shell 展开），两者二选一，返回退出码和输出。"
                 "读/搜/列本地文件优先用 read_file/grep/glob/list_dir；"
                 "连接远端主机执行命令优先用 ssh_exec（内置连接复用）。"
                 + sandbox_desc

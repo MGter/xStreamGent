@@ -174,6 +174,8 @@ def stream_turn(
     state: dict[str, Any] | None = None,
     client: httpx2.AsyncClient | None = None,
     retry_stats: dict[str, int] | None = None,
+    on_sent: Callable[[dict[str, Any], bool], None] | None = None,
+    guard_body: Callable[[dict[str, Any]], None] | None = None,
 ) -> AsyncGenerator[StreamEvent, None]:
     """请求一轮回复，返回异步生成器：增量事件边到边产出，最后是一个 TurnComplete。
 
@@ -193,7 +195,16 @@ def stream_turn(
             raise ValueError("openai-chat 的对话请求由 xsgent.llm 负责，不经过协议适配层")
         raise ValueError(f"不支持的接口类型：{endpoint.api}")
     return _stream(
-        adapter, endpoint, messages, tools, response_format, state, client, retry_stats
+        adapter,
+        endpoint,
+        messages,
+        tools,
+        response_format,
+        state,
+        client,
+        retry_stats,
+        on_sent,
+        guard_body,
     )
 
 
@@ -206,6 +217,8 @@ async def _stream(
     state: dict[str, Any] | None,
     client: httpx2.AsyncClient | None,
     retry_stats: dict[str, int] | None = None,
+    on_sent: Callable[[dict[str, Any], bool], None] | None = None,
+    guard_body: Callable[[dict[str, Any]], None] | None = None,
 ) -> AsyncGenerator[StreamEvent, None]:
     import httpx2
 
@@ -214,22 +227,43 @@ async def _stream(
     url = chat_url(endpoint.api, endpoint.base_url, endpoint.model)
     headers = request_headers(endpoint, json_body=True)
     body = adapter.build_body(endpoint, messages, tools, response_format, state)
+    if guard_body is not None:
+        guard_body(body)
     reader = _Reader(adapter.parser(endpoint, state))
     http = client if client is not None else new_client(endpoint)
     try:
         try:
             response = await send(
-                http, endpoint, "POST", url, headers=headers, body=body, retry_stats=retry_stats
+                http,
+                endpoint,
+                "POST",
+                url,
+                headers=headers,
+                body=body,
+                retry_stats=retry_stats,
+                on_sent=on_sent,
             )
         except ProtocolError as exc:
             if not adapter.recover(state, body, exc):
                 raise
-            _log.warning("模型接口拒绝了请求，调整后重发一次：%s", exc)
+            _log.warning(
+                "模型接口拒绝了请求，调整后重发一次：%s",
+                "<redacted>" if on_sent is not None else exc,
+            )
             if retry_stats is not None:
                 retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + 1
             body = adapter.build_body(endpoint, messages, tools, response_format, state)
+            if guard_body is not None:
+                guard_body(body)
             response = await send(
-                http, endpoint, "POST", url, headers=headers, body=body, retry_stats=retry_stats
+                http,
+                endpoint,
+                "POST",
+                url,
+                headers=headers,
+                body=body,
+                retry_stats=retry_stats,
+                on_sent=on_sent,
             )
         try:
             async with aclosing(response.aiter_bytes()) as chunks:

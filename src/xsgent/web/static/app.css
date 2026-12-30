@@ -6075,3 +6075,28 @@ article.assistant {
 .update-dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .update-dialog-notice { color: var(--dim); }
 .update-dialog-error { color: var(--red); overflow-wrap: anywhere; }
+
+/* 0047 privacy statistics and local redaction trial. */
+.privacy-panel { overflow-y: auto; }
+.privacy-stats-panel { min-width: 0; display: grid; gap: 10px; padding: 12px; }
+.privacy-stats-status { font-weight: 600; overflow-wrap: anywhere; }
+.privacy-stats-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.privacy-kpi-card { display: grid; gap: 5px; border: 1px solid var(--line); border-radius: var(--radius-card); padding: 10px; }
+.privacy-kpi-label { color: var(--dim); font-size: .88em; }
+.privacy-kpi-value { font: 600 1.2em var(--mono); overflow-wrap: anywhere; }
+.privacy-stats-categories { margin: 0; padding-inline-start: 20px; }
+.audit-redact-preview { min-width: 0; }
+.redact-preview-root { min-width: 0; display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 1fr); gap: 8px; }
+.redact-preview-diff { min-width: 0; }
+.redact-preview-headers, .redact-preview-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.redact-preview-col-title { color: var(--dim); font-weight: 600; }
+.redact-preview-pane { min-width: 0; margin: 0; max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; padding: 8px; border: 1px solid var(--line); }
+.redact-preview-cards { min-width: 0; max-height: 352px; display: flex; flex-direction: column; gap: 6px; overflow: auto; }
+.redact-card { display: block; text-align: start; padding: 8px; border: 1px solid var(--line); overflow-wrap: anywhere; }
+.redact-card-header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; }
+.redact-card-mapping { font-family: var(--mono); }
+.redact-span-alias { color: var(--primary); cursor: pointer; }
+.redact-span-irreversible, .redact-badge-secret { color: var(--red); }
+.redact-span.is-highlighted, .redact-card.is-highlighted { outline: 1px solid var(--primary); background: var(--boost); }
+.redact-unchanged-toggle { display: block; max-width: 100%; margin: 2px 0; white-space: normal; }
+@media (max-width: 700px) { .redact-preview-root { grid-template-columns: minmax(0, 1fr); } }

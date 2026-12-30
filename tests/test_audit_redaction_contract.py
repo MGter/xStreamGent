@@ -79,7 +79,7 @@ term = "Project Phoenix Core"
         sess = RedactionSession(profile=prof, config=cfg)  # type: ignore[arg-type]
         out = redact_text(text, profile=prof, session=sess)  # type: ignore[arg-type]
         assert "Project Phoenix" not in out
-        assert "<KW_" in out
+        assert "{{TERM_" in out
         assert " Core" not in out
 
 
@@ -118,11 +118,16 @@ def test_redaction_session_consistent_aliases_and_no_secret_equality_numbering()
         "cli@other-box:9999 /work/repo-b sk-ZZZZYYYYXXXXWWWWVVVV", profile="strict", session=sess
     )
 
-    # Same host & workspace get identical per-bundle aliases
-    assert "HOST_001" in s1 and "HOST_001" in s2
-    assert "HOST_002" in s3
-    assert "<WS_001>" in s1 and "<WS_001>" in s2
-    assert "<WS_002>" in s3
+    # Same host & workspace get identical per-bundle 12-char Base32 HMAC aliases
+    import re as _re
+    h1 = _re.search(r"\{\{HOST_[a-z2-7]{12}\}\}", s1)
+    h2 = _re.search(r"\{\{HOST_[a-z2-7]{12}\}\}", s2)
+    h3 = _re.search(r"\{\{HOST_[a-z2-7]{12}\}\}", s3)
+    w1 = _re.search(r"\{\{WS_[a-z2-7]{12}\}\}", s1)
+    w2 = _re.search(r"\{\{WS_[a-z2-7]{12}\}\}", s2)
+    w3 = _re.search(r"\{\{WS_[a-z2-7]{12}\}\}", s3)
+    assert h1 and h2 and h3 and h1.group(0) == h2.group(0) and h1.group(0) != h3.group(0)
+    assert w1 and w2 and w3 and w1.group(0) == w2.group(0) and w1.group(0) != w3.group(0)
     # Secrets NEVER get sequential numbering
     assert "<REDACTED:api_key_sk>" in s1
     assert "<REDACTED:api_key_sk>" in s3

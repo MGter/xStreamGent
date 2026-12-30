@@ -1278,6 +1278,7 @@ class XsgentApp(App[None]):
             target.following = True
         with contextlib.suppress(NoMatches):  # 退出时定时器可能还在同步外部改动，界面已拆掉
             self.query_one(JumpToLatest).show(visible=False, unseen=0)
+
         def follow_after_refresh() -> None:
             # Textual's scroll_end defaults to another deferred refresh. A
             # queued callback from before the user scrolled up must not drag
@@ -1295,10 +1296,7 @@ class XsgentApp(App[None]):
         self.scroll_to_end(force=True)
 
     def on_transcript_scroll_follow_changed(self, message: TranscriptScroll.FollowChanged) -> None:
-        if (
-            message.scroll is not self._view.scroll
-            or message.following != message.scroll.following
-        ):
+        if message.scroll is not self._view.scroll or message.following != message.scroll.following:
             return
         bar = self.query_one(JumpToLatest)
         if message.following:
@@ -1480,7 +1478,15 @@ class XsgentApp(App[None]):
                     self._settings, view.session
                 ):
                     return
-                items = await suggest.suggest_followups(settings, view.session)
+                from xsgent.agent.privacy_context import bind_session_privacy
+                from xsgent.app.privacy import privacy_policy_for_session
+
+                with bind_session_privacy(
+                    view.session,
+                    privacy_policy_for_session(settings, view.session),
+                    call_site="suggest",
+                ):
+                    items = await suggest.suggest_followups(settings, view.session)
             except Exception:  # 建议只是锦上添花：失败不打扰用户
                 _log.exception("生成下一问建议失败 session=%s", view.session.id)
             finally:

@@ -15,6 +15,8 @@ import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, onMetricsChange, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
 import { bindMobileSwipe } from "./mobile_swipe.js";
+import { renderPrivacyStatsPanel } from "./privacy_panel.js";
+import { createPrivacyStatsState, reducePrivacyEvent } from "./privacy_state.js";
 import { agentsPanel, disposeSubagents, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, scheduleLiveGitRefresh, refreshSchedules, refreshSessions, refreshSubagentTree, revealSession, sessionsPanel, setPinnedSessions, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents, syncNewSessionKeyHint } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, pathBaseName, store, toast, worksInTerminal } from "./util.js";
@@ -23,6 +25,48 @@ import { invalidateWelcomeCache, syncWelcomeGreeting } from "./welcome.js";
 const narrow = matchMedia("(max-width: 900px)");
 const subagents = new Map(); // 会话 id → 子代理行
 const metricsMap = new Map(); // 会话 id → 统计快照
+const privacyBySession = new Map(); // 仅本页面存活期间，不存储原值或历史快照
+const privacyStatsPanel = h("section.panel.privacy-panel", { tabIndex: -1, ariaLabel: "脱敏统计" });
+
+function drawPrivacyStats() {
+  const sid = state.meta?.id || "";
+  const stats = privacyBySession.get(sid) ?? createPrivacyStatsState({ sessionId: sid });
+  renderPrivacyStatsPanel(privacyStatsPanel, {
+    ...stats,
+    configuredEnabled: typeof state.meta?.privacyEnabled === "boolean" ? state.meta.privacyEnabled : stats.configuredEnabled,
+  });
+}
+
+function hydratePrivacySnapshot(sessionId, snapshot) {
+  if (!sessionId || !snapshot || (!Array.isArray(snapshot.privacyEvents)
+      && typeof snapshot.privacyEnabled !== "boolean")) return;
+  let next = privacyBySession.get(sessionId) ?? createPrivacyStatsState({ sessionId });
+  if (Array.isArray(snapshot.privacyEvents)) {
+    for (const event of snapshot.privacyEvents) {
+      if (!event || typeof event !== "object"
+          || (event.session && event.session !== sessionId)) continue;
+      next = reducePrivacyEvent(next, { ...event, session: sessionId });
+    }
+  }
+  if (typeof snapshot.privacyEnabled === "boolean") {
+    next = { ...next, configuredEnabled: snapshot.privacyEnabled };
+  }
+  privacyBySession.set(sessionId, next);
+  if (privacyBySession.size > 128) privacyBySession.delete(privacyBySession.keys().next().value);
+  if (state.meta?.id === sessionId) drawPrivacyStats();
+}
+
+function receivePrivacyEvent(event) {
+  const sessionId = event.session;
+  if (typeof sessionId !== "string" || !sessionId || !chats().some(chat => chat.session === sessionId)) return;
+  const previous = privacyBySession.get(sessionId) ?? createPrivacyStatsState({ sessionId });
+  const next = reducePrivacyEvent(previous, event);
+  if (next === previous) return;
+  privacyBySession.delete(sessionId);
+  privacyBySession.set(sessionId, next);
+  if (privacyBySession.size > 128) privacyBySession.delete(privacyBySession.keys().next().value);
+  if (state.meta?.id === sessionId) drawPrivacyStats();
+}
 const pendingOpens = new Map(); // ChatPane → 正在打开中的目标会话 id（防止飞行期间误入最近任务）
 let activeChat = null;
 let root = null; // 目录面板正在显示的工作区
@@ -69,6 +113,7 @@ const chatHooks = {
   changed(chat, { snapshot, previous, finished, optimistic = false, unchanged = false, listDirty = false }) {
     layout.refreshHead(chat.pane.id);
     if (snapshot) {
+      hydratePrivacySnapshot(chat.session, snapshot);
       if (snapshot.wasUnread && chat.session) inspector.markAwaitingLeave(chat.session);
       if (snapshot.approvals != null) setApprovals(chat.session, snapshot.approvals);
       if (snapshot.asks != null) setAsks(chat.session, snapshot.asks);
@@ -92,6 +137,7 @@ const chatHooks = {
       if (unchanged) {
         // 后台版本校验确认 unchanged：仅轻量同步最新 meta/subagents/metrics，不再重跑整套切换链路
         state.meta = chat.meta;
+        drawPrivacyStats();
         updateSidebarFooter();
         drawTopbar();
         showSubagents(subagents.get(chat.session) ?? [], chat.session);
@@ -203,6 +249,7 @@ const rightTypes = {
   },
   agents: { label: "子代理", single: true, create: sidePanel(agentsPanel, () => showSubagents(subagents.get(state.meta?.id ?? "") ?? [])) },
   metrics: { label: "统计", single: true, create: sidePanel(metricsPanel, () => refreshMetrics(true)) },
+  privacy: { label: "脱敏统计", single: true, create: sidePanel(privacyStatsPanel, drawPrivacyStats) },
   audit: { label: "审计", single: true, create: sidePanel(auditView.el, () => auditView.refresh()) },
 };
 
@@ -217,6 +264,7 @@ const inspector = new Inspector(rightSidebar, {
     if (filesPanel.isConnected && root !== state.meta?.root) loadRoot();
     if (gitPanel.isConnected) refreshGit();
     if (metricsPanel.isConnected) refreshMetrics(true);
+    if (privacyStatsPanel.isConnected) drawPrivacyStats();
     if (auditView.el.isConnected) auditView.refresh();
     if (agentsPanel.isConnected) showSubagents(subagents.get(state.meta?.id ?? "") ?? []);
     else disposeSubagents();
@@ -804,11 +852,13 @@ function applyActive(sessionChanged) {
     drawTopbar();
     showSubagents([]);
     showMetrics(null);
+    drawPrivacyStats();
     inspector.updateCounts();
     return;
   }
   document.title = `${meta.running ? "⟳ " : ""}${meta.title ?? "新会话"} · xSgent`;
   if (!sessionChanged && previous?.id === meta.id) {
+    drawPrivacyStats();
     drawTopbar();
     inspector.updateCounts();
     return;
@@ -831,6 +881,7 @@ function applyActive(sessionChanged) {
   drawTopbar();
   showSubagents(subagents.get(meta.id) ?? [], meta.id);
   showMetrics(metricsMap.get(meta.id) ?? null);
+  drawPrivacyStats();
   inspector.updateCounts();
   if (ui.rightOpen && metricsPanel.isConnected) refreshMetrics(true);
   if (rootChanged) root = null;
@@ -978,6 +1029,10 @@ api.addEventListener("prompt-resync", ({ detail }) => {
 });
 
 api.addEventListener("event", ({ detail }) => {
+  if (typeof detail?.type === "string" && detail.type.startsWith("privacy/")) {
+    receivePrivacyEvent(detail);
+    return;
+  }
   if (Object.hasOwn(global, detail.type)) return global[detail.type](detail);
   const session = detail.from ?? detail.session;
   for (const chat of chats()) if (chat.session === session) chat.handle(detail);

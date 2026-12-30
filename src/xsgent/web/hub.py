@@ -261,9 +261,15 @@ class Hub:
         projection = self.settings.model_dump(
             mode="json",
             include={
-                "model", "reasoning_effort", "max_context_tokens",
-                "max_context_tokens_explicit", "context_ratio_profile",
-                "model_context_profiles", "pricing", "suggest_next",
+                "model",
+                "reasoning_effort",
+                "max_context_tokens",
+                "max_context_tokens_explicit",
+                "context_ratio_profile",
+                "model_context_profiles",
+                "pricing",
+                "suggest_next",
+                "privacy_proxy",
             },
         )
         return hashlib.sha256(
@@ -293,6 +299,7 @@ class Hub:
         if fp is None:
             return
         snap = self._snapshot(view)
+        snap.pop("privacyEvents", None)  # live counters are not part of disk snapshot cache
         sig = self._snapshot_settings_sig()
         self._spawn(
             asyncio.to_thread(
@@ -940,6 +947,7 @@ class Hub:
                 f"{format_count(session.goal_tokens_used)}"
                 + (f"/{format_count(goal.token_budget)}" if goal.token_budget is not None else ""),
             },
+            "privacyEnabled": self.settings.privacy_proxy.enabled,
             "running": view.running,
             "state": view.state,
             "frozen": bool(freeze_snap.get("frozen", False)),
@@ -973,6 +981,8 @@ class Hub:
             "version": view.version,
             "streamRev": view.stream_rev,
             "meta": self._meta(view),
+            "privacyEnabled": self.settings.privacy_proxy.enabled,
+            "privacyEvents": view.renderer.privacy_events(),
             "items": self._items_payload(view),
             "status": view.renderer.status_payload(),
             "approvals": [pending.payload for pending in view.approvals],
@@ -988,6 +998,8 @@ class Hub:
             "version": view.version,
             "streamRev": view.stream_rev,
             "meta": self._meta(view),
+            "privacyEnabled": self.settings.privacy_proxy.enabled,
+            "privacyEvents": view.renderer.privacy_events(),
             "status": view.renderer.status_payload(),
             "approvals": [pending.payload for pending in view.approvals],
             "asks": [pending.payload for pending in view.asks],
@@ -1031,7 +1043,12 @@ class Hub:
         root_str = meta.get("root")
         if not isinstance(root_str, str) or not Path(root_str).is_dir():
             return None
-        snapshot = {**cached, "streamRev": int(cached.get("streamRev") or 0)}
+        snapshot = {
+            **cached,
+            "streamRev": int(cached.get("streamRev") or 0),
+            "privacyEnabled": self.settings.privacy_proxy.enabled,
+            "privacyEvents": [],
+        }
         staged_summary = self._inbox.list_staged_summaries(session_id)
         snapshot["meta"] = {**meta, "staged": staged_summary}
         return snapshot
@@ -1584,20 +1601,27 @@ class Hub:
             return
         structured: list[dict[str, Any]] = []
         try:
-            if suggest.suggest_followups is not suggest._DEFAULT_SUGGEST_FOLLOWUPS:
-                raw_items = await suggest.suggest_followups(self.settings, view.session)
-                structured = [
-                    {
-                        "text": str(item),
-                        "direction": DIRECTION_ORDER[idx % len(DIRECTION_ORDER)],
-                        "label": direction_label(DIRECTION_ORDER[idx % len(DIRECTION_ORDER)]),
-                    }
-                    for idx, item in enumerate(raw_items)
-                    if str(item).strip()
-                ]
-            else:
-                items = await suggest.suggest_followup_items(self.settings, view.session)
-                structured = [item.to_dict() for item in items]
+            from xsgent.agent.privacy_context import bind_session_privacy
+            from xsgent.app.privacy import privacy_policy_for_session
+
+            pp = privacy_policy_for_session(self.settings, view.session)
+            with bind_session_privacy(
+                view.session, pp, call_site="suggest", event_sink=view.renderer.privacy_event
+            ):
+                if suggest.suggest_followups is not suggest._DEFAULT_SUGGEST_FOLLOWUPS:
+                    raw_items = await suggest.suggest_followups(self.settings, view.session)
+                    structured = [
+                        {
+                            "text": str(item),
+                            "direction": DIRECTION_ORDER[idx % len(DIRECTION_ORDER)],
+                            "label": direction_label(DIRECTION_ORDER[idx % len(DIRECTION_ORDER)]),
+                        }
+                        for idx, item in enumerate(raw_items)
+                        if str(item).strip()
+                    ]
+                else:
+                    items = await suggest.suggest_followup_items(self.settings, view.session)
+                    structured = [item.to_dict() for item in items]
         except Exception:  # 建议只是锦上添花
             _log.exception("生成下一问建议失败 session=%s", view.session.id)
         if view.suggest_gen != gen or view.running or not self._suggest_enabled(view):

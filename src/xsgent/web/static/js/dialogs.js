@@ -22,6 +22,7 @@ import {
   canonicalStringify,
   createSourceStoreDraft,
   normalizeSourceStore,
+  normalizePrivacyProxy,
   SOURCE_STORE_KEYS,
   canMountSettingsDialog,
   createSettingsCoordinator,
@@ -1228,6 +1229,10 @@ export async function settingsDialog(options = null) {
     data[key] = draft;
     sourceInitialSerialized[key] = canonicalStringify(normalizeSourceStore(key, draft));
   }
+  if (normalizePrivacyProxy(data.privacyProxy)) {
+    data.privacyProxy = normalizePrivacyProxy(data.privacyProxy);
+  }
+  let privacyProxyInitialSerialized = canonicalStringify(data.privacyProxy);
   let contextProfilesInitialSerialized = canonicalStringify(data.modelContextProfiles);
   let revision = data.settingsRevision;
   let saveOutcomeUnknown = false;
@@ -1724,6 +1729,15 @@ export async function settingsDialog(options = null) {
       flag(data, "suggestNext", "下一问建议：每次回答后额外请求一次模型，生成可能的后续提问（会多消耗少量 Token）"),
       ...suggestCountField(),
       text("additionalDirs", "额外工作区目录（每行一个路径；read-only 可读，workspace-write 可写）", { rows: 4, placeholder: "/path/to/shared-lib" })],
+    ...(normalizePrivacyProxy(data.privacyProxy) ? {
+      隐私与脱敏: () => [
+        h("div.settings-section-title", {}, "模型请求隐私代理"),
+        flag(data.privacyProxy, "enabled", "启用模型请求脱敏（默认关闭）"),
+        flag(data.privacyProxy, "mask_project_titles", "自动脱敏 Project 名称（启用代理后生效，默认开启）"),
+        h("p.dim", {}, "开启后，受支持的模型请求文本在本地脱敏。工具参数仅按受控字段还原，再执行现有权限与沙箱检查。密钥类信息不还原。"),
+        h("p.warning", {}, "脱敏不是匿名化保证。未支持的内容或无法安全还原的命令可能被拦截；审计导出规则与此开关独立。"),
+      ],
+    } : {}),
     身份: () => {
       const current = getAvatars();
       const previewCard = (role, displayName, btnLabel) => {
@@ -1965,6 +1979,7 @@ export async function settingsDialog(options = null) {
     session: capturedSession,
     sourceInitialSerialized,
     contextProfilesInitialSerialized,
+    privacyProxyInitialSerialized,
   });
   let baselineComparable = buildCurrentSubmission().comparable;
   if (options?.reapplyPatch) {
@@ -2057,6 +2072,9 @@ export async function settingsDialog(options = null) {
       if (Object.prototype.hasOwnProperty.call(submission.payload, "modelContextProfiles")) {
         contextProfilesInitialSerialized = canonicalStringify(submission.payload.modelContextProfiles);
       }
+      if (Object.prototype.hasOwnProperty.call(submission.payload, "privacyProxy")) {
+        privacyProxyInitialSerialized = canonicalStringify(submission.payload.privacyProxy);
+      }
       finalizeSourceCommit(submission);
       baselineComparable = advanceBaselineToSubmitted(submittedComparable);
       if (close && !isDirty() && isActiveSettingsDialog(settingsCoord, binding.dialogId)) box.close();
@@ -2082,6 +2100,9 @@ export async function settingsDialog(options = null) {
             revision = reloaded.settingsRevision;
             if (Object.prototype.hasOwnProperty.call(submission.payload, "modelContextProfiles")) {
               contextProfilesInitialSerialized = canonicalStringify(submission.payload.modelContextProfiles);
+            }
+            if (Object.prototype.hasOwnProperty.call(submission.payload, "privacyProxy")) {
+              privacyProxyInitialSerialized = canonicalStringify(submission.payload.privacyProxy);
             }
             finalizeSourceCommit(submission);
             baselineComparable = advanceBaselineToSubmitted(submission.comparable);

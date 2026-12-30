@@ -85,6 +85,7 @@ from xsgent.logs import get_logger  # 运行日志
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     from openai.types.chat import ChatCompletionMessageParam
 
+    from xsgent.privacy_proxy import PrivacyScope
     from xsgent.project_context import InstructionFingerprint
 
 _log = get_logger(__name__)
@@ -210,6 +211,7 @@ class ExternalChange:
 _RUNTIME_ONLY_FIELDS = frozenset(
     {
         "stats",
+        "_privacy_scope",
         "swarm",
         "branch_engine",
         "on_branch_usage",
@@ -482,6 +484,8 @@ class Session:
     notified_permission: tuple[str, ...] | None = field(default=None, repr=False)
     # 效率统计（/stats，见 agent/stats.py）：只在内存，随进程结束
     stats: Any = field(default=None, repr=False, compare=False)
+    # 0047: only in memory; never serialized into session logs.
+    _privacy_scope: PrivacyScope | None = field(default=None, repr=False, compare=False)
     # 最近一次 /swarm 或分支引擎的运行时，供 /swarm board 与 /branch 查看；只在内存
     swarm: Any = field(default=None, repr=False, compare=False)
     branch_engine: Any = field(default=None, repr=False, compare=False)

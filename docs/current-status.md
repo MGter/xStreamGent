@@ -1,6 +1,6 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[bcbccb9](https://github.com/MGter/xStreamGent/commit/bcbccb92e081250db66d84584c323198f7556462)（v0.23.1）。当前代码版本为 v0.27.1（包括自 v0.23.1 以来的功能增量与修复，官方新版本 CI 另行核验）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
+> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[bcbccb9](https://github.com/MGter/xStreamGent/commit/bcbccb92e081250db66d84584c323198f7556462)（v0.23.1）。当前代码版本为 v0.28.0（包括自 v0.23.1 以来的功能增量与修复，官方新版本 CI 另行核验）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
 
 ## 最新验证基准
 
@@ -167,8 +167,15 @@ token 与 comic 迁移、41-D/E/F 导入导出删除、分发与安全事务仍�
 - 当前收尾执行计划：[0042 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，集中列出当前尚未闭环项目、PR 顺序及验收。
 - 运行效率补充计划：[0043 PLAN](designs/0043-runtime-economics-and-audit-correctness-PLAN.md)，计量校准、工具暴露、辅助开销、模型画像/可选编排、256K 默认与按比例压缩已接入配置/请求链，真实 ROI 与编排预设仍待验收，不含真实日志。
 - 审计数据分享安全：[0044 PLAN](designs/0044-scoped-audit-export-and-redaction-PLAN.md)，规范选中会话/时间窗、统计及全文边界、统一脱敏与规则 CAS 已接入；余项见集成审查。
-- 分发专项计划：[0046 PLAN](designs/0046-release-distribution-and-self-update-PLAN.md)，Linux 已连接签名候选下载、稳定启动器监督 Web 子进程、维护准入及双版本切换/回滚；无受信生产公钥/未受管运行时仍只读。正式 Release 与客户机器验证待验收。
+- 分发专项计划：[0046 PLAN](designs/0046-release-distribution-and-self-update-PLAN.md)，Linux 已连接签名候选下载、稳定启动器监督 Web 子进程、维护准入及双版本切换/回滚；无受信生产公钥/未受管运行时仍只读。首个正式签名 Release v0.27.1 已完成公开发布和隔离环境实际 Web 升级/回滚验证；客户机器与后续版本发布独立验收。
 - 历史实施计划：[0038 PLAN](designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)，核心构造与事务收敛、Web 状态和真实 E2E、真实模型证据，关键安全边界持续保持。其他平台 strict 暂缓专项。
 - 历史脉络：[需求台账](requirements.md)、`decisions/`、`research/`、较早设计稿。历史完成状态指该时点的实现，不自动证明当前全部系统组合均通过，也不应照搬已退役的命令。
 
 维护约定：功能与权限改变须同时更新使用手册和本页；新报告使用可复核 SHA、测试范围和能力证据，尚未实现的工作放 PLAN，不混入当前能力说明。不得为了清理历史而改写原审核事实、删除决策背景或擅自指定许可证。
+
+### 0047 隐私代理（v0.28.0）
+
+- 总开关默认关闭，Web/TUI 设置可启用，Project 标题类别独立设置。同标题在同作用域共享短码，不改变实际工作区身份。
+- 模型出站使用规则快照和接收域隔离；执行前仅恢复真实响应已签发的别名。L1 凭据不可逆。结构化参数、协议控制字段及真实 wire 请求均须验证。
+- 普通 run_command 支持 command 与 argv 严格二选一。启用代理后，含别名的静态命令可编译为 argv；未验证断网时只自动恢复经可信本地程序和路径验证的受支持命令，其他调用拒绝。未验证 Windows 复杂 shell、远端和插件目的地不得自动恢复。隐私代理不是通用外发防火墙。
+- 无原文映射公开，工具面板提供近期安全统计；自动 hooks 在启用模式下不运行。非文本未覆盖输入拒绝，真实付费模型评测、原生平台复杂脚本及长期统计仍需独立验收。详见 [0047 设计](designs/0047-unified-redaction-engine-and-llm-privacy-proxy-PLAN.md)。

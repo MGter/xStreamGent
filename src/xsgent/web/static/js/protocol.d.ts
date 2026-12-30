@@ -369,6 +369,7 @@ export interface SettingsSaveRequest {
   searchSources?: unknown;
   modelContextProfiles?: unknown;
   orchestrationPreset?: unknown;
+  privacyProxy?: unknown;
   webNetwork?: unknown;
   expectedRevision?: string | null;
   settingsRevision?: string | null;
@@ -808,6 +809,25 @@ export interface WorktreesEvent {
   [key: string]: unknown;
 }
 
+export interface PrivacyEvent {
+  type: "privacy/status" | "privacy/request_checked" | "privacy/request_sent" | "privacy/request_blocked" | "privacy/tool_restored" | "privacy/tool_blocked" | "privacy/scope_reset";
+  session?: string | null;
+  rev?: number | null;
+  enabled?: boolean | null;
+  request_id?: string | null;
+  attempt_id?: string | null;
+  call_id?: string | null;
+  counts?: Record<string, number>;
+  total_hits?: number | null;
+  secret_hits?: number | null;
+  project_hits?: number | null;
+  restored_count?: number | null;
+  processing_ms?: number | null;
+  scope_generation?: number | null;
+  reason_code?: string | null;
+  [key: string]: unknown;
+}
+
 export interface OpRequestMap {
   "approve": ApproveRequest;
   "ask.respond": AskRespondRequest;
@@ -994,4 +1014,5 @@ export type ServerEvent =
   | ClosedEvent
   | ProgressEvent
   | SchedulesEvent
-  | WorktreesEvent;
+  | WorktreesEvent
+  | PrivacyEvent;
