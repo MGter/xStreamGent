@@ -4829,6 +4829,22 @@ class Agent:
                     and caps.network == "verified"
                     and self._registry.remote is None
                 )
+                is_local_tool = (tool is not None and tool.source == "builtin") or (
+                    tool is None
+                    and call.name
+                    in {
+                        ASK_TOOL_NAME,
+                        TODO_TOOL_NAME,
+                        SLEEP_TOOL_NAME,
+                        SCHEDULE_TOOL_NAME,
+                        *BRANCH_TOOL_NAMES,
+                        "worktree_list",
+                        "worktree_status",
+                        "worktree_diff",
+                        "worktree_apply",
+                        "worktree_rm",
+                    }
+                )
                 prepared = PrivacyExecution.prepare(
                     call,
                     policy=privacy_ctx.policy,
@@ -4837,9 +4853,7 @@ class Agent:
                     expected_generation=binding.generation if binding is not None else None,
                     network_isolated=isolated,
                     workspace_root=self._registry.root,
-                    local_target=self._registry.remote is None
-                    and tool is not None
-                    and tool.source == "builtin",
+                    local_target=self._registry.remote is None and is_local_tool,
                 )
                 call = prepared.restored_call
                 if call.name == "run_command":

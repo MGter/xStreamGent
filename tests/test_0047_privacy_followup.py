@@ -185,3 +185,123 @@ async def test_local_output_schema_scalar_keeps_model_json_valid(
     assert answer is not None and expected and answer == expected[0]
     assert session.messages[-1].get("content") == expected[0]
     assert json.loads(answer).startswith("{{Project_")
+
+
+@pytest.mark.asyncio
+async def test_e2e_turn_todo_write_list_dir_and_read_file_with_custom_term_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """端到端复现：目录名转为 TERM 后，todo_write / list_dir / read_file 畅通且零泄露。"""
+    import re
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("XSGENT_HOME", str(home))
+    (home / "audit_redact.toml").write_text(
+        'schema_version = 2\n'
+        'default_profile = "strict"\n'
+        '[[keywords]]\n'
+        'id = "kw_root"\n'
+        'term = "SecretRootDir"\n'
+        '[[keywords]]\n'
+        'id = "kw_plug"\n'
+        'term = "SecretPlugin"\n',
+        encoding="utf-8",
+    )
+
+    root = tmp_path / "ws"
+    plug_dir = root / "SecretRootDir" / "Plugins" / "SecretPlugin" / "branches" / "v1.0"
+    plug_dir.mkdir(parents=True)
+    (plug_dir / "config.h").write_text("#define CACHE_CLEAN_DEFAULT 1\n", encoding="utf-8")
+
+    session = SessionStore(tmp_path / "sessions").create(root)
+    session.set_title("term-path-e2e")
+    renderer = Renderer()
+    step = 0
+
+    class Completions:
+        async def create(self, **kwargs: Any) -> FakeStream:
+            nonlocal step
+            step += 1
+            wire = json.dumps(kwargs["messages"], ensure_ascii=False)
+            assert "SecretRootDir" not in wire
+            assert "SecretPlugin" not in wire
+            terms = list(dict.fromkeys(re.findall(r"\{\{TERM_[a-z2-7]{12}\}\}", wire)))
+            assert len(terms) >= 2
+            root_alias, plug_alias = terms[0], terms[1]
+            if step == 1:
+                return FakeStream(
+                    [
+                        _chunk(
+                            tool_calls=[
+                                _tool_delta(
+                                    0,
+                                    call_id="c_todo",
+                                    name="todo_write",
+                                    arguments=json.dumps(
+                                        {
+                                            "todos": [
+                                                {
+                                                    "id": "t1",
+                                                    "content": f"Inspect {plug_alias}",
+                                                    "status": "in_progress",
+                                                }
+                                            ]
+                                        }
+                                    ),
+                                ),
+                                _tool_delta(
+                                    1,
+                                    call_id="c_ls",
+                                    name="list_dir",
+                                    arguments=json.dumps(
+                                        {"path": f"{root_alias}/Plugins/{plug_alias}/branches/v1.0"}
+                                    ),
+                                ),
+                                _tool_delta(
+                                    2,
+                                    call_id="c_read",
+                                    name="read_file",
+                                    arguments=json.dumps(
+                                        {
+                                            "path": (
+                                                f"{root_alias}/Plugins/{plug_alias}"
+                                                "/branches/v1.0/config.h"
+                                            )
+                                        }
+                                    ),
+                                ),
+                            ]
+                        )
+                    ]
+                )
+            assert "CACHE_CLEAN_DEFAULT" in wire
+            assert "PRIVACY_" not in wire
+            return FakeStream([_chunk("verified")])
+
+    def make_llm(cfg: Settings) -> LLM:
+        return LLM(
+            cfg, client=cast(Any, SimpleNamespace(chat=SimpleNamespace(completions=Completions())))
+        )
+
+    answer = await run_agent_turn(
+        Settings(
+            api_key=SecretStr("fixture-key"),
+            model="test-model",
+            suggest_next=False,
+            checkpoints=False,
+            privacy_proxy=PrivacyProxySettings(enabled=True),
+        ),
+        "请检查 SecretRootDir/Plugins/SecretPlugin/branches/v1.0/config.h",
+        build_default_registry(root),
+        session,
+        cast(Any, renderer),
+        responders=[],
+        llm_cls=make_llm,
+        is_interactive=lambda: False,
+    )
+    assert answer == "verified"
+    blocked = [row for row in renderer.events if row["type"] == "privacy/tool_blocked"]
+    assert blocked == []
+    assert all("SecretRootDir" not in json.dumps(row) for row in renderer.events)
+    assert all("SecretPlugin" not in json.dumps(row) for row in renderer.events)

@@ -36,10 +36,13 @@ _RE_ALIAS_LIKE = re.compile(
     r"\{{1,2}(?:" + _TYPES + r"|Project)_|(?<!\w)(?:" + _TYPES + r"|Project)_[a-z2-7]{8,}",
     re.I,
 )
-_PATH_KINDS = frozenset({"WS", "PATH", "USER"})
+_ROOT_PATH_KINDS = frozenset({"WS", "PATH", "USER"})
+_PATH_KINDS = frozenset({"WS", "PATH", "USER", "TERM"})
 _DATA_KINDS = frozenset(
     {"WS", "PATH", "USER", "HOST", "IP", "EMAIL", "URL", "SSH", "TERM", "PROJECT"}
 )
+_PASSTHROUGH_LOCAL_TOOLS = frozenset({"todo_write"})
+_TERM_FILENAME_NEIGHBOR = re.compile(r"^[A-Za-z0-9._/\\-]$")
 
 _PATH_FIELDS = frozenset({"path", "paths"})
 _CONTROL_FIELDS = frozenset(
@@ -180,6 +183,125 @@ def _alias_kind(token: str) -> str:
     return token.removeprefix("{{").split("_", 1)[0].upper()
 
 
+def _validate_path_term_value(value: str) -> None:
+    """路径上下文中的 TERM 还原值仅允许单个安全路径段，禁止分隔符、盘符与穿越段。"""
+    if (
+        not value
+        or value in (".", "..")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+        or "/" in value
+        or "\\" in value
+        or ":" in value
+    ):
+        raise PrivacyExecutionError(
+            "路径中的词条别名还原值包含非法路径字符，已阻止执行。",
+            code="PRIVACY_FIELD_UNSUPPORTED",
+        )
+
+
+def _collect_allowed_path_roots(
+    workspace_root: Path | None,
+    policy: PrivacyPolicySnapshot | None,
+) -> tuple[Path, ...]:
+    raw_roots: list[Path] = []
+    if workspace_root is not None:
+        raw_roots.append(workspace_root)
+    if policy is not None:
+        for entry in policy.workspaces:
+            text = str(entry or "").strip()
+            if text:
+                raw_roots.append(Path(text))
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for candidate in raw_roots:
+        try:
+            if candidate.exists():
+                resolved = candidate.resolve(strict=True)
+            elif candidate.is_absolute():
+                resolved = Path(os.path.normpath(str(candidate)))
+            else:
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _validate_restored_path_boundary(
+    restored_path: str,
+    *,
+    workspace_root: Path | None,
+    allowed_roots: tuple[Path, ...],
+) -> None:
+    """对含 TERM 还原的路径强制执行工作区边界与反符号链接逃逸校验。"""
+    if not restored_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in restored_path):
+        raise PrivacyExecutionError(
+            "路径别名包含不可安全展示的控制字符。",
+            code="PRIVACY_FIELD_UNSUPPORTED",
+        )
+    cand = Path(restored_path)
+    if not allowed_roots:
+        if cand.is_absolute() or ".." in cand.parts:
+            raise PrivacyExecutionError(
+                "还原后的路径超出已授权工作区边界，已阻止执行；请使用工作区内的相对路径。",
+                code="PRIVACY_PATH_OUT_OF_BOUNDS",
+            )
+        return
+
+    anchor = allowed_roots[0]
+    if workspace_root is not None:
+        try:
+            anchor = (
+                workspace_root.resolve(strict=True)
+                if workspace_root.exists()
+                else Path(os.path.normpath(str(workspace_root)))
+            )
+        except (OSError, RuntimeError, ValueError):
+            anchor = allowed_roots[0]
+
+    # 相对路径按工作区锚定，含 TERM 还原时一律禁止相对穿越段以防叠加符号链接绕过
+    if ".." in cand.parts:
+        raise PrivacyExecutionError(
+            "还原后的路径包含非法相对穿越段，已阻止执行；请使用工作区内的相对路径。",
+            code="PRIVACY_PATH_OUT_OF_BOUNDS",
+        )
+    raw_abs = cand if cand.is_absolute() else anchor / cand
+    norm_abs = Path(os.path.normpath(str(raw_abs)))
+    if not any(norm_abs.is_relative_to(root) for root in allowed_roots):
+        raise PrivacyExecutionError(
+            "还原后的路径超出已授权工作区边界，已阻止执行；请使用工作区内的相对路径。",
+            code="PRIVACY_PATH_OUT_OF_BOUNDS",
+        )
+
+    # 若候选路径或其任意已有祖先落在真实磁盘上，必须解析其符号链接并核验仍在授权根内
+    existing_roots = tuple(root for root in allowed_roots if root.exists())
+    if existing_roots:
+        probe = norm_abs
+        while True:
+            if probe.exists() or probe.is_symlink():
+                try:
+                    resolved_probe = probe.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    # 悬空符号链接若本身就在根外则拒绝，存在断裂目标也 fail-closed
+                    raise PrivacyExecutionError(
+                        "还原后的路径包含不可解析或越界的符号链接，已阻止执行。",
+                        code="PRIVACY_PATH_OUT_OF_BOUNDS",
+                    ) from None
+                if not any(resolved_probe.is_relative_to(root) for root in existing_roots):
+                    raise PrivacyExecutionError(
+                        "还原后的路径经符号链接指向已授权工作区之外，已阻止执行。",
+                        code="PRIVACY_PATH_OUT_OF_BOUNDS",
+                    )
+                break
+            parent = probe.parent
+            if parent == probe:
+                break
+            probe = parent
+
+
 def _restore_string(
     text: str,
     *,
@@ -188,7 +310,7 @@ def _restore_string(
     issued: AbstractSet[str],
     kinds: AbstractSet[str] = _DATA_KINDS,
     escape: str = "",
-) -> tuple[str, int]:
+) -> tuple[str, int, set[str]]:
     if _RE_L1.search(text):
         raise PrivacyExecutionError(
             "工具参数包含不可逆凭据占位符，已阻止执行。",
@@ -198,10 +320,11 @@ def _restore_string(
     # restored raw value can itself contain ordinary brace characters.
     if _RE_ALIAS_LIKE.search(_RE_ALIAS.sub("", text)):
         raise PrivacyExecutionError(
-            "工具参数包含不完整或无效的脱敏别名。",
+            "工具参数包含不完整或无效的脱敏别名；请仅复用当前对话最新返回中的完整别名，不要手写或截断。",
             code="PRIVACY_ALIAS_UNRESOLVED",
         )
     count = 0
+    restored_kinds: set[str] = set()
 
     def replace(match: re.Match[str]) -> str:
         nonlocal count
@@ -212,30 +335,40 @@ def _restore_string(
                 "Project 标题短码不能作为路径或命令参数。",
                 code="PRIVACY_PROJECT_NOT_PATH",
             )
-        if kind not in kinds or token not in issued:
+        if kind not in kinds:
             raise PrivacyExecutionError(
-                "工具参数包含未签发或不适用于该字段的脱敏别名。",
+                "该字段不支持此类脱敏别名；访问文件请使用 read_file / list_dir / glob / grep "
+                "并传入已签发的路径或词条别名。",
+                code="PRIVACY_ALIAS_UNRESOLVED",
+            )
+        if token not in issued:
+            raise PrivacyExecutionError(
+                "工具参数包含未签发或已过期的脱敏别名；请仅复用当前对话最新返回中的完整别名，不要手写、拼改或截断。",
                 code="PRIVACY_ALIAS_UNRESOLVED",
             )
         value = scope.resolve_alias(token, expected_generation=generation)
         if value is None:
             raise PrivacyExecutionError(
-                "工具参数包含未知或过期脱敏别名。",
+                "工具参数包含未知或过期脱敏别名；请仅复用当前对话最新返回中的完整别名。",
                 code="PRIVACY_ALIAS_UNRESOLVED",
             )
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value) and kinds == _PATH_KINDS:
-            raise PrivacyExecutionError(
-                "路径别名包含不可安全展示的控制字符。",
-                code="PRIVACY_FIELD_UNSUPPORTED",
-            )
+        if kinds == _PATH_KINDS:
+            if kind == "TERM":
+                _validate_path_term_value(value)
+            elif any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+                raise PrivacyExecutionError(
+                    "路径别名包含不可安全展示的控制字符。",
+                    code="PRIVACY_FIELD_UNSUPPORTED",
+                )
         count += 1
+        restored_kinds.add(kind)
         if escape == "regex":
             return _REGEX_META.sub(r"\\\1", value)
         if escape == "glob":
             return glob.escape(value)
         return value
 
-    return _RE_ALIAS.sub(replace, text), count
+    return _RE_ALIAS.sub(replace, text), count, restored_kinds
 
 
 def _program_name(program: str) -> str:
@@ -356,6 +489,7 @@ def _restore_argv(
     issued: AbstractSet[str],
     network_isolated: bool,
     workspace_root: Path | None,
+    allowed_roots: tuple[Path, ...] = (),
 ) -> tuple[list[str], int, bool]:
     if not tokens or not tokens[0].strip() or _has_marker(tokens[0]):
         raise PrivacyExecutionError(
@@ -365,7 +499,8 @@ def _restore_argv(
     prog = _program_name(tokens[0])
     if prog in _SCRIPT_PROGRAMS or prog.endswith((".bat", ".cmd", ".ps1")):
         raise PrivacyExecutionError(
-            "含脱敏别名的命令不能交给脚本解释器或动态命令。",
+            "隐私代理不支持含别名的脚本解释器或动态命令（如 bash/sh/find/awk/sed/eval）；"
+            "读文件、列目录或搜索请直接改用 read_file / list_dir / glob / grep。",
             code="PRIVACY_CMD_UNSUPPORTED",
         )
     # Also recognize versioned Python executable names and short/combined
@@ -388,7 +523,8 @@ def _restore_argv(
             for flag in script_flags
         ):
             raise PrivacyExecutionError(
-                "含脱敏别名的命令不能注入内联脚本。",
+                "隐私代理不支持将脱敏别名注入内联脚本（如 python -c / node -e）；"
+                "读文件或搜索请直接改用 read_file / list_dir / glob / grep。",
                 code="PRIVACY_CMD_UNSUPPORTED",
             )
     restored = [tokens[0]]
@@ -404,28 +540,55 @@ def _restore_argv(
                 code="PRIVACY_CMD_UNSUPPORTED",
             )
         matches = list(_RE_ALIAS.finditer(token))
-        if matches and not _RE_ALIAS.fullmatch(token):
-            path_only = all(_alias_kind(m.group(0)) in _PATH_KINDS for m in matches)
-            if not path_only or any(
-                (m.start() and token[m.start() - 1] not in "/\\")
-                or (m.end() < len(token) and token[m.end()] not in "/\\")
-                for m in matches
-            ):
+        is_mixed_path = bool(matches and not _RE_ALIAS.fullmatch(token))
+        if is_mixed_path:
+            stripped = _RE_ALIAS.sub("", token)
+            if _META.search(stripped) or "=" in stripped:
                 raise PrivacyExecutionError(
                     "仅允许完整数据别名或明确的路径字面量；不恢复脚本片段。",
                     code="PRIVACY_CMD_UNSUPPORTED",
                 )
-        raw, n = _restore_string(
+            for m in matches:
+                kind = _alias_kind(m.group(0))
+                if kind not in _PATH_KINDS:
+                    raise PrivacyExecutionError(
+                        "仅允许完整数据别名或明确的路径字面量；不恢复脚本片段。",
+                        code="PRIVACY_CMD_UNSUPPORTED",
+                    )
+                if kind in _ROOT_PATH_KINDS:
+                    if (m.start() and token[m.start() - 1] not in "/\\") or (
+                        m.end() < len(token) and token[m.end()] not in "/\\"
+                    ):
+                        raise PrivacyExecutionError(
+                            "仅允许完整数据别名或明确的路径字面量；不恢复脚本片段。",
+                            code="PRIVACY_CMD_UNSUPPORTED",
+                        )
+                elif (
+                    m.start() and not _TERM_FILENAME_NEIGHBOR.match(token[m.start() - 1])
+                ) or (
+                    m.end() < len(token) and not _TERM_FILENAME_NEIGHBOR.match(token[m.end()])
+                ):
+                    raise PrivacyExecutionError(
+                        "仅允许完整数据别名或明确的路径字面量；不恢复脚本片段。",
+                        code="PRIVACY_CMD_UNSUPPORTED",
+                    )
+        raw, n, restored_kinds = _restore_string(
             token,
             scope=scope,
             generation=generation,
             issued=issued,
-            kinds=_DATA_KINDS - {"PROJECT"},
+            kinds=_PATH_KINDS if is_mixed_path else (_DATA_KINDS - {"PROJECT"}),
         )
         if n and (raw.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)):
             raise PrivacyExecutionError(
                 "恢复后的参数可能改变选项或显示语义，已阻止执行。",
                 code="PRIVACY_CMD_UNSUPPORTED",
+            )
+        if is_mixed_path and "TERM" in restored_kinds:
+            _validate_restored_path_boundary(
+                raw,
+                workspace_root=workspace_root,
+                allowed_roots=allowed_roots,
             )
         count += n
         restored.append(raw)
@@ -439,7 +602,8 @@ def _restore_argv(
         bounded = _bounded_local_argv(tokens, restored, workspace_root)
         if bounded is None:
             raise PrivacyExecutionError(
-                "此命令无法证明仅在本地处理还原值；请使用本地文件工具或启用已验证严格断网沙箱。",
+                "当前非严格断网模式，含脱敏别名的命令仅允许本地只读程序（ls/cat/wc/grep）；"
+                "文件读写/搜索请直接改用 read_file / list_dir / glob / grep，或开启严格断网沙箱。",
                 code="PRIVACY_EGRESS_BLOCKED",
             )
         return bounded, count, False
@@ -454,6 +618,7 @@ def compile_static_posix_command(
     issued_aliases: AbstractSet[str],
     network_isolated: bool = False,
     workspace_root: Path | None = None,
+    allowed_roots: tuple[Path, ...] = (),
 ) -> tuple[list[str], int, bool]:
     """Recognize only static single-command POSIX literals; never emulate a shell."""
     if (
@@ -462,7 +627,9 @@ def compile_static_posix_command(
         or re.search(r"%[A-Za-z0-9_]+%", command)
     ):
         raise PrivacyExecutionError(
-            "隐私代理无法无歧义解析动态/复合或 Windows shell 命令；请改用 argv。",
+            "隐私代理不支持含别名的复合 shell、重定向或脚本命令；"
+            "读文件/列目录/搜索请直接改用 read_file / list_dir / glob / grep，"
+            "单条简单命令请改用 argv 数组。",
             code="PRIVACY_CMD_UNSUPPORTED",
         )
     if _RE_L1.search(command):
@@ -479,7 +646,7 @@ def compile_static_posix_command(
         ) from exc
     if not tokens or "=" in tokens[0]:
         raise PrivacyExecutionError(
-            "无法静态编译空命令或环境赋值。",
+            "无法静态编译空命令或环境赋值；请改用本地文件工具或 argv 数组。",
             code="PRIVACY_CMD_UNSUPPORTED",
         )
     return _restore_argv(
@@ -489,6 +656,7 @@ def compile_static_posix_command(
         issued=issued_aliases,
         network_isolated=network_isolated,
         workspace_root=workspace_root,
+        allowed_roots=allowed_roots,
     )
 
 
@@ -520,21 +688,24 @@ class PrivacyExecution:
         if not _contains_marker(parsed):
             return unchanged()
 
+        if not local_target or call.name == "ssh_exec":
+            raise PrivacyExecutionError(
+                "未授权将本地脱敏别名恢复并发送至远端；请使用真实目标的显式授权。",
+                code="PRIVACY_EGRESS_BLOCKED",
+            )
+        if call.name in _PASSTHROUGH_LOCAL_TOOLS:
+            return unchanged()
         if scope is None or issued_aliases is None or expected_generation != gen:
             raise PrivacyExecutionError(
                 "当前工具调用缺少有效的请求别名快照。",
                 code="PRIVACY_ALIAS_UNRESOLVED",
             )
         issued = issued_aliases
-        if not local_target or call.name == "ssh_exec":
-            raise PrivacyExecutionError(
-                "未授权将本地脱敏别名恢复并发送至远端；请使用真实目标的显式授权。",
-                code="PRIVACY_EGRESS_BLOCKED",
-            )
         allowed = _FIELDS.get(call.name)
         if allowed is None:
             raise PrivacyExecutionError(
-                "该工具未声明本地隐私恢复策略。",
+                "该本地工具不支持自动还原脱敏别名；请改用支持隐私还原的本地文件工具，"
+                "或避免在该工具参数中依赖敏感原文。",
                 code="PRIVACY_TOOL_UNSUPPORTED",
             )
         for key, value in parsed.items():
@@ -558,6 +729,7 @@ class PrivacyExecution:
         count = 0
         compiled = False
         requires_network = False
+        allowed_roots = _collect_allowed_path_roots(workspace_root, policy)
 
         def restore_value(text: Any, key: str, *, escape: str = "") -> tuple[str, int]:
             if not isinstance(text, str):
@@ -565,7 +737,7 @@ class PrivacyExecution:
                     "恢复字段必须为字符串。",
                     code="PRIVACY_FIELD_UNSUPPORTED",
                 )
-            return _restore_string(
+            val, n, restored_kinds = _restore_string(
                 text,
                 scope=scope,
                 generation=gen,
@@ -573,6 +745,13 @@ class PrivacyExecution:
                 kinds=_PATH_KINDS if key in _PATH_FIELDS else _DATA_KINDS,
                 escape=escape,
             )
+            if key in _PATH_FIELDS and "TERM" in restored_kinds:
+                _validate_restored_path_boundary(
+                    val,
+                    workspace_root=workspace_root,
+                    allowed_roots=allowed_roots,
+                )
+            return val, n
 
         if call.name == "run_command":
             try:
@@ -590,6 +769,7 @@ class PrivacyExecution:
                     issued=issued,
                     network_isolated=network_isolated,
                     workspace_root=workspace_root,
+                    allowed_roots=allowed_roots,
                 )
                 restored["argv"] = argv
                 restored.pop("command", None)
@@ -603,6 +783,7 @@ class PrivacyExecution:
                     issued_aliases=issued,
                     network_isolated=network_isolated,
                     workspace_root=workspace_root,
+                    allowed_roots=allowed_roots,
                 )
                 restored["argv"] = argv
                 restored.pop("command", None)

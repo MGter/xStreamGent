@@ -419,3 +419,324 @@ async def test_command_isolation_rechecked_at_actual_spawn(tmp_path: Path) -> No
         assert not (tmp_path / "unexpected.txt").exists()
     finally:
         REQUIRED_PRIVATE_NETWORK_ISOLATION.reset(token)
+
+
+def _setup_scope_with_custom_terms(
+    ws: Path,
+    terms: tuple[str, ...],
+) -> tuple[PrivacyPolicySnapshot, PrivacyScope, dict[str, str], frozenset[str]]:
+    from xsgent.redact_engine import CustomTermRule
+
+    scope = PrivacyScope(scope_id="term-path-test", key=b"T" * 32)
+    policy = PrivacyPolicySnapshot(
+        enabled=True,
+        workspaces=(str(ws),),
+        custom_terms=tuple(
+            CustomTermRule(term=term, rule_id=f"kw_{i}") for i, term in enumerate(terms, 1)
+        ),
+    )
+    prompt = " ".join(f"item={t}" for t in terms)
+    view = transform_outbound_request(
+        [{"role": "user", "content": prompt}],
+        None,
+        policy=policy,
+        scope=scope,
+    )
+    by_term: dict[str, str] = {}
+    for alias in view.issued_aliases:
+        resolved = scope.resolve_alias(alias, expected_generation=1)
+        if resolved in terms:
+            by_term[resolved] = alias
+    assert set(by_term) == set(terms)
+    return policy, scope, by_term, view.issued_aliases
+
+
+def test_issued_term_aliases_restore_safely_in_file_and_argv_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """已签发单段 TERM 别名可在文件工具路径与规范 argv 路径段中安全还原。"""
+    root = tmp_path / "workspace"
+    target_dir = root / "AlphaRoot" / "Plugins" / "BetaMod" / "GammaPlug" / "branches" / "v1.0"
+    target_dir.mkdir(parents=True)
+    target_file = target_dir / ".gitignore"
+    target_file.write_text("build/\n", encoding="utf-8")
+    named_file = target_dir / "GammaPlug_helper.cpp"
+    named_file.write_text("// ok\n", encoding="utf-8")
+
+    policy, scope, aliases, issued = _setup_scope_with_custom_terms(
+        root, ("AlphaRoot", "BetaMod", "GammaPlug")
+    )
+    a, b, g = aliases["AlphaRoot"], aliases["BetaMod"], aliases["GammaPlug"]
+
+    # 1. list_dir / read_file with pure TERM, TERM segments and TERM filename suffix
+    for tool_name, path_expr, expected in (
+        ("list_dir", a, "AlphaRoot"),
+        ("list_dir", f"{a}/Plugins/{b}", "AlphaRoot/Plugins/BetaMod"),
+        (
+            "read_file",
+            f"{a}/Plugins/{b}/{g}/branches/v1.0/.gitignore",
+            "AlphaRoot/Plugins/BetaMod/GammaPlug/branches/v1.0/.gitignore",
+        ),
+        (
+            "read_file",
+            f"{a}/Plugins/{b}/{g}/branches/v1.0/{g}_helper.cpp",
+            "AlphaRoot/Plugins/BetaMod/GammaPlug/branches/v1.0/GammaPlug_helper.cpp",
+        ),
+    ):
+        prep = PrivacyExecution.prepare(
+            ToolCall("tc_p", tool_name, json.dumps({"path": path_expr})),
+            policy=policy,
+            scope=scope,
+            issued_aliases=issued,
+            expected_generation=1,
+            workspace_root=root,
+        )
+        assert json.loads(prep.restored_arguments)["path"] == expected
+        assert prep.restored_count >= 1
+
+    # 2. run_command argv with TERM path segments (strict isolated git + local bounded ls)
+    git_prep = PrivacyExecution.prepare(
+        ToolCall(
+            "tc_git",
+            "run_command",
+            json.dumps({"argv": ["git", "-C", f"{a}/Plugins/{b}/{g}/branches/v1.0", "status"]}),
+        ),
+        policy=policy,
+        scope=scope,
+        issued_aliases=issued,
+        expected_generation=1,
+        network_isolated=True,
+        workspace_root=root,
+    )
+    assert json.loads(git_prep.restored_arguments)["argv"] == [
+        "git",
+        "-C",
+        "AlphaRoot/Plugins/BetaMod/GammaPlug/branches/v1.0",
+        "status",
+    ]
+    assert git_prep.requires_network_isolation is True
+
+    # Non-isolated git still fails closed with PRIVACY_EGRESS_BLOCKED (not CMD_UNSUPPORTED)
+    with pytest.raises(PrivacyExecutionError) as exc_git:
+        PrivacyExecution.prepare(
+            ToolCall(
+                "tc_git_noiso",
+                "run_command",
+                json.dumps({"argv": ["git", "-C", f"{a}/Plugins/{b}/{g}/branches/v1.0", "status"]}),
+            ),
+            policy=policy,
+            scope=scope,
+            issued_aliases=issued,
+            expected_generation=1,
+            network_isolated=False,
+            workspace_root=root,
+        )
+    assert exc_git.value.code == "PRIVACY_EGRESS_BLOCKED"
+
+    # Non-isolated bounded ls with TERM path succeeds when system ls binary is trusted
+    if os.name == "posix":
+        ls_bin = shutil.which("ls")
+        if ls_bin:
+            monkeypatch.setattr(
+                "xsgent.agent.privacy_execution._trusted_local_binary",
+                lambda name: ls_bin if name == "ls" else None,
+            )
+            ls_prep = PrivacyExecution.prepare(
+                ToolCall(
+                    "tc_ls",
+                    "run_command",
+                    json.dumps({"argv": ["ls", "-la", f"{a}/Plugins/{b}"]}),
+                ),
+                policy=policy,
+                scope=scope,
+                issued_aliases=issued,
+                expected_generation=1,
+                network_isolated=False,
+                workspace_root=root,
+            )
+            assert json.loads(ls_prep.restored_arguments)["argv"] == [
+                ls_bin,
+                "-la",
+                "AlphaRoot/Plugins/BetaMod",
+            ]
+            assert ls_prep.requires_network_isolation is False
+
+            # Static POSIX command string with TERM path compiles to argv
+            cmd_prep = PrivacyExecution.prepare(
+                ToolCall(
+                    "tc_ls_cmd",
+                    "run_command",
+                    json.dumps({"command": f"ls -la {a}/Plugins/{b}"}),
+                ),
+                policy=policy,
+                scope=scope,
+                issued_aliases=issued,
+                expected_generation=1,
+                network_isolated=False,
+                workspace_root=root,
+            )
+            assert cmd_prep.compiled_to_argv is True
+            assert json.loads(cmd_prep.restored_arguments)["argv"] == [
+                ls_bin,
+                "-la",
+                "AlphaRoot/Plugins/BetaMod",
+            ]
+
+
+def test_term_path_boundary_rejects_traversal_separators_symlinks_and_unissued(
+    tmp_path: Path,
+) -> None:
+    """路径 TERM 还原必须拒绝分隔符、穿越、越界符号链接、未签发别名与脚本拼接。"""
+    root = tmp_path / "workspace"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret", encoding="utf-8")
+
+    # Symlink inside workspace escaping outside
+    escape_link = root / "LinkTerm"
+    escape_link.symlink_to(outside, target_is_directory=True)
+
+    policy, scope, aliases, issued = _setup_scope_with_custom_terms(
+        root, ("LinkTerm", "GoodSeg", "bad/seg", "../escape", "drive:seg")
+    )
+
+    # 1. Symlink escape outside workspace -> PRIVACY_PATH_OUT_OF_BOUNDS
+    for sym_path in (aliases["LinkTerm"], f"{aliases['LinkTerm']}/secret.txt"):
+        with pytest.raises(PrivacyExecutionError) as exc_sym:
+            PrivacyExecution.prepare(
+                ToolCall("tc_sym", "read_file", json.dumps({"path": sym_path})),
+                policy=policy,
+                scope=scope,
+                issued_aliases=issued,
+                expected_generation=1,
+                workspace_root=root,
+            )
+        assert exc_sym.value.code == "PRIVACY_PATH_OUT_OF_BOUNDS"
+
+    # 2. TERM containing '/', '..', ':' -> PRIVACY_FIELD_UNSUPPORTED
+    for bad_key in ("bad/seg", "../escape", "drive:seg"):
+        bad_path = f"dir/{aliases[bad_key]}/a.txt"
+        with pytest.raises(PrivacyExecutionError) as exc_bad:
+            PrivacyExecution.prepare(
+                ToolCall("tc_bad", "read_file", json.dumps({"path": bad_path})),
+                policy=policy,
+                scope=scope,
+                issued_aliases=issued,
+                expected_generation=1,
+                workspace_root=root,
+            )
+        assert exc_bad.value.code == "PRIVACY_FIELD_UNSUPPORTED"
+
+    # 3. Relative '..' combined with TERM -> PRIVACY_PATH_OUT_OF_BOUNDS
+    with pytest.raises(PrivacyExecutionError) as exc_dotdot:
+        PrivacyExecution.prepare(
+            ToolCall("tc_dd", "read_file", json.dumps({"path": f"../{aliases['GoodSeg']}/a.txt"})),
+            policy=policy,
+            scope=scope,
+            issued_aliases=issued,
+            expected_generation=1,
+            workspace_root=root,
+        )
+    assert exc_dotdot.value.code == "PRIVACY_PATH_OUT_OF_BOUNDS"
+
+    # 4. Unissued TERM -> PRIVACY_ALIAS_UNRESOLVED
+    with pytest.raises(PrivacyExecutionError) as exc_unissued:
+        PrivacyExecution.prepare(
+            ToolCall("tc_un", "read_file", json.dumps({"path": "{{TERM_aaaaaaaaaaaa}}/a.txt"})),
+            policy=policy,
+            scope=scope,
+            issued_aliases=issued,
+            expected_generation=1,
+            workspace_root=root,
+        )
+    assert exc_unissued.value.code == "PRIVACY_ALIAS_UNRESOLVED"
+
+    # 5. Script/compound/flag injection in argv with TERM still blocked
+    for bad_argv in (
+        ["find", aliases["GoodSeg"], "-maxdepth", "2"],
+        ["python3", "-c", f"print('{aliases['GoodSeg']}')"],
+        ["ls", f"--dir={aliases['GoodSeg']}"],
+        ["ls", f"{aliases['GoodSeg']};id"],
+    ):
+        with pytest.raises(PrivacyExecutionError) as exc_cmd:
+            PrivacyExecution.prepare(
+                ToolCall("tc_cmd", "run_command", json.dumps({"argv": bad_argv})),
+                policy=policy,
+                scope=scope,
+                issued_aliases=issued,
+                expected_generation=1,
+                network_isolated=True,
+                workspace_root=root,
+            )
+        assert exc_cmd.value.code == "PRIVACY_CMD_UNSUPPORTED"
+
+
+    # 6. write_file.content / edit_file.new_string with TERM still blocked (0047 redline)
+    with pytest.raises(PrivacyExecutionError) as exc_wf:
+        PrivacyExecution.prepare(
+            ToolCall(
+                "tc_wf",
+                "write_file",
+                json.dumps({"path": "out.txt", "content": aliases["GoodSeg"]}),
+            ),
+            policy=policy,
+            scope=scope,
+            issued_aliases=issued,
+            expected_generation=1,
+            workspace_root=root,
+        )
+    assert exc_wf.value.code == "PRIVACY_FIELD_UNSUPPORTED"
+
+
+def test_todo_write_passthrough_and_local_vs_remote_tool_block_codes(
+    tmp_path: Path,
+) -> None:
+    """todo_write 本地透传保留别名；非支持本地工具报 TOOL_UNSUPPORTED；远端报 EGRESS_BLOCKED。"""
+    root = tmp_path / "workspace"
+    root.mkdir()
+    policy, scope, aliases, issued = _setup_scope_with_custom_terms(root, ("AlphaPlug",))
+    term = aliases["AlphaPlug"]
+
+    # 1. todo_write local passthrough: no unmasking, no error
+    todo_args = json.dumps(
+        {"todos": [{"id": "1", "content": f"Check {term}", "status": "pending"}]}
+    )
+    prep = PrivacyExecution.prepare(
+        ToolCall("tc_todo", "todo_write", todo_args),
+        policy=policy,
+        scope=scope,
+        issued_aliases=issued,
+        expected_generation=1,
+        workspace_root=root,
+        local_target=True,
+    )
+    assert prep.restored_count == 0
+    assert prep.restored_arguments == todo_args
+    assert "AlphaPlug" not in prep.restored_arguments
+
+    # 2. Unsupported local tool reports PRIVACY_TOOL_UNSUPPORTED (not EGRESS_BLOCKED)
+    with pytest.raises(PrivacyExecutionError) as exc_local:
+        PrivacyExecution.prepare(
+            ToolCall("tc_br", "branch_spawn", json.dumps({"prompt": f"Inspect {term}"})),
+            policy=policy,
+            scope=scope,
+            issued_aliases=issued,
+            expected_generation=1,
+            workspace_root=root,
+            local_target=True,
+        )
+    assert exc_local.value.code == "PRIVACY_TOOL_UNSUPPORTED"
+
+    # 3. Remote/MCP tool still fails closed with PRIVACY_EGRESS_BLOCKED
+    with pytest.raises(PrivacyExecutionError) as exc_remote:
+        PrivacyExecution.prepare(
+            ToolCall("tc_mcp", "mcp__ext__search", json.dumps({"query": term})),
+            policy=policy,
+            scope=scope,
+            issued_aliases=issued,
+            expected_generation=1,
+            workspace_root=root,
+            local_target=False,
+        )
+    assert exc_remote.value.code == "PRIVACY_EGRESS_BLOCKED"
