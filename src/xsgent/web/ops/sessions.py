@@ -153,8 +153,15 @@ def compute_static_asset_version(static_dir: Path | None = None) -> str:
 async def handle_hello(hub: Any, client: Client, req: HelloRequest) -> Any:
     del client
     asset_version = await asyncio.to_thread(compute_static_asset_version)
+    from xsgent.app.update_lifecycle import detect_install_info, read_maintenance_state
+
+    install_info = await asyncio.to_thread(detect_install_info)
+    maintenance = await asyncio.to_thread(read_maintenance_state)
     return {
         "version": __version__,
+        "installMode": install_info.install_mode,
+        "updateSupported": install_info.update_supported,
+        "maintenanceMode": maintenance.active,
         "gitSha": harness_fingerprint().get("harness_git_sha") or "",
         "assetVersion": asset_version,
         "root": str(hub.root),

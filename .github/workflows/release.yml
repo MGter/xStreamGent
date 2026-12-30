@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (must match pyproject.toml)"
+        required: true
+        type: string
+      target_sha:
+        description: "Full 40-char commit SHA on master to release"
+        required: true
+        type: string
+      channel:
+        description: "Release channel"
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - beta
+      release_sequence:
+        description: "Strictly increasing integer release sequence number"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-sign-linux:
+    name: Build Linux Bundle & Sign Manifest
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+      RELEASE_SHA: ${{ inputs.target_sha }}
+      RELEASE_CHANNEL: ${{ inputs.channel }}
+      RELEASE_SEQUENCE: ${{ inputs.release_sequence }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify ref and commit SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == "MGter/xStreamGent" && "$GITHUB_REPOSITORY_ID" == 1511464444 ]]
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RELEASE_SEQUENCE" =~ ^[1-9][0-9]*$ ]]
+          [[ "$RELEASE_CHANNEL" == stable ]] || { echo "Beta 尚未验收"; exit 1; }
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          if [[ "${GITHUB_REF}" != "refs/heads/master" ]]; then
+            echo "Release must run on refs/heads/master (got ${GITHUB_REF})" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_SHA}" != "${RELEASE_SHA}" ]]; then
+            echo "GITHUB_SHA (${GITHUB_SHA}) != target_sha (${RELEASE_SHA})" >&2
+            exit 1
+          fi
+
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f head_sha="$RELEASE_SHA" -f branch=master -f status=success -f per_page=100 |
+            jq -e --arg sha "$RELEASE_SHA" 'any(.workflow_runs[]; .head_sha == $sha and .conclusion == "success")'
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Verify lockfile and version
+        run: |
+          set -euo pipefail
+          uv lock --check
+          pkg_ver="$(uv version --short)"
+          if [[ "${pkg_ver}" != "${RELEASE_VERSION}" ]]; then
+            echo "pyproject version (${pkg_ver}) != input version (${RELEASE_VERSION})" >&2
+            exit 1
+          fi
+
+      - name: Build Linux release tarball
+        run: |
+          set -euo pipefail
+          scripts/package.sh
+          test -f "dist/xsgent-${RELEASE_VERSION}.tar.gz"
+
+      - name: Smoke test managed install in clean HOME
+        run: |
+          set -euo pipefail
+          tmp_home="$(mktemp -d)"
+          trap 'rm -rf "$tmp_home"' EXIT
+          tar -xzf "dist/xsgent-${RELEASE_VERSION}.tar.gz" -C "$tmp_home"
+          HOME="$tmp_home" XDG_DATA_HOME="$tmp_home/.local/share" XSGENT_BIN_DIR="$tmp_home/.local/bin" \
+            "$tmp_home/xsgent-${RELEASE_VERSION}/install.sh" --managed --offline-check-only
+          HOME="$tmp_home" XDG_DATA_HOME="$tmp_home/.local/share" XSGENT_BIN_DIR="$tmp_home/.local/bin" \
+            "$tmp_home/xsgent-${RELEASE_VERSION}/install.sh" --managed
+          HOME="$tmp_home" XDG_DATA_HOME="$tmp_home/.local/share" "$tmp_home/.local/bin/xsgent" --version
+
+      - name: Require activated production public key
+        run: |
+          jq -e '.repository_id == 1511464444 and any(.keys[]; .status == "active")' packaging/bootstrap/trusted_keys.json
+
+      - name: Build and Ed25519-sign release manifest
+        env:
+          XSGENT_RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.XSGENT_RELEASE_ED25519_PRIVATE_KEY }}
+          XSGENT_RELEASE_KEY_ID: ${{ vars.XSGENT_RELEASE_KEY_ID || 'xsgent-release-2026-v1' }}
+        run: |
+          set -euo pipefail
+          uv run --no-project --with cryptography python scripts/release_manifest.py build \
+            --version "${RELEASE_VERSION}" \
+            --tag "v${RELEASE_VERSION}" \
+            --commit "${RELEASE_SHA}" \
+            --key-id "${XSGENT_RELEASE_KEY_ID}" \
+            --release-sequence "${RELEASE_SEQUENCE}" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --repository-id "${GITHUB_REPOSITORY_ID}" \
+            --channel "${RELEASE_CHANNEL}" \
+            --asset "linux-bundle:dist/xsgent-${RELEASE_VERSION}.tar.gz:false" \
+            --output dist/release-manifest.json
+          uv run --no-project --with cryptography python scripts/release_manifest.py sign \
+            --manifest dist/release-manifest.json \
+            --output dist/release-manifest.json.sig
+          uv run --no-project --with cryptography python scripts/release_manifest.py verify \
+            --manifest dist/release-manifest.json \
+            --signature dist/release-manifest.json.sig \
+            --trusted-keys packaging/bootstrap/trusted_keys.json \
+            --repository "${GITHUB_REPOSITORY}" \
+            --channel "${RELEASE_CHANNEL}"
+
+      - name: Attest release artifacts (GitHub Artifact Attestations)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/xsgent-${RELEASE_VERSION}.tar.gz
+            dist/release-manifest.json
+
+      - name: Publish Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "v${RELEASE_VERSION}" \
+            "dist/xsgent-${RELEASE_VERSION}.tar.gz" \
+            "dist/release-manifest.json" \
+            "dist/release-manifest.json.sig" \
+            --draft \
+            --target "${RELEASE_SHA}" \
+            --title "v${RELEASE_VERSION}" \
+            --generate-notes

@@ -10,6 +10,7 @@ from xsgent.web.ops import (
     sessions,
     settings,
     turns,
+    update,
 )
 from xsgent.web.protocol import OpRouter
 
@@ -17,6 +18,6 @@ from xsgent.web.protocol import OpRouter
 def build_router() -> OpRouter:
     """构造包含全部操作的注册表。"""
     router = OpRouter()
-    for module in (sessions, turns, files, settings, remote, schedules, audit):
+    for module in (sessions, turns, files, settings, remote, schedules, audit, update):
         module.register(router)
     return router

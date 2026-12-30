@@ -411,6 +411,33 @@ export interface SubagentRequest {
   seen?: string;
 }
 
+export interface UpdateCancelRequest {
+  session?: string;
+  expectedRevision: number;
+  operationId?: string;
+}
+
+export interface UpdateCheckRequest {
+  session?: string;
+}
+
+export interface UpdateInstallRequest {
+  session?: string;
+  targetTag: string;
+  expectedRevision: number;
+  operationId: string;
+}
+
+export interface UpdateRollbackRequest {
+  session?: string;
+  expectedRevision: number;
+  operationId: string;
+}
+
+export interface UpdateStatusRequest {
+  session?: string;
+}
+
 export interface UsageOverviewRequest {
   session?: string;
   workspace?: string;
@@ -849,6 +876,11 @@ export interface OpRequestMap {
   "staged.take": StagedTakeRequest;
   "staged.take_all": StagedTakeAllRequest;
   "subagent": SubagentRequest;
+  "update.cancel": UpdateCancelRequest;
+  "update.check": UpdateCheckRequest;
+  "update.install": UpdateInstallRequest;
+  "update.rollback": UpdateRollbackRequest;
+  "update.status": UpdateStatusRequest;
   "usage.overview": UsageOverviewRequest;
   "workspaces.collapse": WorkspacesCollapseRequest;
   "workspaces.hide": WorkspacesHideRequest;
@@ -925,6 +957,11 @@ export interface OpResponseMap {
   "staged.take": unknown;
   "staged.take_all": unknown;
   "subagent": unknown;
+  "update.cancel": unknown;
+  "update.check": unknown;
+  "update.install": unknown;
+  "update.rollback": unknown;
+  "update.status": unknown;
   "usage.overview": unknown;
   "workspaces.collapse": unknown;
   "workspaces.hide": WorkspacesStateResponse;

@@ -1,6 +1,6 @@
 [project]
 name = "xsgent"
-version = "0.25.1"
+version = "0.26.0"
 description = "A local-first coding agent harness with CLI, TUI, Web and Windows desktop interfaces"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -9,6 +9,8 @@ dependencies = [
     "httpx2>=2.0",
     "mcp>=2.4",
     "openai>=1.0",
+    "packaging>=24",
+    "cryptography>=42",
     "pydantic>=2.0",
     "pyte>=0.8.2",
     "rich>=13.0",

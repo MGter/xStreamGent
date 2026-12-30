@@ -55,7 +55,7 @@ def test_hub_has_no_naked_op_methods() -> None:
     """拆分后 Hub 上不再残留绕过 OpRouter 的裸 op_* 方法。"""
     naked = sorted(name for name in dir(Hub) if name.startswith("op_"))
     assert naked == [], f"发现未走 OpRouter 的裸操作方法：{naked}"
-    assert len(build_router()) == 73
+    assert len(build_router()) == 78
 
 
 def test_protocol_dts_matches_generator() -> None:

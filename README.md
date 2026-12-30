@@ -4,7 +4,7 @@
 
 xStreamGent 不是模型本身，也不是通用多租户 Agent 服务。它可以连接不同模型，在本地或受控的 SSH 工作区中读代码、修改文件、运行工具、委派任务、验证结果，并保留可追溯的会话与证据。
 
-当前代码版本：**v0.25.1**。本轮包括 0042–0045 已落地能力与收尾加固；非 direct 编排仍处于候选阶段，真实模型评测未执行。
+当前代码版本：**v0.26.0**。本轮包括 0042–0045 已落地能力与收尾加固；非 direct 编排仍处于候选阶段，真实模型评测未执行。
 
 ## 快速开始
 
@@ -179,7 +179,7 @@ uv run python evals/run.py --dry-run
 - [真实审计案例库](docs/research/audit-cases/README.md)：0042/0043 工程治理补充，脱敏失败形态、现有与新增回归、评测契约；不保存真实会话。
 - [0044 审计分层导出与统一脱敏 PLAN](docs/designs/0044-scoped-audit-export-and-redaction-PLAN.md)：限定会话/时间范围、统计白名单、包内一致别名、统一导出与本机规则管理；安全作用域导出及 Web 预审下载已接线，RSI/choices/traces 专用统计和默认关闭的费用估算开关已接入。
 - [0045 语音与搜索来源管理 PLAN](docs/designs/0045-speech-and-search-sources-PLAN.md)：Web 多账号来源、CAS 保存、显式测试、实时语音听写与草稿保护；真实厂商、实体设备和部分桌面环境仍待专项验收。
-- [0046 正式发布、安装器与在线升级 PLAN](docs/designs/0046-release-distribution-and-self-update-PLAN.md)：设计待实施。GitHub Releases、Linux managed 安装、独立更新事务、维护窗口、Web 一键更新及可验证回滚；不侵入 Core。
+- [0046 正式发布、安装器与在线升级 PLAN](docs/designs/0046-release-distribution-and-self-update-PLAN.md)：首批基础接线：签名清单、实验性 managed 新装、Web/CLI 更新查询；完整下载、原生生命周期与回滚待验收，在线安装暂禁用。
 - [0038 Core 收敛 PLAN](docs/designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)：证据驱动的核心职责收敛、Web 稳定性与真实模型对照基线。
 - [0044 练习服务退役](docs/decisions/0044-retire-reference-http-service.md)：此前独立的 HTTP/SSE 练习服务及其部署不再随正式 Harness 发行。Web/Desktop 的正式入口不受影响。
 

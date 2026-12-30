@@ -761,7 +761,9 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
 }
 .side-footer-env:hover { background: var(--card-inner); border-color: var(--line); color: var(--fg); }
 .side-footer-env .env-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; text-align: left; }
-.env-version { font: 10.5px/1 var(--mono); color: var(--dim); opacity: .78; flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.side-footer-version-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.side-footer-version-row .side-footer-env { flex: 1; min-width: 0; width: auto; }
+.env-version { min-height: 30px; padding: 0 8px; font: 10.5px/1 var(--mono); color: var(--dim); opacity: .78; flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .dialog-version { font: 11.5px/1 var(--mono); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .env-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); flex: none; }
 .env-dot.warn { background: var(--yellow); }
@@ -6067,3 +6069,9 @@ article.assistant {
     transition: none !important;
   }
 }
+
+.update-dialog-meta { display: grid; grid-template-columns: auto 1fr; gap: 8px 14px; margin: 6px 0 16px; }
+.update-dialog-meta dd { margin: 0; overflow-wrap: anywhere; }
+.update-dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.update-dialog-notice { color: var(--dim); }
+.update-dialog-error { color: var(--red); overflow-wrap: anywhere; }

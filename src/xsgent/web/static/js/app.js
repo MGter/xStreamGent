@@ -9,7 +9,7 @@ import { openAvatarDialog, setAvatars, syncIdentityNames } from "./avatars.js";
 import { openPresetManagerDialog } from "./preset_manager.js";
 import { ChatPane, invalidatePrefetch, prefetchSession } from "./chat.js";
 import { downloadPath } from "./download.js";
-import { addApproval, addAsk, dropApprovals, dropAsks, helpDialog, pickRemote, promptText, remoteDialog, removeApproval, removeAsk, setApprovals, setAsks, setPromptDockResolver, settingsDialog, showProgress } from "./dialogs.js";
+import { addApproval, addAsk, dropApprovals, dropAsks, helpDialog, openVersionDialog, pickRemote, promptText, remoteDialog, removeApproval, removeAsk, setApprovals, setAsks, setPromptDockResolver, settingsDialog, showProgress } from "./dialogs.js";
 import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
@@ -293,14 +293,18 @@ function openFolderInRight(path, session = state.meta?.id ?? "") {
 
 const footerEnvDot = h("span.env-dot");
 const footerEnvText = h("span.env-text", {}, "正在连接…");
-const footerVersion = h("span.env-version");
+const footerVersion = h("button.env-version", {
+  type: "button",
+  title: "点击检查版本与在线更新",
+  onclick: openVersionDialog,
+});
 const footerEnvBtn = h("button.side-footer-env", {
   type: "button",
   title: "当前工作区与运行环境",
   onclick: () => openRightTab("metrics", true),
-}, footerEnvDot, footerEnvText, footerVersion);
+}, footerEnvDot, footerEnvText);
 const sideFooter = h("div.side-footer", {},
-  footerEnvBtn);
+  h("div.side-footer-version-row", {}, footerEnvBtn, footerVersion));
 
 leftSidebar.replaceChildren(sessionsPanel, sideFooter);
 

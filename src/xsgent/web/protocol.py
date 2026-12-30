@@ -475,6 +475,30 @@ class UsageOverviewRequest(SessionOpRequest):
     days: StrictInt | Literal[""] | None = None
 
 
+class UpdateStatusRequest(SessionOpRequest):
+    pass
+
+
+class UpdateCheckRequest(SessionOpRequest):
+    pass
+
+
+class UpdateInstallRequest(SessionOpRequest):
+    target_tag: str = Field(alias="targetTag")
+    expected_revision: StrictInt = Field(alias="expectedRevision")
+    operation_id: str = Field(alias="operationId")
+
+
+class UpdateCancelRequest(SessionOpRequest):
+    expected_revision: StrictInt = Field(alias="expectedRevision")
+    operation_id: str = Field(default="", alias="operationId")
+
+
+class UpdateRollbackRequest(SessionOpRequest):
+    expected_revision: StrictInt = Field(alias="expectedRevision")
+    operation_id: str = Field(alias="operationId")
+
+
 # ---- 响应模型 ----------------------------------------------------------------
 
 

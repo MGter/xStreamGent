@@ -1,0 +1,151 @@
+// 0046 在线更新前端纯状态机（零 DOM 依赖，供 update_dialog.js 与 node --test 复用）。
+
+export const UPDATE_PHASE_LABELS = Object.freeze({
+  idle: "未开始更新",
+  checking: "正在检查更新",
+  available: "发现新版本",
+  downloading: "正在下载发布包",
+  verifying: "正在离线验签",
+  preparing: "正在准备隔离环境",
+  staged: "新版本已就绪",
+  waiting_idle: "等待活跃任务排空",
+  draining: "正在进入维护态",
+  switching: "正在原子切换版本",
+  starting: "正在重启服务",
+  health_check: "正在健康探活",
+  committed: "更新已完成",
+  rollback: "正在回滚",
+  rolled_back: "已回滚至上一版本",
+  recovery_required: "需要人工恢复",
+});
+
+export function createInitialUpdateState(hello = null) {
+  return {
+    loading: false,
+    busy: false,
+    error: "",
+    installMode: hello?.installMode ?? "unknown",
+    updateSupported: Boolean(hello?.updateSupported),
+    currentVersion: hello?.version ?? "",
+    maintenanceActive: Boolean(hello?.maintenanceMode),
+    state: "idle",
+    stateRevision: 0,
+    operationId: "",
+    pendingAction: "",
+    candidate: null,
+    updateAvailable: false,
+    hasPrevious: false,
+    canMutate: false,
+    mutationBlockedReason: "",
+    lastError: null,
+    updatedAt: "",
+  };
+}
+
+export function applyUpdateStatusPayload(prev, payload) {
+  const base = prev || createInitialUpdateState();
+  if (!payload || typeof payload !== "object") {
+    return { ...base, loading: false, busy: false };
+  }
+  const install = payload.install && typeof payload.install === "object" ? payload.install : {};
+  const maint = payload.maintenance && typeof payload.maintenance === "object" ? payload.maintenance : {};
+  const candidate = payload.candidate && typeof payload.candidate === "object" ? payload.candidate : null;
+  const currentVersion = install.version ?? base.currentVersion;
+  const updateAvailable =
+    typeof payload.updateAvailable === "boolean"
+      ? payload.updateAvailable
+      : Boolean(candidate && candidate.version && candidate.version !== currentVersion);
+
+  return {
+    ...base,
+    loading: false,
+    busy: false,
+    error: "",
+    installMode: install.installMode ?? base.installMode,
+    updateSupported:
+      typeof install.updateSupported === "boolean" ? install.updateSupported : base.updateSupported,
+    currentVersion,
+    maintenanceActive: Boolean(maint.active),
+    state: String(payload.state || "idle"),
+    stateRevision: Number.isInteger(payload.stateRevision) ? payload.stateRevision : base.stateRevision,
+    operationId: String(payload.operationId || ""),
+    pendingAction: String(payload.pendingAction || ""),
+    candidate,
+    updateAvailable,
+    releaseFound: payload.releaseFound ?? base.releaseFound ?? null,
+    hasPrevious: Boolean(payload.hasPrevious),
+    canMutate: Boolean(payload.canMutate),
+    mutationBlockedReason: String(payload.mutationBlockedReason || ""),
+    lastError: payload.lastError ?? null,
+    updatedAt: String(payload.updatedAt || ""),
+  };
+}
+
+export function reduceUpdateAction(prev, action) {
+  const base = prev || createInitialUpdateState();
+  switch (action?.type) {
+    case "begin_loading":
+      return { ...base, loading: true, error: "" };
+    case "begin_busy":
+      return { ...base, busy: true, error: "" };
+    case "status":
+      return applyUpdateStatusPayload(base, action.payload);
+    case "error":
+      return {
+        ...base,
+        loading: false,
+        busy: false,
+        error: String(action.message || "更新操作失败"),
+      };
+    default:
+      return base;
+  }
+}
+
+export function formatUpdatePhaseLabel(state) {
+  return UPDATE_PHASE_LABELS[state] || state || "未知状态";
+}
+
+export function deriveUpdateButtons(viewState) {
+  const s = viewState || createInitialUpdateState();
+  const inFlight = [
+    "downloading",
+    "verifying",
+    "preparing",
+    "waiting_idle",
+    "draining",
+    "switching",
+    "starting",
+    "health_check",
+    "rollback",
+  ].includes(s.state);
+  const canCheck = !s.loading && !s.busy && !inFlight;
+  const canInstall =
+    Boolean(s.canMutate) &&
+    !s.loading &&
+    !s.busy &&
+    !inFlight &&
+    Boolean(s.candidate?.tag) &&
+    (s.state === "available" || s.state === "staged") &&
+    s.updateAvailable;
+  const canCancel =
+    Boolean(s.canMutate) &&
+    !s.loading &&
+    !s.busy &&
+    ["available", "staged", "waiting_idle", "draining"].includes(s.state) &&
+    Boolean(s.pendingAction);
+  const canRollback =
+    Boolean(s.canMutate) && !s.loading && !s.busy && !inFlight && Boolean(s.hasPrevious);
+  return {
+    inFlight,
+    canCheck,
+    canInstall,
+    canCancel,
+    canRollback,
+  };
+}
+
+export function buildInstallOperationId(nowMs = Date.now(), randomHex = "") {
+  const suffix = randomHex || Math.random().toString(16).slice(2, 10);
+  return `web-upd-${nowMs}-${suffix}`;
+}

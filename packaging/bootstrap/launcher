@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# xsgent 受管安装固定入口（bootstrap/launcher）：
+# 通过 $XDG_DATA_HOME/xsgent/current/.venv/bin/python 转发所有参数，
+# 永不依赖外部可变 PATH 或临时目录。
+set -euo pipefail
+
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+managed_root="${XSGENT_MANAGED_ROOT:-$data_home/xsgent}"
+target="$managed_root/current/.venv/bin/python"
+
+if [[ ! -x "$target" ]]; then
+    echo "xsgent 受管安装损坏或未完成：找不到可执行文件 $target" >&2
+    echo "可尝试运行：$managed_root/bootstrap/updater.py rollback" >&2
+    exit 127
+fi
+
+exec "$target" -I -m xsgent "$@"

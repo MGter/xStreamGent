@@ -37,6 +37,14 @@ scripts/package.sh --install    # 打包并装到本机
 打包安装的是代码快照，会替换上面的 `--editable` 安装：之后改源码要重新打包才生效，想换回来再执行一次
 `uv tool install --force --editable .`。
 
+### 0046 在线更新基础（实验阶段）
+
+Web 页脚版本号可打开更新状态，CLI 可执行 `xsgent install-info`、`xsgent update status`、`xsgent update check`。
+正式发布公钥尚未配置，未验证的远端清单不会被接受，安装和回滚入口暂禁用；继续通过上述手动打包安装更新。
+`./install.sh --managed [cpp,langs]` 仅用于 Linux 独立全新安装测试（不覆盖现有程序或自动迁移），
+需要受信本地安装包、实际依赖轮子和 Python 3.12。旧安装保持默认 `--legacy` 行为。
+完整发布流程和上线门禁见 [0046 PLAN](designs/0046-release-distribution-and-self-update-PLAN.md)。
+
 ### Windows 桌面端（exe 安装包）
 
 在 Windows 上构建（建议使用 PowerShell 7；只有系统自带的 5.1 也能构建，脚本开头会提示升级）：

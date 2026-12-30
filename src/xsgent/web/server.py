@@ -34,6 +34,7 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import HTTPConnection, Request
+from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -274,6 +275,30 @@ def create_app(
         )
     )
 
+    from xsgent import __version__ as xsgent_version
+    from xsgent.app.update_lifecycle import (
+        detect_install_info,
+        read_maintenance_state,
+    )
+
+    async def update_health(request: Request) -> JSONResponse:
+        client_host = request.client.host if request.client else ""
+        if not (_is_loopback(client_host) or auth.allowed(request)):
+            return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+        info = await asyncio.to_thread(detect_install_info)
+        maint = await asyncio.to_thread(read_maintenance_state)
+        return JSONResponse(
+            {
+                "ok": True,
+                "version": xsgent_version,
+                "installMode": info.install_mode,
+                "updateSupported": info.update_supported,
+                "writable": not maint.active,
+                "readOnlyHealth": False,
+                "maintenance": maint.to_dict(),
+            }
+        )
+
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         del app
@@ -300,12 +325,14 @@ def create_app(
                 "/api/sessions/{session_id}/freeze", session_freeze_route, methods=["GET", "POST"]
             ),
             Route("/api/sessions/{session_id}/unfreeze", session_unfreeze_route, methods=["POST"]),
+            Route("/api/update/health", update_health, methods=["GET"]),
             *ws_routes,
             Mount("/static", StaticFiles(directory=STATIC_DIR)),
         ],
         middleware=[Middleware(_IPAccessControl, policy=policy), Middleware(_SecurityHeaders)],
         lifespan=lifespan,
     )
+
 
 def _umask() -> int:
     current = os.umask(0o022)

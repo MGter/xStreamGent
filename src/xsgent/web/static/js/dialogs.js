@@ -36,6 +36,7 @@ import {
 import { getAvatars, openAvatarDialog } from "./avatars.js";
 import { sourceEditor } from "./source_editor.js";
 import { modelContextEditor } from "./model_context_editor.js";
+import { createUpdateDialog } from "./update_dialog.js";
 import { $, attempt, diffView, h, highlight, icon, iconButton, isFunctionKey, keyLabel, keyName, makeDialogDraggable, openMenu, pathSeparatorOf, toast } from "./util.js";
 
 /**
@@ -67,6 +68,14 @@ export function modal(title, body, { className = "", buttons = [], onclose, guar
   box.focus(); // 否则浏览器会聚焦右上角的关闭按钮；需要别的初始焦点的弹窗自己再设
   return box;
 }
+
+const updateDialog = createUpdateDialog({
+  rpc: (op, args) => api.call(op, args),
+  toast,
+  getHello: () => state.hello,
+  modal,
+});
+export function openVersionDialog() { updateDialog.open(); }
 
 const button = (label, onclick, className = "") => h("button", { type: "button", onclick, className }, label);
 
@@ -2133,7 +2142,7 @@ export async function settingsDialog(options = null) {
   const versionText = state.hello?.version
     ? `xSgent v${state.hello.version}${state.hello.gitSha ? ` · ${state.hello.gitSha}` : ""}`
     : "";
-  const versionLabel = versionText ? h("span.dim.dialog-version", {}, versionText) : null;
+  const versionLabel = versionText ? h("button.dim.dialog-version", { type: "button", onclick: openVersionDialog }, versionText) : null;
   let restarting = false;
   const restartServer = async () => {
     if (restarting || settingsCoord.saving || saveOutcomeUnknown || !isActiveSettingsDialog(settingsCoord, binding.dialogId)) return;

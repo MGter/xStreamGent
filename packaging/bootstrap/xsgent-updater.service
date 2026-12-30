@@ -1,0 +1,15 @@
+[Unit]
+Description=xSgent Online Update Executor (One-Shot)
+Documentation=https://github.com/MGter/xStreamGent
+# 严禁声明 PartOf=xsgent-web.service 或 BindsTo=xsgent-web.service，
+# 防止重启 xsgent-web 时连带杀死正在切换与健康探活的 updater。
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/xsgent/bootstrap/updater.py execute-pending
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=900
+NoNewPrivileges=true
+PrivateTmp=true

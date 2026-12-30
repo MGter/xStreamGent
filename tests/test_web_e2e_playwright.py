@@ -1304,3 +1304,44 @@ def test_web_e2e_model_context_profiles_real_cas_and_fake_turn(
             browser.close()
     finally:
         server.stop()
+
+
+def test_web_e2e_version_dialog_is_read_only_until_update_lifecycle_ready(
+    tmp_path: Path, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0046: 真实浏览器版本入口、合成正式发布查询与禁用安装按钮。"""
+    from xsgent.app import update
+
+    del isolated_home
+    monkeypatch.setenv("XSGENT_MANAGED_ROOT", str(tmp_path / "unmanaged"))
+    monkeypatch.setattr(
+        update,
+        "_latest_release_metadata",
+        lambda: {"tag_name": "v99.0.0", "published_at": "2026-12-30"},
+    )
+    server = LiveWebE2EServer(tmp_path)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+            page.locator("button.env-version").click()
+            dialog = page.get_by_role("dialog").filter(has_text="版本与在线更新")
+            dialog.get_by_role("button", name="检查更新").click()
+            dialog.get_by_text("v99.0.0 (v99.0.0)", exact=True).wait_for()
+            assert dialog.get_by_text("仅查询发布元数据，安装包尚未验签。").is_visible()
+            assert dialog.get_by_role("button", name="安装更新").is_disabled()
+            assert dialog.get_by_role("button", name="回滚上一版本").is_disabled()
+            page.keyboard.press("Escape")
+            assert not dialog.is_visible()
+            assert not (tmp_path / "unmanaged").exists()
+            assert console_errors == []
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()
