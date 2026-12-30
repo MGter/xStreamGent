@@ -167,6 +167,7 @@ token 与 comic 迁移、41-D/E/F 导入导出删除、分发与安全事务仍�
 - 当前收尾执行计划：[0042 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，集中列出当前尚未闭环项目、PR 顺序及验收。
 - 运行效率补充计划：[0043 PLAN](designs/0043-runtime-economics-and-audit-correctness-PLAN.md)，计量校准、工具暴露、辅助开销、模型画像/可选编排、256K 默认与按比例压缩已接入配置/请求链，真实 ROI 与编排预设仍待验收，不含真实日志。
 - 审计数据分享安全：[0044 PLAN](designs/0044-scoped-audit-export-and-redaction-PLAN.md)，规范选中会话/时间窗、统计及全文边界、统一脱敏与规则 CAS 已接入；余项见集成审查。
+- 分发专项计划：[0046 PLAN](designs/0046-release-distribution-and-self-update-PLAN.md)，在线发布、受管理安装、可信更新与回滚设计待实施；当前仍按使用手册手动打包升级。
 - 历史实施计划：[0038 PLAN](designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)，核心构造与事务收敛、Web 状态和真实 E2E、真实模型证据，关键安全边界持续保持。其他平台 strict 暂缓专项。
 - 历史脉络：[需求台账](requirements.md)、`decisions/`、`research/`、较早设计稿。历史完成状态指该时点的实现，不自动证明当前全部系统组合均通过，也不应照搬已退役的命令。
 

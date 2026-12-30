@@ -179,6 +179,7 @@ uv run python evals/run.py --dry-run
 - [真实审计案例库](docs/research/audit-cases/README.md)：0042/0043 工程治理补充，脱敏失败形态、现有与新增回归、评测契约；不保存真实会话。
 - [0044 审计分层导出与统一脱敏 PLAN](docs/designs/0044-scoped-audit-export-and-redaction-PLAN.md)：限定会话/时间范围、统计白名单、包内一致别名、统一导出与本机规则管理；安全作用域导出及 Web 预审下载已接线，RSI/choices/traces 专用统计和默认关闭的费用估算开关已接入。
 - [0045 语音与搜索来源管理 PLAN](docs/designs/0045-speech-and-search-sources-PLAN.md)：Web 多账号来源、CAS 保存、显式测试、实时语音听写与草稿保护；真实厂商、实体设备和部分桌面环境仍待专项验收。
+- [0046 正式发布、安装器与在线升级 PLAN](docs/designs/0046-release-distribution-and-self-update-PLAN.md)：设计待实施。GitHub Releases、Linux managed 安装、独立更新事务、维护窗口、Web 一键更新及可验证回滚；不侵入 Core。
 - [0038 Core 收敛 PLAN](docs/designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)：证据驱动的核心职责收敛、Web 稳定性与真实模型对照基线。
 - [0044 练习服务退役](docs/decisions/0044-retire-reference-http-service.md)：此前独立的 HTTP/SSE 练习服务及其部署不再随正式 Harness 发行。Web/Desktop 的正式入口不受影响。
 
