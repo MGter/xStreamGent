@@ -1056,7 +1056,7 @@ def build_scoped_artifacts(
         else {}
     )
     allowed_session_ids: set[str] = {cand.session_id for cand in preview.sessions}
-    trace_session_inputs: list[tuple[str, list[dict[str, Any]]]] = []
+    trace_parts: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for index, cand in enumerate(preview.sessions):
         _check_cancelled(cancelled)
         if progress is not None:
@@ -1118,7 +1118,19 @@ def build_scoped_artifacts(
         ws_dir = red_session.alias("WS", cand.workspace or "unknown")
         sess_dir = red_session.alias("SESSION", cand.session_id)
         if "execution_trace" in sections:
-            trace_session_inputs.append((sess_dir, selected_events))
+            from xsgent.app.audit.trace_export import project_execution_trace
+
+            # Project immediately, never retain raw event lists from every session.
+            trace_parts.append(
+                project_execution_trace(
+                    [(sess_dir, selected_events)],
+                    alias_fn=red_session.alias,
+                    include_cost=selection.include_cost,
+                    prices=price_snapshot,
+                    check_cancelled=lambda: _check_cancelled(cancelled),
+                    pid_offset=index,
+                )
+            )
         base_dir = f"hierarchy/{day_dir}/{ws_dir}/{sess_dir}"
         sess_files: list[str] = []
         if "model" in sections:
@@ -1301,14 +1313,11 @@ def build_scoped_artifacts(
     if "harness" in sections:
         projections["traces"] = "summary/traces.json"
     if "execution_trace" in sections:
-        from xsgent.app.audit.trace_export import project_execution_trace
+        from xsgent.app.audit.trace_export import merge_trace_projections
 
-        chrome_trace_doc, trace_summary_doc = project_execution_trace(
-            trace_session_inputs,
-            alias_fn=red_session.alias,
+        chrome_trace_doc, trace_summary_doc = merge_trace_projections(
+            trace_parts,
             include_cost=selection.include_cost,
-            prices=price_snapshot,
-            check_cancelled=lambda: _check_cancelled(cancelled),
         )
         put("traces/execution_trace.chrome.json", dump(chrome_trace_doc))
         put("traces/trace_summary.json", dump(trace_summary_doc))

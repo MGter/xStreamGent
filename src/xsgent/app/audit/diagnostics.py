@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -34,22 +35,24 @@ def _quality_from_coverage(total: int, covered: int) -> str:
 
 def inspect_context(store: SessionStore, session_id: str) -> dict[str, Any]:
     """离线诊断单会话的上下文组装、前缀断裂归因与滚动折叠状态。"""
+    if not store.exists(session_id):
+        from xsgent.agent.session import SessionError
+
+        raise SessionError(f"会话不存在：{session_id}")
     events = store.read_events(session_id)
     llm_events = [ev for ev in events if ev.get("type") == "llm/call"]
-    context_events = [
-        ev for ev in events if ev.get("type") in ("compaction", "compaction/decided")
-    ]
+    context_events = [ev for ev in events if ev.get("type") in ("compaction", "compaction/decided")]
     main_ok = [
         ev
         for ev in llm_events
         if ev.get("purpose", "main") == "main" and ev.get("status", "ok") == "ok"
     ]
-    prefix_analysis = analyze_prefix_and_cold_starts(
-        llm_events, context_events=context_events
-    )
+    prefix_analysis = analyze_prefix_and_cold_starts(llm_events, context_events=context_events)
 
     prompt_observed = 0
     cache_reported_calls = 0
+    cache_covered_tokens = 0
+    last_prompt_tokens: int | None = None
     cache_write_reported_calls = 0
     total_prompt = 0
     total_cached = 0
@@ -65,13 +68,26 @@ def inspect_context(store: SessionStore, session_id: str) -> dict[str, Any]:
         if p_tok is not None and p_tok > 0:
             prompt_observed += 1
             total_prompt += p_tok
-        if "cached_tokens" in usage:
+        last_prompt_tokens = p_tok
+        cached = _optional_nonneg_int(usage.get("cached_tokens"))
+        covered = _optional_nonneg_int(usage.get("cache_observed_prompt_tokens"))
+        if covered is None:
+            covered = (
+                (p_tok or 0) if (usage.get("cache_reported") is True or (cached or 0) > 0) else 0
+            )
+        if p_tok is not None and cached is not None and 0 < covered <= p_tok and cached <= covered:
             cache_reported_calls += 1
-            total_cached += _optional_nonneg_int(usage.get("cached_tokens")) or 0
+            cache_covered_tokens += covered
+            total_cached += cached
         if usage.get("cache_write_tokens") is not None:
             cache_write_reported_calls += 1
         cal = ev.get("context_calibration_ratio")
-        if isinstance(cal, int | float) and not isinstance(cal, bool) and cal > 0:
+        if (
+            isinstance(cal, int | float)
+            and not isinstance(cal, bool)
+            and math.isfinite(cal)
+            and cal > 0
+        ):
             cal_ratios.append(float(cal))
         trimmed = ev.get("context_trimmed")
         if isinstance(trimmed, dict):
@@ -84,9 +100,14 @@ def inspect_context(store: SessionStore, session_id: str) -> dict[str, Any]:
                 newly_folded_events += 1
 
     n_main = len(main_ok)
-    break_count = len(prefix_analysis["prefix_breaks"])
-    cache_complete = n_main > 0 and cache_reported_calls == n_main and total_prompt > 0
-    hit_rate_val = round(total_cached / total_prompt, 4) if cache_complete else None
+    break_count = len(prefix_analysis["prefix_break_candidates"])
+    cache_complete = (
+        n_main > 0
+        and prompt_observed == n_main
+        and cache_covered_tokens == total_prompt
+        and total_prompt > 0
+    )
+    hit_rate_val = round(total_cached / cache_covered_tokens, 4) if cache_covered_tokens else None
     break_rate_val = round(break_count / n_main, 4) if n_main > 0 else None
     cal_p50_val = round(float_percentile(cal_ratios, 0.5), 3) if cal_ratios else None
 
@@ -103,8 +124,13 @@ def inspect_context(store: SessionStore, session_id: str) -> dict[str, Any]:
             "ratio": round(prompt_observed / n_main, 4) if n_main > 0 else 0.0,
         },
         "quality": _quality_from_coverage(n_main, prompt_observed),
+        "context": {
+            "last_prompt_tokens": last_prompt_tokens,
+            "cumulative_prompt_tokens": total_prompt,
+            "window_limit_tokens": None,
+        },
         "prefix_break_reasons": prefix_analysis["prefix_break_reasons"],
-        "prefix_breaks": prefix_analysis["prefix_breaks"],
+        "prefix_breaks": prefix_analysis["prefix_break_candidates"],
         "rolling_fold": {
             "events_with_stock_folds": stock_fold_events,
             "events_with_new_folds": newly_folded_events,
@@ -113,11 +139,20 @@ def inspect_context(store: SessionStore, session_id: str) -> dict[str, Any]:
         "metrics": {
             "cache_hit_rate": metric_envelope(
                 hit_rate_val,
-                numerator=total_cached if cache_complete else None,
-                denominator=total_prompt if cache_complete else None,
-                unknown=not cache_complete,
+                numerator=total_cached if cache_covered_tokens else None,
+                denominator=cache_covered_tokens or None,
+                unknown=hit_rate_val is None,
                 confidence="high" if cache_complete else "low",
-                basis="measured" if cache_complete else None,
+                basis="measured" if cache_covered_tokens else None,
+                extra={
+                    "coverage": cache_covered_tokens / total_prompt if total_prompt else None,
+                    "quality": "complete"
+                    if cache_complete
+                    else "partial"
+                    if cache_covered_tokens
+                    else "unknown",
+                    "full_rate_unknown": not cache_complete,
+                },
             ),
             "prefix_break_rate": metric_envelope(
                 break_rate_val,
@@ -125,7 +160,8 @@ def inspect_context(store: SessionStore, session_id: str) -> dict[str, Any]:
                 denominator=n_main if n_main > 0 else None,
                 unknown=n_main == 0,
                 confidence="high" if n_main > 0 else "low",
-                basis="measured" if n_main > 0 else None,
+                basis="estimated" if n_main > 0 else None,
+                note="local_assembly_candidates_not_wire_cache_misses",
             ),
             "calibration_ratio_p50": metric_envelope(
                 cal_p50_val,
@@ -146,6 +182,10 @@ def inspect_calls(
     prices: Mapping[str, ModelPrice] | None = None,
 ) -> dict[str, Any]:
     """离线诊断单会话的逐次 LLM 调用账本、缓存写入统计与费用覆盖率。"""
+    if not store.exists(session_id):
+        from xsgent.agent.session import SessionError
+
+        raise SessionError(f"会话不存在：{session_id}")
     events = store.read_events(session_id)
     llm_events = [ev for ev in events if ev.get("type") == "llm/call"]
     agg = aggregate_tokens_and_cost(events, llm_events, [], prices=prices)
@@ -188,7 +228,23 @@ def inspect_calls(
     total_calls = len(llm_events)
     cost_cov = agg["cost_coverage"]
     main_cost = agg["main_cost"]
-    cost_known = bool(cost_cov.get("complete")) and isinstance(main_cost, dict)
+    # This view enumerates logical calls, not physical attempt billing. A retry
+    # or missing usage prevents a complete-cost claim even when final usage exists.
+    attempts = [ev for ev in events if ev.get("type") == "llm/attempt"]
+    cost_known = (
+        bool(cost_cov.get("complete"))
+        and isinstance(main_cost, dict)
+        and main_cost.get("currency", "").upper() == "USD"
+        and measured_calls == total_calls
+        and total_calls > 0
+        and all(
+            not ev.get("retry_count")
+            and not ev.get("param_fallback_count")
+            and (ev.get("purpose") or "main") == "main"
+            for ev in llm_events
+        )
+        and not any(ev.get("status") not in ("ok", "success", "completed") for ev in attempts)
+    )
     known_cost_val = (
         round(float(main_cost.get("total_cost", 0.0) or 0.0), 6) if cost_known else None
     )
@@ -229,10 +285,24 @@ def inspect_calls(
                 known_cost_val,
                 unknown=not cost_known,
                 confidence="high" if cost_known else "low",
-                basis="measured" if cost_known else None,
+                basis="estimated" if cost_known else None,
+                note="local_price_estimate_logical_calls_only",
             ),
         },
         "calls": rows,
+        "attempts": [
+            {
+                "request_id": ev.get("request_id"),
+                "attempt": _optional_nonneg_int(ev.get("attempt")),
+                "retry_layer": ev.get("retry_layer"),
+                "bottom_level_attempts": _optional_nonneg_int(ev.get("bottom_level_attempts")),
+                "status": ev.get("status"),
+                "duration_ms": _optional_nonneg_int(ev.get("duration_ms")),
+                "billing": "unknown",
+            }
+            for ev in attempts
+        ],
+        "billing_scope": "logical_calls_only_not_complete_physical_attempt_ledger",
     }
 
 
@@ -242,6 +312,8 @@ def format_context_diagnostics_text(doc: Mapping[str, Any]) -> str:
     hit = metrics["cache_hit_rate"]
     brk = metrics["prefix_break_rate"]
     hit_str = "unknown" if hit["unknown"] else f"{hit['value'] * 100:.1f}%"
+    if not hit["unknown"] and hit.get("full_rate_unknown"):
+        hit_str += f"（已观测部分，覆盖 {hit['coverage'] * 100:.1f}%）"
     brk_str = "unknown" if brk["unknown"] else f"{brk['value'] * 100:.1f}%"
     lines = [
         f"Context Diagnostics ({doc['session_id']})",

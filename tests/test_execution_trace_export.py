@@ -95,9 +95,7 @@ def test_execution_trace_is_opt_in_default_off(tmp_path: Path) -> None:
     ws.mkdir()
     _seed_trace_session(store, ws)
 
-    _preview, files, manifest, _report, _warnings = build_scoped_artifacts(
-        store, ExportSelection()
-    )
+    _preview, files, manifest, _report, _warnings = build_scoped_artifacts(store, ExportSelection())
     assert "execution_trace" not in manifest["included_sections"]
     assert "traces/execution_trace.chrome.json" not in files
     assert "traces/trace_summary.json" not in files
@@ -215,3 +213,46 @@ def test_execution_trace_respects_cancellation(tmp_path: Path) -> None:
             ),
             cancelled=cancel_soon,
         )
+
+
+def test_trace_rejects_arbitrary_enum_values_and_unknown_clock() -> None:
+    from xsgent.app.audit.trace_export import project_execution_trace
+
+    canary = "SECRET_FIELD_NOT_ALLOWED_123"
+    events = [
+        {
+            "type": "llm/call",
+            "at": "2026-12-30T09:00:00Z",
+            "duration_ms": 3000,
+            "purpose": canary,
+            "status": canary,
+            "protocol": canary,
+            "finish_reason": canary,
+            "prefix_break_reason": canary,
+        },
+        {
+            "type": "tool/executed",
+            "at": "2026-12-30T09:00:02Z",
+            "duration_ms": 100,
+            "tool": canary,
+            "status": canary,
+            "reason_code": canary,
+        },
+        {"type": "compaction", "at": "2026-12-30T09:00:03Z", "trigger": canary},
+        {"type": "llm/call", "duration_ms": 10},
+        {
+            "type": "turn/completed",
+            "at": "2026-12-30T09:00:03Z",
+            "active_ms": 100,
+            "outcome": canary,
+        },
+    ]
+    trace, summary = project_execution_trace(
+        [("SESSION_1", events)], alias_fn=lambda k, _: f"{k}_1"
+    )
+    assert canary not in json.dumps((trace, summary))
+    assert summary["missing_timestamp_count"] == 1
+    llm = next(e for e in trace["traceEvents"] if e.get("cat") == "llm")
+    assert llm["ts"] == 0 and llm["dur"] == 3_000_000
+    assert next(e for e in trace["traceEvents"] if e.get("cat") == "turn")["ph"] == "i"
+    assert trace["metadata"]["cross_session_clock_aligned"] is False

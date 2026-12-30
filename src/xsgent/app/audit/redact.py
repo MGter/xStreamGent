@@ -1437,6 +1437,7 @@ def project_session_stats_only(
                     raw_row.get("output_tokens", raw_row.get("completion_tokens"))
                 ),
                 "cached_tokens": number(raw_row.get("cached_tokens")),
+                "cache_write_tokens": number(raw_row.get("cache_write_tokens")),
                 "reasoning_tokens": number(raw_row.get("reasoning_tokens")),
                 "total_tokens": number(raw_row.get("total_tokens")),
             }
@@ -1576,6 +1577,9 @@ def project_session_stats_only(
             "input_tokens": number(usage.get("input_tokens", usage.get("prompt_tokens"))),
             "output_tokens": number(usage.get("output_tokens", usage.get("completion_tokens"))),
             "cached_tokens": number(usage.get("cached_tokens")),
+            "main_cache_write_tokens": number(tc.get("cache_write_tokens")),
+            "main_cache_write_5m_tokens": number(tc.get("cache_write_5m_tokens")),
+            "main_cache_write_1h_tokens": number(tc.get("cache_write_1h_tokens")),
             "reasoning_tokens": number(usage.get("reasoning_tokens")),
             "total_tokens": number(usage.get("total_tokens")),
             **({"by_model": safe_by_model} if safe_by_model else {}),
@@ -1590,6 +1594,11 @@ def project_session_stats_only(
             "compaction_count": compaction_count,
             "max_prompt_tokens": max_prompt,
             "avg_prompt_tokens": avg_prompt,
+            **(
+                {"cache_write_reporting_coverage": coverage}
+                if (coverage := _safe_rate(cc.get("cache_write_reporting_coverage"))) is not None
+                else {}
+            ),
         },
         "diagnostics": {
             "health_score": number(diag.get("health_score")),

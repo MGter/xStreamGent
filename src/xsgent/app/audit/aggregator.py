@@ -752,6 +752,10 @@ def build_session_audit(
             "subagent_cost": econ["subagent_cost"],
             "aux_cost": econ["aux_cost"],
             "cost_coverage": econ["cost_coverage"],
+            "cache_write_tokens": econ["cache_write_tokens"],
+            "cache_write_5m_tokens": econ["cache_write_5m_tokens"],
+            "cache_write_1h_tokens": econ["cache_write_1h_tokens"],
+            "cache_write_cost_envelope": econ["cache_write_cost_envelope"],
         },
         "commands": tc_bundle["commands"],
         "tools": tc_bundle["tools"],
@@ -770,6 +774,7 @@ def build_session_audit(
         "context_and_cache": {
             "cache_hit_rate": econ["cache_hit_rate"],
             "cache_reporting_coverage": econ["cache_reporting_coverage"],
+            "cache_write_reporting_coverage": econ["cache_write_reporting_coverage"],
             "observed_cache_hit_rate": econ["observed_cache_hit_rate"],
             "compactions": compactions,
             **cache_doc,

@@ -202,6 +202,7 @@ def test_backfills_missing_model_and_date_from_llm_call_and_session_model(
                 "completion_tokens": 50,
                 "total_tokens": 150,
                 "cached_tokens": 20,
+                "cache_write_tokens": 40,
             },
             {
                 "type": "llm/call",
@@ -237,6 +238,7 @@ def test_backfills_missing_model_and_date_from_llm_call_and_session_model(
                 model="filled-model",
                 input_per_million=2.0,
                 cached_input_per_million=0.5,
+                cache_write_per_million=3.0,
                 output_per_million=4.0,
                 currency="USD",
             ),
@@ -245,7 +247,7 @@ def test_backfills_missing_model_and_date_from_llm_call_and_session_model(
     overview = build_usage_overview(store, settings=settings, include_temp=True, today=d_call)
     models = {m["model"]: m for m in overview["models"]}
     assert models["filled-model"]["totalTokens"] == 150
-    assert models["filled-model"]["cost"] is not None
+    assert models["filled-model"]["cost"] == "$0.000410"
     assert models["inherited-model"]["totalTokens"] == 300
     assert models[UNKNOWN_MODEL]["totalTokens"] == 1000
     # 最常用模型优先选已知模型，忽略未知模型

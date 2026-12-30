@@ -171,3 +171,29 @@ def test_cli_audit_inspect_context_and_calls_json_and_text(tmp_path: Path) -> No
     )
     assert res_text.exit_code == 0, res_text.output
     assert "Context Diagnostics" in res_text.output
+
+
+def test_partial_cache_coverage_is_not_global_hit_rate(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    for covered, cached in ((1000, 800), (0, 0)):
+        session.record_telemetry(
+            "llm/call",
+            {
+                "purpose": "main",
+                "status": "ok",
+                "model": "test",
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "cached_tokens": cached,
+                    "cache_observed_prompt_tokens": covered,
+                },
+            },
+        )
+    doc = inspect_context(store, session.id)
+    metric = doc["metrics"]["cache_hit_rate"]
+    assert metric["value"] == 0.8
+    assert metric["coverage"] == 0.5
+    assert metric["full_rate_unknown"] is True
+    assert doc["context"]["last_prompt_tokens"] == 1000
+    assert doc["context"]["cumulative_prompt_tokens"] == 2000

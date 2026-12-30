@@ -236,11 +236,57 @@ class TokenUsage:
 
     @property
     def uncached_tokens(self) -> int:
-        """输入里既未命中缓存也未写入缓存的普通输入 token 数。"""
-        prompt = max(self.prompt_tokens, 0)
-        cached = min(max(self.cached_tokens, 0), prompt)
-        cache_write = min(max(self.cache_write_tokens or 0, 0), max(0, prompt - cached))
-        return prompt - cached - cache_write
+        """未命中输入（含缓存写入），保留原有观测口径。"""
+        return max(0, self.prompt_tokens - max(0, self.cached_tokens))
+
+    @property
+    def ordinary_input_tokens(self) -> int:
+        """互斥计价的普通输入，不含缓存读取和已观测写入。"""
+        return max(0, self.uncached_tokens - max(0, self.cache_write_tokens or 0))
+
+    def cache_write_price_known(self, price: ModelPrice) -> bool:
+        """未知/矛盾的写入计量或价格不能用于预算授权。"""
+        total = self.cache_write_tokens
+        w5 = self.cache_write_5m_tokens or 0
+        w1 = self.cache_write_1h_tokens or 0
+        if (
+            self.cache_write_observed_prompt_tokens is not None
+            and total is not None
+            and self.observed_cache_write_prompt_tokens != max(self.prompt_tokens, 0)
+        ):
+            return False
+        if total is None:
+            return not (
+                w5
+                or w1
+                or any(
+                    v is not None
+                    for v in (
+                        price.cache_write_per_million,
+                        price.cache_write_5m_per_million,
+                        price.cache_write_1h_per_million,
+                    )
+                )
+            )
+        if not (0 <= total <= self.uncached_tokens and w5 >= 0 and w1 >= 0 and w5 + w1 <= total):
+            return False
+        generic = price.cache_write_per_million
+        rates = (
+            (
+                w5,
+                price.cache_write_5m_per_million
+                if price.cache_write_5m_per_million is not None
+                else generic,
+            ),
+            (
+                w1,
+                price.cache_write_1h_per_million
+                if price.cache_write_1h_per_million is not None
+                else generic,
+            ),
+            (total - w5 - w1, generic),
+        )
+        return all(n == 0 or (r is not None and math.isfinite(r) and r >= 0) for n, r in rates)
 
 
 @dataclass(frozen=True)
@@ -347,9 +393,7 @@ def _merge_stream_usage(prev: TokenUsage | None, raw: Any) -> TokenUsage:
         cached = prev.cached_tokens
         cache_reported = prev.cache_reported
     reasoning = int(raw_reasoning) if raw_reasoning is not None else prev.reasoning_tokens
-    cache_write = (
-        int(raw_cache_write) if raw_cache_write is not None else prev.cache_write_tokens
-    )
+    cache_write = int(raw_cache_write) if raw_cache_write is not None else prev.cache_write_tokens
     return TokenUsage(
         prompt_tokens=prompt,
         completion_tokens=completion,
@@ -931,7 +975,9 @@ class SpendBudget:
     unknown: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _outstanding: dict[str, tuple[SpendReservation, bool]] = field(
-        default_factory=dict, init=False, repr=False,
+        default_factory=dict,
+        init=False,
+        repr=False,
     )
     _changed: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
@@ -1010,8 +1056,14 @@ class SpendBudget:
             if sent:
                 pre = self.spent
                 if usage is not None and (
-                    min(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens,
-                        usage.cached_tokens, usage.reasoning_tokens) < 0
+                    min(
+                        usage.prompt_tokens,
+                        usage.completion_tokens,
+                        usage.total_tokens,
+                        usage.cached_tokens,
+                        usage.reasoning_tokens,
+                    )
+                    < 0
                     or usage.cached_tokens > usage.prompt_tokens
                 ):
                     usage = None
@@ -1040,7 +1092,18 @@ class SpendBudget:
                 for rate in (
                     price.input_per_million,
                     price.output_per_million,
-                    price.cached_input_per_million or 0.0,
+                    price.cached_input_per_million
+                    if price.cached_input_per_million is not None
+                    else 0.0,
+                    price.cache_write_per_million
+                    if price.cache_write_per_million is not None
+                    else 0.0,
+                    price.cache_write_5m_per_million
+                    if price.cache_write_5m_per_million is not None
+                    else 0.0,
+                    price.cache_write_1h_per_million
+                    if price.cache_write_1h_per_million is not None
+                    else 0.0,
                 )
             )
         ):
@@ -1054,7 +1117,7 @@ class SpendBudget:
             raise BudgetLimitError(self.message())
 
     def charge(self, usage: TokenUsage | None, price: ModelPrice) -> None:
-        if usage is None:
+        if usage is None or not usage.cache_write_price_known(price):
             self.unknown = True
             self._wake_waiters()
             return

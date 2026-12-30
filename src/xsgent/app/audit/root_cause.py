@@ -601,7 +601,19 @@ def _priceable_usage(request: Mapping[str, Any], rate: ModelPrice) -> TokenUsage
         )
     ):
         return None
-    return TokenUsage(prompt_tokens=prompt, completion_tokens=output, cached_tokens=cached)
+    for field in ("cache_write_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens"):
+        v = source.get(field)
+        if v is not None and (type(v) is not int or v < 0):
+            return None
+    usage = TokenUsage(
+        prompt_tokens=prompt,
+        completion_tokens=output,
+        cached_tokens=cached,
+        cache_write_tokens=source.get("cache_write_tokens"),
+        cache_write_5m_tokens=source.get("cache_write_5m_tokens"),
+        cache_write_1h_tokens=source.get("cache_write_1h_tokens"),
+    )
+    return usage if usage.cache_write_price_known(rate) else None
 
 
 def _resolve_root_task(task_id: str, parent_by_task: Mapping[str, str]) -> str:

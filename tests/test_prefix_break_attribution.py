@@ -144,8 +144,9 @@ def test_audit_context_roi_attributes_prefix_breaks_without_stock_double_count()
         "schema_change": 1,
         "model_or_route_change": 1,
     }
-    assert len(res["prefix_breaks"]) == 3
-    assert [b["reason"] for b in res["prefix_breaks"]] == [
+    assert len(res["prefix_break_candidates"]) == 3
+    assert len(res["prefix_breaks"]) == 1
+    assert [b["reason"] for b in res["prefix_break_candidates"]] == [
         "rolling_tool_fold",
         "schema_change",
         "model_or_route_change",

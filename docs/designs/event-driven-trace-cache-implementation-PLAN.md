@@ -1,6 +1,6 @@
 # xStreamGent Trace 剖析、缓存/预算机制与事件内核实施手册（审定 v1.3，增量候选）
 
-- **源码基准**：`v0.35.0`（`18ab23137881eaef09f4e9837fbc844db8aa8d69`，2026-12-30）；[历史 CI 4/5](https://github.com/MGter/xStreamGent/actions/runs/52785346520)，Linux 3494 通过 / 25 跳过 / 1 失败，其余四组通过。历史基准；v0.36.1（ed10d19）已核验 [CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52800832139)，M0 原生门禁已通过；切片 1A/1B/1C 及后续仍未实施（09 受限原语见文末）。
+- **源码基准**：`v0.35.0`（`18ab23137881eaef09f4e9837fbc844db8aa8d69`，2026-12-30）；[历史 CI 4/5](https://github.com/MGter/xStreamGent/actions/runs/52785346520)，Linux 3494 通过 / 25 跳过 / 1 失败，其余四组通过。历史基准；v0.36.1（ed10d19）已核验 [CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52800832139)，M0 原生门禁已通过；v0.37.0 接入切片 1A/1B/1C 与 D1 的首批能力（详见下方实施记录），后续仍按证据准入；09 受限原语见文末。
 - **前置关联**：[0048 路线图](0048-evidence-first-roadmap-PLAN.md)、[loop 收敛实施手册](loop-core-consolidation-PLAN.md)、[LLM 原生操作系统内核设计 v1.2](event-driven-execution-kernel-PLAN.md)、[0039 Micro-Fork 候选](0039-cache-aware-micro-fork-CANDIDATE.md)。
 - **执行策略**：M0 止血 → 切片 1（P-TRACE-0/C0）→ 冻结可复核的 E1-A 对照基准。切片 2（C1/C2）以默认不变的候选开关实现并作 E1-B 独立配对；切片 3 形成裁决。切片 4（E3/E4/C3）按各自证据和前置门禁解锁，不将所有机制绑在单次吞吐或多 Agent 收益上。每个切片独立 PR、独立单测、独立回退验证，绝不另起平行调度框架或第二份账本。
 
@@ -238,3 +238,7 @@ uv run pytest -q \
 解锁前置：1B 的可信物理 attempt 计价账本、实际可证明的 provider/路由输出限制、有限重试预算、唯一 reservation ID 的幂等结算、取消前/后发包区别、同客户端并发隔离、跨分支预算所有权，且保持无可信估计时的旧串行退路；所有真实支出先入账再决定是否发下一个请求。验证四请求同时超预算负例（已扩充现有 `test_budget_is_shared_between_real_model_clients`）、工厂失败释放、重复/迟到 reconcile、未发包取消不产生未知费用、有发包无 usage 立即关闭后续授权，并在合成测试和真实 E1 授权下分别评测。不能仅凭请求并发时长或 reserved=0 宣称安全。
 
 **v0.36.1 执行记录：** 已补可信上界的费用 reservation/mark_sent/settle、唯一身份与取消安全释放，等待事件同步唤醒，真实不明使用量 fail-closed，旧串行 admission 与预留不可互相越过。Token 外部请求同样支持独立预留与对账；有活跃发送的持久状态先写未知标记，写失败禁止发送，崩溃恢复时不能自动认为消费为零。没有在正常模型请求或 SignalRouter 的候选估算路径启用这套并发能力；不改变默认预算行为。通过合成与既有预算/分支/提问专项 131 通过、终版预留与现有四路串行回归 14/14、修改范围 Pyright 零错误。真实接线仍依上面 C0 门禁，缺乏可信上界时不得靠任意 tokenizer 估算启用。
+
+### v0.37.0 Slice 1 首批集成记录（2026-12-31）
+
+四补丁集成后修订费用未知/预算结算、未命中与普通输入量纲、TTL 价格、增量统计、局部前缀候选去重、Trace 枚举白名单/时间域/匿名 ID、CLI/Web 显式 opt-in 与诊断覆盖率。首批可实际使用，不能宣称全部 1A/B/C 已闭环。后续精确物理 attempt 计价与安全发送上界、有效 wire 前缀证据、超大 Trace 流式写和独立 Perfetto 查看器验收仍需完成。现有 serial_admission 不变；未经 E1 与实际 provider/预算安全门禁，不开启真实并发、自动唤醒或默认缓存策略变更。具体验证状态见 [current-status](../current-status.md)。

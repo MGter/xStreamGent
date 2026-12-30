@@ -85,9 +85,9 @@ export function auditExportReducer(state, action) {
 
     case 'TOGGLE_SECTION': {
       const key = String(action.section || '');
-      const valid = ['model', 'harness', 'user', 'rsi'];
+      const valid = ['model', 'harness', 'user', 'rsi', 'execution_trace'];
       if (!valid.includes(key)) return state;
-      const cur = Array.isArray(state.includeSections) ? state.includeSections : valid;
+      const cur = Array.isArray(state.includeSections) ? state.includeSections : ['model', 'harness', 'user', 'rsi'];
       const next = cur.includes(key)
         ? cur.filter((item) => item !== key)
         : valid.filter((item) => cur.includes(item) || item === key);

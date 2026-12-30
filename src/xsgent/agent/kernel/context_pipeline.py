@@ -67,7 +67,7 @@ def classify_prefix_break_reason(
         return "security_or_privacy_epoch"
     if model_or_route_changed:
         return "model_or_route_change"
-    if any("tool" in s or "schema" in s or "工具" in s for s in sections):
+    if any(s in {"tools", "tool_schema", "schema", "工具定义"} for s in sections):
         return "schema_change"
     if newly_folded_count > 0:
         return "rolling_tool_fold"
@@ -198,7 +198,7 @@ class ContextPipeline:
         newly_folded = tuple(
             cid for cid in current_folded if cid not in self._seen_folded_tool_call_ids
         )
-        self._seen_folded_tool_call_ids.update(current_folded)
+        self._seen_folded_tool_call_ids = set(current_folded)
         hard_shortened = max(0, trimmed.shortened_tool_messages - trimmed.rolling_compacted_tools)
         hard_trimmed = bool(trimmed.dropped_turns or hard_shortened or trimmed.dropped_messages)
         reason = classify_prefix_break_reason(

@@ -11,11 +11,13 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from xsgent.agent.cost import calculate_cost
+from xsgent.agent.kernel.contracts import PREFIX_BREAK_REASONS
 from xsgent.app.audit.events import event_paths, parse_iso
 from xsgent.config import ModelPrice
 from xsgent.llm import TokenUsage
@@ -45,14 +47,16 @@ _HARNESS_EVENT_TYPES = frozenset(
 
 
 def _event_epoch_us(ev: Mapping[str, Any]) -> int | None:
-    dt = parse_iso(ev.get("at") or ev.get("started_at"))
-    if dt is None:
+    dt = parse_iso(ev.get("at"))
+    if dt is None or dt.tzinfo is None:
         return None
     return round(dt.timestamp() * 1_000_000)
 
 
 def _nonneg_ms(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if not math.isfinite(value):
         return None
     iv = round(float(value))
     return iv if iv >= 0 else None
@@ -64,6 +68,15 @@ def _optional_nonneg_int(value: Any) -> int | None:
     return value if value >= 0 else None
 
 
+def _enum(value: Any, allowed: Sequence[str]) -> str:
+    return value if isinstance(value, str) and value in allowed else "unknown"
+
+
+def _duration(ev: Mapping[str, Any]) -> int | None:
+    # active_ms excludes waits and cannot define a wall-time span.
+    return _nonneg_ms(ev.get("duration_ms"))
+
+
 def _llm_cost_usd(
     model: str | None,
     usage_dict: Mapping[str, Any],
@@ -72,20 +85,27 @@ def _llm_cost_usd(
     if not model:
         return None, True
     rate = prices.get(model)
-    if rate is None:
-        return None, True
+    if rate is None or rate.currency.upper() != "USD":
+        return None, False
+    if any(
+        _optional_nonneg_int(usage_dict.get(k)) is None
+        for k in ("prompt_tokens", "completion_tokens")
+    ):
+        return None, False
     usage = TokenUsage(
-        prompt_tokens=max(0, int(usage_dict.get("prompt_tokens") or 0)),
-        completion_tokens=max(0, int(usage_dict.get("completion_tokens") or 0)),
-        total_tokens=max(0, int(usage_dict.get("total_tokens") or 0)),
-        cached_tokens=max(0, int(usage_dict.get("cached_tokens") or 0)),
-        reasoning_tokens=max(0, int(usage_dict.get("reasoning_tokens") or 0)),
+        prompt_tokens=(_optional_nonneg_int(usage_dict.get("prompt_tokens")) or 0),
+        completion_tokens=(_optional_nonneg_int(usage_dict.get("completion_tokens")) or 0),
+        total_tokens=(_optional_nonneg_int(usage_dict.get("total_tokens")) or 0),
+        cached_tokens=(_optional_nonneg_int(usage_dict.get("cached_tokens")) or 0),
+        reasoning_tokens=(_optional_nonneg_int(usage_dict.get("reasoning_tokens")) or 0),
         cache_write_tokens=_optional_nonneg_int(usage_dict.get("cache_write_tokens")),
         cache_write_5m_tokens=_optional_nonneg_int(usage_dict.get("cache_write_5m_tokens")),
         cache_write_1h_tokens=_optional_nonneg_int(usage_dict.get("cache_write_1h_tokens")),
     )
     breakdown = calculate_cost(usage, rate)
-    return round(breakdown.total_cost, 8), breakdown.cache_write_cost_known
+    if not breakdown.cache_write_cost_known or not math.isfinite(breakdown.total_cost):
+        return None, False
+    return round(breakdown.total_cost, 8), True
 
 
 def project_execution_trace(
@@ -95,23 +115,14 @@ def project_execution_trace(
     include_cost: bool = False,
     prices: Mapping[str, ModelPrice] | None = None,
     check_cancelled: Callable[[], None] | None = None,
+    pid_offset: int = 0,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """将已选会话事件白名单投影为 Chrome Trace JSON 与统计摘要。"""
     rate_map = prices or {}
-    # 计算整个导出集的最早时间戳作为相对微秒原点（不暴露绝对墙钟）。
-    min_epoch_us: int | None = None
-    for _sess_alias, events in sessions:
-        if check_cancelled is not None:
-            check_cancelled()
-        for ev in events:
-            ts = _event_epoch_us(ev)
-            if ts is not None and (min_epoch_us is None or ts < min_epoch_us):
-                min_epoch_us = ts
-    origin_us = min_epoch_us or 0
-
     trace_events: list[dict[str, Any]] = []
     span_count = 0
     incomplete_span_count = 0
+    missing_timestamp_count = 0
     llm_spans = 0
     tool_spans = 0
     harness_spans = 0
@@ -123,7 +134,7 @@ def project_execution_trace(
     known_cost_sum = 0.0
     cost_observed_calls = 0
 
-    for pid, (sess_alias, events) in enumerate(sessions, start=1):
+    for pid, (_sess_alias, events) in enumerate(sessions, start=pid_offset + 1):
         if check_cancelled is not None:
             check_cancelled()
         trace_events.append(
@@ -132,7 +143,7 @@ def project_execution_trace(
                 "pid": pid,
                 "tid": 0,
                 "name": "process_name",
-                "args": {"name": sess_alias},
+                "args": {"name": f"SESSION_{pid:03d}"},
             }
         )
         for tid, lane_name in _LANE_NAMES:
@@ -146,6 +157,25 @@ def project_execution_trace(
                 }
             )
 
+        # 每个会话独立墙钟域；最早的可导出跨度起点为原点，不截断早期跨度。
+        # 相对墙钟 + 真实耗时只能派生时间轴，不能证明跨会话时钟同步或因果。
+        starts: list[int] = []
+        for ev in events:
+            if check_cancelled is not None:
+                check_cancelled()
+            if ev.get("type") not in (
+                *_HARNESS_EVENT_TYPES,
+                "llm/call",
+                "tool/executed",
+                "turn/completed",
+                "turn/claim",
+            ):
+                continue
+            ts = _event_epoch_us(ev)
+            if ts is not None:
+                dur = _duration(ev)
+                starts.append(ts - (dur or 0) * 1000)
+        origin_us = min(starts, default=0)
         completed_turns: set[str] = set()
         for ev in events:
             if ev.get("type") == "turn/completed":
@@ -153,7 +183,6 @@ def project_execution_trace(
                 if isinstance(tid_raw, str) and tid_raw:
                     completed_turns.add(tid_raw)
 
-        seq_cursor_us = 0
         for ev in events:
             if check_cancelled is not None:
                 check_cancelled()
@@ -162,11 +191,35 @@ def project_execution_trace(
                 continue
 
             raw_epoch = _event_epoch_us(ev)
-            rel_us = max(0, raw_epoch - origin_us) if raw_epoch is not None else seq_cursor_us
-            seq_cursor_us = max(seq_cursor_us, rel_us)
+            if kind not in (
+                *_HARNESS_EVENT_TYPES,
+                "llm/call",
+                "tool/executed",
+                "turn/completed",
+                "turn/claim",
+            ):
+                continue
+            if raw_epoch is None:
+                missing_timestamp_count += 1
+                continue
+            rel_us = raw_epoch - origin_us
 
             if kind == "llm/call":
-                purpose = str(ev.get("purpose") or "main")
+                purpose = _enum(
+                    ev.get("purpose") or "main",
+                    (
+                        "main",
+                        "branch",
+                        "router",
+                        "compaction",
+                        "suggest",
+                        "digest",
+                        "verify",
+                        "title",
+                        "goal",
+                        "web_digest",
+                    ),
+                )
                 raw_model = ev.get("model")
                 model_str = str(raw_model) if isinstance(raw_model, str) and raw_model else None
                 model_alias = alias_fn("MODEL", model_str) if model_str else None
@@ -174,17 +227,34 @@ def project_execution_trace(
                 usage_dict: Mapping[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
                 cw_val = _optional_nonneg_int(usage_dict.get("cache_write_tokens"))
                 if cw_val is not None:
-                    cache_write_total = cw_val if cache_write_total is None else (
-                        cache_write_total + cw_val
+                    cache_write_total = (
+                        cw_val if cache_write_total is None else (cache_write_total + cw_val)
                     )
 
-                reason = ev.get("prefix_break_reason")
+                reason = (
+                    _enum(ev.get("prefix_break_reason"), PREFIX_BREAK_REASONS)
+                    if ev.get("prefix_break_reason") is not None
+                    else None
+                )
                 if isinstance(reason, str) and reason and reason != "none":
                     prefix_break_reasons[reason] += 1
 
                 args: dict[str, Any] = {
                     "purpose": purpose,
-                    "status": str(ev.get("status") or "unknown"),
+                    "status": _enum(
+                        ev.get("status"),
+                        (
+                            "ok",
+                            "error",
+                            "cancelled",
+                            "timeout",
+                            "failed",
+                            "completed",
+                            "denied",
+                            "blocked",
+                            "interrupted",
+                        ),
+                    ),
                 }
                 if isinstance(ev.get("step"), int):
                     args["step"] = ev["step"]
@@ -193,9 +263,33 @@ def project_execution_trace(
                 if model_alias:
                     args["model"] = model_alias
                 if isinstance(ev.get("protocol"), str) and ev["protocol"]:
-                    args["protocol"] = ev["protocol"]
+                    args["protocol"] = _enum(
+                        ev["protocol"],
+                        (
+                            "anthropic",
+                            "openai",
+                            "openai_compatible",
+                            "responses",
+                            "gemini",
+                            "chat",
+                            "chat_completions",
+                        ),
+                    )
                 if isinstance(ev.get("finish_reason"), str) and ev["finish_reason"]:
-                    args["finish_reason"] = ev["finish_reason"]
+                    args["finish_reason"] = _enum(
+                        ev["finish_reason"],
+                        (
+                            "stop",
+                            "length",
+                            "tool_calls",
+                            "end_turn",
+                            "max_tokens",
+                            "tool_use",
+                            "content_filter",
+                            "error",
+                            "cancelled",
+                        ),
+                    )
                 if isinstance(reason, str) and reason:
                     args["prefix_break_reason"] = reason
                 if isinstance(ev.get("retry_count"), int):
@@ -225,7 +319,7 @@ def project_execution_trace(
                 dur_ms = _nonneg_ms(ev.get("duration_ms"))
                 if dur_ms is not None:
                     dur_us = dur_ms * 1000
-                    start_us = max(0, rel_us - dur_us)
+                    start_us = rel_us - dur_us
                     trace_events.append(
                         {
                             "ph": "X",
@@ -259,13 +353,37 @@ def project_execution_trace(
                     llm_spans += 1
 
             elif kind == "tool/executed":
-                tool_name = str(ev.get("tool") or ev.get("name") or "tool")
+                tool_name = alias_fn("TOOL", str(ev.get("tool") or ev.get("name") or "tool"))
                 args = {
                     "tool": tool_name,
-                    "status": str(ev.get("status") or "unknown"),
+                    "status": _enum(
+                        ev.get("status"),
+                        (
+                            "ok",
+                            "error",
+                            "cancelled",
+                            "timeout",
+                            "failed",
+                            "completed",
+                            "denied",
+                            "blocked",
+                            "interrupted",
+                        ),
+                    ),
                 }
                 if isinstance(ev.get("reason_code"), str) and ev["reason_code"]:
-                    args["reason_code"] = ev["reason_code"]
+                    args["reason_code"] = _enum(
+                        ev["reason_code"],
+                        (
+                            "OK",
+                            "NONZERO_EXIT",
+                            "TIMEOUT",
+                            "CANCELLED",
+                            "PATH_OUT_OF_BOUNDS",
+                            "FILE_NOT_FOUND",
+                            "PERMISSION_DENIED",
+                        ),
+                    )
                 if isinstance(ev.get("call_id"), str) and ev["call_id"]:
                     args["call_id"] = alias_fn("CALL", ev["call_id"])
                 if isinstance(ev.get("turn_id"), str) and ev["turn_id"]:
@@ -281,7 +399,7 @@ def project_execution_trace(
                 dur_ms = _nonneg_ms(ev.get("duration_ms"))
                 if dur_ms is not None:
                     dur_us = dur_ms * 1000
-                    start_us = max(0, rel_us - dur_us)
+                    start_us = rel_us - dur_us
                     trace_events.append(
                         {
                             "ph": "X",
@@ -319,11 +437,22 @@ def project_execution_trace(
                 if isinstance(ev.get("turn_id"), str) and ev["turn_id"]:
                     args["turn_id"] = alias_fn("TURN", ev["turn_id"])
                 if isinstance(ev.get("outcome"), str) and ev["outcome"]:
-                    args["outcome"] = ev["outcome"]
-                dur_ms = _nonneg_ms(ev.get("duration_ms") or ev.get("active_ms"))
+                    args["outcome"] = _enum(
+                        ev["outcome"],
+                        (
+                            "completed",
+                            "failed",
+                            "cancelled",
+                            "timed_out",
+                            "interrupted",
+                            "ok",
+                            "error",
+                        ),
+                    )
+                dur_ms = _duration(ev)
                 if dur_ms is not None:
                     dur_us = dur_ms * 1000
-                    start_us = max(0, rel_us - dur_us)
+                    start_us = rel_us - dur_us
                     trace_events.append(
                         {
                             "ph": "X",
@@ -380,11 +509,13 @@ def project_execution_trace(
             elif kind in _HARNESS_EVENT_TYPES:
                 args = {"event": kind}
                 if isinstance(ev.get("trigger"), str) and ev["trigger"]:
-                    args["trigger"] = ev["trigger"]
+                    args["trigger"] = _enum(
+                        ev["trigger"], ("manual", "auto", "threshold", "budget", "context_limit")
+                    )
                 dur_ms = _nonneg_ms(ev.get("duration_ms"))
                 if dur_ms is not None:
                     dur_us = dur_ms * 1000
-                    start_us = max(0, rel_us - dur_us)
+                    start_us = rel_us - dur_us
                     trace_events.append(
                         {
                             "ph": "X",
@@ -422,6 +553,8 @@ def project_execution_trace(
         "metadata": {
             "schema_version": "1.0",
             "relative_time_us": True,
+            "clock_basis": "per_session_wall_clock_derived",
+            "cross_session_clock_aligned": False,
             "session_count": len(sessions),
             "include_cost": include_cost,
         },
@@ -431,6 +564,7 @@ def project_execution_trace(
         "session_count": len(sessions),
         "span_count": span_count,
         "incomplete_span_count": incomplete_span_count,
+        "missing_timestamp_count": missing_timestamp_count,
         "llm_spans": llm_spans,
         "tool_spans": tool_spans,
         "harness_spans": harness_spans,
@@ -449,3 +583,35 @@ def project_execution_trace(
         ),
     }
     return chrome_doc, summary_doc
+
+
+def merge_trace_projections(
+    parts: Sequence[tuple[dict[str, Any], dict[str, Any]]], *, include_cost: bool
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Merge only safe projections, whose independent pids were assigned on input."""
+    chrome, summary = project_execution_trace(
+        [], alias_fn=lambda _k, _v: "", include_cost=include_cost
+    )
+    for doc, row in parts:
+        chrome["traceEvents"].extend(doc["traceEvents"])
+        for key in (
+            "session_count",
+            "span_count",
+            "incomplete_span_count",
+            "missing_timestamp_count",
+            "llm_spans",
+            "tool_spans",
+            "harness_spans",
+            "turn_spans",
+            "total_llm_ms",
+            "total_tool_ms",
+        ):
+            summary[key] += row[key]
+        for key in ("cache_write_tokens", "known_cost_usd", "cost_observed_calls"):
+            if key in row and row[key] is not None:
+                summary[key] = (summary.get(key) or 0) + row[key]
+        for reason, count in row["prefix_break_reasons"].items():
+            counts = summary["prefix_break_reasons"]
+            counts[reason] = counts.get(reason, 0) + count
+    chrome["metadata"]["session_count"] = summary["session_count"]
+    return chrome, summary

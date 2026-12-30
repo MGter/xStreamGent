@@ -45,7 +45,8 @@ def test_token_usage_cache_write_none_vs_zero_and_addition() -> None:
         cache_write_5m_tokens=300,
         cache_write_1h_tokens=200,
     )
-    assert with_write.uncached_tokens == 300
+    assert with_write.uncached_tokens == 800
+    assert with_write.ordinary_input_tokens == 300
 
     combined_unobserved = unobserved + unobserved
     assert combined_unobserved.cache_write_tokens is None
@@ -101,7 +102,8 @@ def test_anthropic_parser_preserves_cache_write_tokens_and_ttl_breakdown() -> No
     assert usage.cache_write_tokens == 500
     assert usage.cache_write_5m_tokens == 300
     assert usage.cache_write_1h_tokens == 200
-    assert usage.uncached_tokens == 120
+    assert usage.uncached_tokens == 620
+    assert usage.ordinary_input_tokens == 120
     assert usage.completion_tokens == 80
 
 
@@ -143,7 +145,7 @@ def test_mutually_exclusive_billing_and_unknown_write_price_never_zero() -> None
     )
     bill_unknown = calculate_cost(usage, no_write_price)
     assert bill_unknown.cache_write_cost_known is False
-    # Unknown write price must never be billed as 0; conservative fallback uses input rate.
+    # Unknown write price retains a labelled estimate at input rate, never a proven bound.
     assert bill_unknown.cache_write_cost == pytest.approx(0.90)
     assert bill_unknown.total_cost > bill_unknown.input_cost + bill_unknown.cached_input_cost
 
@@ -221,3 +223,43 @@ def test_economics_audit_envelope_marks_unknown_write_price() -> None:
     assert res_known["cost_coverage"]["cache_write_price_known"] is True
     assert res_known["cache_write_cost_envelope"]["unknown"] is False
     assert res_known["cache_write_cost_envelope"]["value"] == pytest.approx(500 / 1_000_000 * 3.75)
+
+
+def test_unknown_write_price_closes_budget_and_audit() -> None:
+    from xsgent.llm import BudgetLimitError, SpendBudget
+
+    price = ModelPrice(model="test", input_per_million=1, output_per_million=1)
+    usage = TokenUsage(1000, 100, 1100, cache_write_tokens=500)
+    budget = SpendBudget(1, lambda u, p: calculate_cost(u, p).total_cost, price)
+    budget.charge(usage, price)
+    assert budget.unknown
+    with pytest.raises(BudgetLimitError):
+        budget.ensure_available()
+    raw = usage_to_dict(usage)
+    agg = aggregate_tokens_and_cost(
+        [{"type": "usage", **raw}],
+        [{"type": "llm/call", "model": "test", "usage": raw}],
+        [],
+        prices={"test": price},
+    )
+    assert not agg["cost_coverage"]["complete"]
+    assert agg["main_cost"] is None
+
+
+def test_mixed_observation_does_not_report_complete_write_pricing() -> None:
+    price = ModelPrice(
+        model="test", input_per_million=1, output_per_million=1, cache_write_per_million=2
+    )
+    raw = [
+        usage_to_dict(TokenUsage(1000, 100, 1100, cache_write_tokens=500)),
+        usage_to_dict(TokenUsage(1000, 100, 1100)),
+    ]
+    agg = aggregate_tokens_and_cost(
+        [{"type": "usage", **u} for u in raw],
+        [{"type": "llm/call", "model": "test", "usage": u} for u in raw],
+        [],
+        prices={"test": price},
+    )
+    assert agg["cache_write_reporting_coverage"] == 0.5
+    assert agg["cache_write_cost_envelope"]["unknown"]
+    assert not agg["cost_coverage"]["complete"]

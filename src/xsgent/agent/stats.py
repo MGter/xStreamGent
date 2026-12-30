@@ -43,7 +43,8 @@ class ToolStat:
         self.calls += 1
         self.errors += (
             status not in (ToolStatus.OK, ToolStatus.DEDUP_HIT, ToolStatus.CANCELLED)
-            if status is not None else result.startswith("错误")
+            if status is not None
+            else result.startswith("错误")
         )
         self.output_chars += len(result)
         self.max_output_chars = max(self.max_output_chars, len(result))
@@ -67,9 +68,7 @@ class SessionStats:
         ):
             self.deduplicated_reads += 1
 
-    def record_prompt(
-        self, system_prompt: str, tools: list[Any]
-    ) -> tuple[str | None, list[str]]:
+    def record_prompt(self, system_prompt: str, tools: list[Any]) -> tuple[str | None, list[str]]:
         """记录一次请求的系统提示词与工具 schema；返回变化说明和变化段，由唯一持有者计算一次。"""
         self.requests += 1
         sections = prompt_sections(system_prompt)
@@ -327,6 +326,10 @@ def build_metrics_snapshot(
             cached_tokens=sample.cached_tokens,
             total_tokens=sample.total_tokens,
             reasoning_tokens=sample.reasoning_tokens,
+            cache_write_tokens=sample.cache_write_tokens,
+            cache_write_5m_tokens=sample.cache_write_5m_tokens,
+            cache_write_1h_tokens=sample.cache_write_1h_tokens,
+            cache_write_observed_prompt_tokens=sample.cache_write_observed_prompt_tokens,
         )
     if not history and price:
         groups[price.model] = usage
@@ -336,13 +339,14 @@ def build_metrics_snapshot(
     for name, tokens in groups.items():
         rate = prices.get(name)
         bill = calculate_cost(tokens, rate) if rate else None
-        if bill and rate:
+        if bill and rate and bill.cache_write_cost_known:
             bills.append(bill)
             saved += max(
                 0.0,
                 tokens.prompt_tokens / 1_000_000 * rate.input_per_million
                 - bill.input_cost
-                - bill.cached_input_cost,
+                - bill.cached_input_cost
+                - bill.cache_write_cost,
             )
         model_rows.append(
             {
@@ -359,6 +363,7 @@ def build_metrics_snapshot(
             sum(b.output_cost for b in bills),
             sum(b.total_cost for b in bills),
             bills[0].currency,
+            sum(b.cache_write_cost for b in bills),
         )
         cost_payload = {
             "total": breakdown.total_cost,
@@ -366,6 +371,7 @@ def build_metrics_snapshot(
             + format_cost(breakdown),
             "input": breakdown.input_cost,
             "cached": breakdown.cached_input_cost,
+            "cacheWrite": breakdown.cache_write_cost,
             "output": breakdown.output_cost,
             "saved": saved,
             "currency": breakdown.currency,
@@ -398,6 +404,9 @@ def build_metrics_snapshot(
                             prompt_tokens=sample.prompt_tokens,
                             completion_tokens=sample.completion_tokens,
                             cached_tokens=sample.cached_tokens,
+                            cache_write_tokens=sample.cache_write_tokens,
+                            cache_write_5m_tokens=sample.cache_write_5m_tokens,
+                            cache_write_1h_tokens=sample.cache_write_1h_tokens,
                         ),
                         prices[sample.model],
                     )
@@ -591,9 +600,7 @@ def format_stats(
 
     lines.append("")
     lines.append("上下文构成（估算 tokens）：")
-    parts: list[tuple[str, int]] = [
-        (item["name"], int(item["tokens"])) for item in ctx["parts"]
-    ]
+    parts: list[tuple[str, int]] = [(item["name"], int(item["tokens"])) for item in ctx["parts"]]
     total = sum(tokens for _, tokens in parts) or 1
     width = max(len(name) for name, _ in parts) if parts else 4
     for name, tokens in parts:

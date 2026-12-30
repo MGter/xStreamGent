@@ -28,7 +28,7 @@ from xsgent.config import Settings, find_model_price, model_display, xsgent_home
 from xsgent.llm import TokenUsage
 from xsgent.remote.target import RemoteTarget
 
-_CACHE_VERSION = 2
+_CACHE_VERSION = 3
 USAGE_SUMMARY_KEY = "usage_overview"
 _USAGE_SUMMARY_VERSION = 1
 _CACHE_LOCK = threading.RLock()
@@ -331,6 +331,10 @@ def _add_day_model_bucket(
     cached_tok: int = 0,
     completion_tok: int = 0,
     req_cnt: int = 0,
+    write_tok: int = 0,
+    write_5m: int = 0,
+    write_1h: int = 0,
+    write_covered: int = 0,
 ) -> None:
     models = day_models.get(day)
     if models is None:
@@ -338,13 +342,17 @@ def _add_day_model_bucket(
         day_models[day] = models
     bucket = models.get(model)
     if bucket is None:
-        bucket = [0] * 5
+        bucket = [0] * 9
         models[model] = bucket
     bucket[0] += total_tok
     bucket[1] += prompt_tok
     bucket[2] += cached_tok
     bucket[3] += completion_tok
     bucket[4] += req_cnt
+    bucket[5] += write_tok
+    bucket[6] += write_5m
+    bucket[7] += write_1h
+    bucket[8] += write_covered
 
 
 def _prune_zero_buckets(
@@ -391,11 +399,17 @@ def _restore_usage_state(data: Any, fallback_date: str) -> dict[str, Any] | None
             parsed_models: dict[str, list[int]] = {}
             for model, bucket in models.items():
                 if isinstance(model, str) and isinstance(bucket, list):
+                    if len(bucket) != 9:
+                        return None
                     parsed_models[model] = [int(x) for x in bucket]
             day_models[day] = parsed_models
         pending_raw = data.get("pending")
-        pending_usage: tuple[str, str, bool, bool, int, int, int, int] | None = None
-        if isinstance(pending_raw, list) and len(pending_raw) == 8:
+        pending_usage: (
+            tuple[str, str, bool, bool, int, int, int, int, int, int, int, int] | None
+        ) = None
+        if isinstance(pending_raw, list) and len(pending_raw) != 12:
+            return None
+        if isinstance(pending_raw, list) and len(pending_raw) == 12:
             pending_usage = (
                 str(pending_raw[0]),
                 str(pending_raw[1]),
@@ -405,6 +419,10 @@ def _restore_usage_state(data: Any, fallback_date: str) -> dict[str, Any] | None
                 int(pending_raw[5]),
                 int(pending_raw[6]),
                 int(pending_raw[7]),
+                int(pending_raw[8]),
+                int(pending_raw[9]),
+                int(pending_raw[10]),
+                int(pending_raw[11]),
             )
         raw_cwd = data.get("cwd")
         if not isinstance(raw_cwd, str) or not raw_cwd:
@@ -461,7 +479,7 @@ def _scan_usage_core(
     total_messages = 0
     total_tokens = 0
     # 紧跟在 usage 之后的 llm/call(ok) 可回填缺失的 model / at
-    pending_usage: tuple[str, str, bool, bool, int, int, int, int] | None = None
+    pending_usage: tuple[str, str, bool, bool, int, int, int, int, int, int, int, int] | None = None
     meta_loaded = False
 
     if resume is not None:
@@ -584,9 +602,7 @@ def _scan_usage_core(
                 recent_call_model = None
                 raw_model = event.get("model")
                 cur_model = (
-                    raw_model.strip()
-                    if isinstance(raw_model, str) and raw_model.strip()
-                    else None
+                    raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
                 )
             elif kind == "session/archive":
                 pending_usage = None
@@ -596,13 +612,24 @@ def _scan_usage_core(
                 c_tok = _safe_nonneg_int(event.get("completion_tokens"))
                 t_tok = _safe_nonneg_int(event.get("total_tokens"))
                 ca_tok = min(_safe_nonneg_int(event.get("cached_tokens")), p_tok)
+                w_tok = _safe_nonneg_int(event.get("cache_write_tokens"))
+                w5 = _safe_nonneg_int(event.get("cache_write_5m_tokens"))
+                w1 = _safe_nonneg_int(event.get("cache_write_1h_tokens"))
+                w_cov = min(
+                    p_tok,
+                    _safe_nonneg_int(
+                        event.get(
+                            "cache_write_observed_prompt_tokens",
+                            p_tok if type(event.get("cache_write_tokens")) is int else 0,
+                        )
+                    ),
+                )
+
                 if t_tok == 0 and (p_tok > 0 or c_tok > 0):
                     t_tok = p_tok + c_tok
                 raw_model = event.get("model")
                 explicit_model = (
-                    raw_model.strip()
-                    if isinstance(raw_model, str) and raw_model.strip()
-                    else None
+                    raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
                 )
                 u_date = ev_date or cur_date
                 u_model = explicit_model or recent_call_model or cur_model or UNKNOWN_MODEL
@@ -629,6 +656,10 @@ def _scan_usage_core(
                         cached_tok=ca_tok,
                         completion_tok=c_tok,
                         req_cnt=1,
+                        write_tok=w_tok,
+                        write_5m=w5,
+                        write_1h=w1,
+                        write_covered=w_cov,
                     )
                     pending_usage = (
                         u_date,
@@ -639,6 +670,10 @@ def _scan_usage_core(
                         p_tok,
                         ca_tok,
                         c_tok,
+                        w_tok,
+                        w5,
+                        w1,
+                        w_cov,
                     )
                 else:
                     pending_usage = None
@@ -659,6 +694,10 @@ def _scan_usage_core(
                         p_tok,
                         ca_tok,
                         c_tok,
+                        w_tok,
+                        w5,
+                        w1,
+                        w_cov,
                     ) = pending_usage
                     new_date = ev_date if (missing_date and ev_date is not None) else old_date
                     new_model = cleaned_model if (missing_model and cleaned_model) else old_model
@@ -693,6 +732,10 @@ def _scan_usage_core(
                             cached_tok=-ca_tok,
                             completion_tok=-c_tok,
                             req_cnt=-1,
+                            write_tok=-w_tok,
+                            write_5m=-w5,
+                            write_1h=-w1,
+                            write_covered=-w_cov,
                         )
                         _add_day_model_bucket(
                             day_models,
@@ -703,6 +746,10 @@ def _scan_usage_core(
                             cached_tok=ca_tok,
                             completion_tok=c_tok,
                             req_cnt=1,
+                            write_tok=w_tok,
+                            write_5m=w5,
+                            write_1h=w1,
+                            write_covered=w_cov,
                         )
                 elif event.get("status") == "ok" and cleaned_model:
                     recent_call_model = cleaned_model
@@ -716,6 +763,19 @@ def _scan_usage_core(
                 c_tok = _safe_nonneg_int(raw_usage.get("completion_tokens"))
                 t_tok = _safe_nonneg_int(raw_usage.get("total_tokens"))
                 ca_tok = min(_safe_nonneg_int(raw_usage.get("cached_tokens")), p_tok)
+                w_tok = _safe_nonneg_int(raw_usage.get("cache_write_tokens"))
+                w5 = _safe_nonneg_int(raw_usage.get("cache_write_5m_tokens"))
+                w1 = _safe_nonneg_int(raw_usage.get("cache_write_1h_tokens"))
+                w_cov = min(
+                    p_tok,
+                    _safe_nonneg_int(
+                        raw_usage.get(
+                            "cache_write_observed_prompt_tokens",
+                            p_tok if type(raw_usage.get("cache_write_tokens")) is int else 0,
+                        )
+                    ),
+                )
+
                 if t_tok == 0 and (p_tok > 0 or c_tok > 0):
                     t_tok = p_tok + c_tok
                 if t_tok <= 0 and p_tok <= 0 and c_tok <= 0:
@@ -747,6 +807,10 @@ def _scan_usage_core(
                     cached_tok=ca_tok,
                     completion_tok=c_tok,
                     req_cnt=1,
+                    write_tok=w_tok,
+                    write_5m=w5,
+                    write_1h=w1,
+                    write_covered=w_cov,
                 )
 
     except (OSError, StorageError):
@@ -924,11 +988,7 @@ def _refresh_entries(store: SessionStore) -> list[dict[str, Any]]:
         if dirty:
             _save_cache(cache_file, cache)
 
-        return [
-            entry
-            for entry in cache.values()
-            if entry.get("v") and not entry.get("ch")
-        ]
+        return [entry for entry in cache.values() if entry.get("v") and not entry.get("ch")]
 
 
 def _quantile(sorted_vals: list[float], q: float) -> float:
@@ -1052,9 +1112,7 @@ def _build_heatmap(
 
     # 连续活跃天数基于全部匹配日（含超过 26 周之前的延续）
     all_active = {
-        ds
-        for ds, info in day_totals.items()
-        if info["tokens"] > 0 or info["messages"] > 0
+        ds for ds, info in day_totals.items() if info["tokens"] > 0 or info["messages"] > 0
     }
     return {
         "weeks": weeks_payload,
@@ -1136,7 +1194,7 @@ def build_usage_overview(
     total_requests = 0
     active_day_set: set[str] = set()
     day_totals: dict[str, dict[str, int]] = {}
-    model_totals: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0, 0])
+    model_totals: dict[str, list[int]] = defaultdict(lambda: [0] * 9)
 
     # 项目排行（遵循 include_archived / days，不随 workspace 收窄以便在「项目」页自由切换）
     project_agg: dict[str, dict[str, Any]] = {}
@@ -1268,6 +1326,8 @@ def build_usage_overview(
                 agg[2] += int(mb[2])
                 agg[3] += int(mb[3])
                 agg[4] += int(mb[4])
+                for idx in range(5, 9):
+                    agg[idx] += int(mb[idx])
 
     total_tokens = main_tokens + sub_tokens
     total_prompt = main_prompt + sub_prompt
@@ -1281,7 +1341,7 @@ def build_usage_overview(
     for model_name, agg in sorted(
         model_totals.items(), key=lambda kv: (-kv[1][0], -kv[1][4], kv[0])
     ):
-        m_tot, m_prompt, m_cached, m_comp, m_req = agg
+        m_tot, m_prompt, m_cached, m_comp, m_req, m_write, m_w5, m_w1, m_wcov = agg
         if m_tot <= 0 and m_req <= 0:
             continue
         display = (
@@ -1299,6 +1359,10 @@ def build_usage_overview(
                         completion_tokens=m_comp,
                         total_tokens=m_tot,
                         cached_tokens=m_cached,
+                        cache_write_tokens=m_write if m_wcov or m_write else None,
+                        cache_write_5m_tokens=m_w5,
+                        cache_write_1h_tokens=m_w1,
+                        cache_write_observed_prompt_tokens=m_wcov,
                     ),
                     price,
                 )
@@ -1318,9 +1382,7 @@ def build_usage_overview(
             }
         )
 
-    top_known_model = next(
-        (m for m in models_payload if m["model"] != UNKNOWN_MODEL), None
-    )
+    top_known_model = next((m for m in models_payload if m["model"] != UNKNOWN_MODEL), None)
 
     # 项目排行
     all_proj_tokens = sum(int(p["totalTokens"]) for p in project_agg.values())

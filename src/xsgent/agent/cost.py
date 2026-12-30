@@ -93,7 +93,7 @@ def calculate_cost(usage: TokenUsage, price: ModelPrice) -> CostBreakdown:
         total_cost=input_cost + cached_cost + write_cost + output_cost,
         currency=price.currency,
         cache_write_cost=write_cost,
-        cache_write_cost_known=write_known,
+        cache_write_cost_known=write_known and usage.cache_write_price_known(price),
     )
 
 
@@ -112,4 +112,8 @@ def cost_to_dict(cost: CostBreakdown) -> dict[str, float | str]:
 def format_cost(cost: CostBreakdown) -> str:
     """给终端看的金额，例如 ``$0.012345``。"""
     symbol = "$" if cost.currency.upper() == "USD" else f"{cost.currency} "
-    return f"{symbol}{cost.total_cost:.6f}"
+    return (
+        f"{symbol}{cost.total_cost:.6f}"
+        if cost.cache_write_cost_known
+        else "费用未知（缓存写入未完整计价）"
+    )

@@ -132,6 +132,7 @@ def analyze_prefix_and_cold_starts(
     missing_cache_info_count = 0
     attribution_counts: Counter[str] = Counter()
     prefix_break_reason_counts: Counter[str] = Counter()
+    prefix_break_candidates: list[dict[str, Any]] = []
     seen_folded_ids: set[str] = set()
     unexpected_cold_starts_count = 0
     ttl_cold_starts_count = 0
@@ -225,13 +226,19 @@ def analyze_prefix_and_cold_starts(
             [str(cid) for cid in raw_folded_ids if cid] if isinstance(raw_folded_ids, list) else []
         )
         raw_newly_folded = trimmed_dict.get("newly_folded_tool_call_ids")
-        if isinstance(raw_newly_folded, list):
-            newly_folded_count = len([cid for cid in raw_newly_folded if cid])
-            seen_folded_ids.update(folded_ids)
-        else:
-            newly_folded_ids = [cid for cid in folded_ids if cid not in seen_folded_ids]
-            newly_folded_count = len(newly_folded_ids)
-            seen_folded_ids.update(folded_ids)
+        # Recompute from successful observations when stock IDs are present.
+        # A failed assembly or process restart must not double-count stock.
+        candidate_ids = (
+            folded_ids
+            if isinstance(raw_folded_ids, list)
+            else (
+                [cid for cid in raw_newly_folded if isinstance(cid, str)]
+                if isinstance(raw_newly_folded, list)
+                else []
+            )
+        )
+        newly_folded_count = len(set(candidate_ids) - seen_folded_ids)
+        seen_folded_ids.update(candidate_ids)
         model_or_route_changed = bool(
             previous is not None
             and (
@@ -257,6 +264,8 @@ def analyze_prefix_and_cold_starts(
             isinstance(explicit_reason, str)
             and explicit_reason in PREFIX_BREAK_REASONS
             and explicit_reason != "none"
+            and not model_or_route_changed
+            and (explicit_reason != "rolling_tool_fold" or newly_folded_count > 0)
         ):
             break_reason = explicit_reason
         else:
@@ -271,7 +280,7 @@ def analyze_prefix_and_cold_starts(
         if break_reason != "none" or ev.get("prefix_changed"):
             final_reason = break_reason if break_reason != "none" else "unknown"
             prefix_break_reason_counts[final_reason] += 1
-            prefix_breaks.append(
+            prefix_break_candidates.append(
                 {
                     "at": ev.get("at"),
                     "step": ev.get("step"),
@@ -279,13 +288,19 @@ def analyze_prefix_and_cold_starts(
                     "scope": scope,
                     "sections": ev.get("prefix_changed_sections") or [],
                     "reason": final_reason,
+                    "basis": "local_assembly_candidate",
                     "newly_folded_tools": newly_folded_count,
                 }
             )
+            if ev.get("prefix_changed"):
+                # Keep the historical RSI/sensor input limited to actual local
+                # prompt/schema changes; do not promote candidate folds to misses.
+                prefix_breaks.append(prefix_break_candidates[-1])
         previous = ev
 
     return {
         "prefix_breaks": prefix_breaks,
+        "prefix_break_candidates": prefix_break_candidates,
         "prefix_break_reasons": {
             key: prefix_break_reason_counts[key]
             for key in PREFIX_BREAK_REASONS

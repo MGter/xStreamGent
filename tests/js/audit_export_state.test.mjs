@@ -200,3 +200,14 @@ test('progress gives the actual processed count and never fabricates a percentag
     { text: '正在压缩 ZIP · 已压缩 179/205 个文件', processed: 179, total: 205, determinate: true });
   assert.equal(describeExportProgress({ phase: 'redacting', processed: 180, total: 179 }).determinate, false);
 });
+
+test('execution trace is explicitly opt-in and invalidates preflight', () => {
+  let state = createInitialAuditExportState('UTC');
+  assert.ok(!buildExportPayload(state).include_sections.includes('execution_trace'));
+  state = { ...state, dryRun: { planId: 'old' } };
+  state = auditExportReducer(state, { type: 'TOGGLE_SECTION', section: 'execution_trace' });
+  assert.ok(buildExportPayload(state).include_sections.includes('execution_trace'));
+  assert.equal(state.dryRun, null);
+  state = auditExportReducer(state, { type: 'TOGGLE_SECTION', section: 'execution_trace' });
+  assert.ok(!buildExportPayload(state).include_sections.includes('execution_trace'));
+});

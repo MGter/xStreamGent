@@ -886,7 +886,7 @@ async def test_anthropic_stream_parsing() -> None:
             # 输入 = 10 + 命中缓存 100 + 写入缓存 20
             usage=TokenUsage(
                 prompt_tokens=130, completion_tokens=42, total_tokens=172, cached_tokens=100,
-                cache_reported=True,
+                cache_reported=True, cache_write_tokens=20,
             ),
             finish_reason="tool_calls",
         ),

@@ -113,6 +113,8 @@ def test_web_audit_export_preflight_and_download(
             full_text.uncheck()
             cost = export_view.get_by_role("checkbox", name="包含已知费用估算", exact=False)
             assert not cost.is_checked()
+            trace = export_view.get_by_role("checkbox", name="执行时间轴", exact=False)
+            assert not trace.is_checked()
             export_view.get_by_role("button", name="开始脱敏").click()
             try:
                 footer = export_view.locator(".audit-export-footer")
@@ -162,11 +164,13 @@ def test_web_audit_export_preflight_and_download(
                 assert "summary/rsi.json" in package.namelist()
                 assert "summary/choices.json" in package.namelist()
                 assert "summary/traces.json" in package.namelist()
+                assert "traces/execution_trace.chrome.json" not in package.namelist()
                 for name in package.namelist():
                     assert session.id not in name
                     assert b"E2E-AUDIT-PRIVATE-CANARY" not in package.read(name)
                     assert not name.endswith(("/events.jsonl", "/transcript.md"))
             cost.check()
+            trace.check()
             # Change content modules after preview: discovery stays valid, and
             # deselected model/choice artifacts are absent even with cost enabled.
             export_view.get_by_role("checkbox", name="用户指纹", exact=False).uncheck()
@@ -188,6 +192,10 @@ def test_web_audit_export_preflight_and_download(
                 assert not any(name.endswith("/metrics.json") for name in package.namelist())
                 assert "summary/choices.json" not in package.namelist()
                 assert "summary/traces.json" in package.namelist()
+                assert "traces/execution_trace.chrome.json" in package.namelist()
+                assert b"E2E-AUDIT-PRIVATE-CANARY" not in package.read(
+                    "traces/execution_trace.chrome.json"
+                )
             # A safe HTTP error belongs beside the actions, not above the
             # lengthy list. No real export data or error text is injected.
             page.route(

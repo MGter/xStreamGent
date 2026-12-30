@@ -1,8 +1,18 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-31（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.36.1（未发布）：可信预算预留原语及失败保护；继承 v0.36.0 的Node 预览退役、M0 物理地址修复与 Core PR-0～3b 的首批收敛；继承 0047-RC 本机 OS 用户级统一短码、增量脱敏、48 项严格分享 canary、Web UI 首轮契约整改、CLI/Web 共用三渠道更新中心、分阶段导出、后台重连与持久档案，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
+> 复核日期：2026-12-31（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.37.0（未发布）：Slice 1 首批安全集成，缓存写入计价、前缀候选归因、脱敏 Trace 与只读诊断；继承 v0.36.1 可信预算预留原语及失败保护；继承 v0.36.0 的Node 预览退役、M0 物理地址修复与 Core PR-0～3b 的首批收敛；继承 0047-RC 本机 OS 用户级统一短码、增量脱敏、48 项严格分享 canary、Web UI 首轮契约整改、CLI/Web 共用三渠道更新中心、分阶段导出、后台重连与持久档案，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
 
 ## 最新验证基准
+
+### v0.37.0（Slice 1 首批集成，原生 CI 待验，未发行）
+
+以 20d6986 为基线集成 0001–0004，修订如下：
+- 1B：TokenUsage、Anthropic 写入总量/5m/1h、价格、usage/history、审计、实时统计与用量概览接线；旧 uncached 仍表示未命中输入（包括写入），ordinary_input 用于互斥计价。缺写价、观测不完整或矛盾时不宣称完整费用；预算受控路径 fail-closed。真实物理 attempt 账本尚不完整，未启用并行发送。
+- 1C：只观察本地组装与滚动折叠新增/存量；候选前缀变化独立于现有 prefix_changed/RSI 证据，未知不得当成 wire cache miss。实际经过 privacy/protocol 后的有效前缀、兼容域及 provider 真实 cache write 成本仍待证明。
+- 1A：CLI `audit bundle --execution-trace` 或 Web 导出勾选，默认关闭；只输出有限 enum、匿名工具/文件/模型 ID、相对时间和数值，独立会话墙钟域，不声称跨域同步。缺失时间不造跨度，active_ms 不当墙钟。逐会话投影，不集中持有原始日志；最终合成 JSON 仍占内存，超大 Trace 流式写、真实 Perfetto 导入及跨进程同步留待验证。
+- D1：`xsgent audit inspect context|calls --session ID --format json` 本机离线只读，逻辑请求成本与 attempt 回执分开，不宣称物理 attempt 全部可计价。当前窗口可观测值、累计输入、缓存覆盖率分别显示，未知明确保留。
+
+最终本地验证：3543 passed / 18 skipped（另明确排除 9 个已在历史基线复现的云环境 AF_UNIX/Git 限制用例），4 个既有 collection warnings；本批专项 101 passed、终版兼容/隐私/计价/协议 90 passed，真实 Chromium 导出端到端 1 passed（默认关闭、显式勾选后实际 ZIP 含 Trace），JS 109/109，Ruff、Pyright 0 errors、协议生成、Web 类型检查、uv lock 检查通过。官方 v0.37.0 原生 CI 待核验；无付费模型调用或新 Release。
 
 ### v0.36.1（09 修订，原生 CI 5/5 通过，未发行）
 
@@ -52,7 +62,7 @@ v0.32.1 / [9e8c3fe CI 52758826938](https://github.com/MGter/xStreamGent/actions/
 
 [0048—0051 PLAN](designs/0048-evidence-first-roadmap-PLAN.md) 为下一阶段执行索引，真实模型 E1 优先、记忆/网络/生态适配有准入条件；计划不是已交付功能。
 
-LLM 原生内核演进材料及源码状态：[基础设计与十一条 LLM 特性](designs/event-driven-execution-kernel-PLAN.md) → [loop.py 收敛执行手册](designs/loop-core-consolidation-PLAN.md) → [Trace、缓存预算与事件内核实施手册（审定）](designs/event-driven-trace-cache-implementation-PLAN.md)。M0 已经 ed10d19 原生 CI 验收，PR-0～3b 首批代码已接入；P-TRACE-0/C0（含极简离线 context/calls 与 coverage/quality 契约）尚未实施，缓存/预算与实际 E1 数据裁决后续切片，未发布新 Release。内核设计 v1.2 新增 P1 独立前后台执行、P2 持久通知与受控唤醒、P3 可信并发准入与交互保留槽（仅设计，E5 待实施；09 受限原语已接入但真实并发未启用），同一 Session 不是永久运行的模型线程。详见基础设计 §8 和实施手册 §6.4，不新增单独框架。
+LLM 原生内核演进材料及源码状态：[基础设计与十一条 LLM 特性](designs/event-driven-execution-kernel-PLAN.md) → [loop.py 收敛执行手册](designs/loop-core-consolidation-PLAN.md) → [Trace、缓存预算与事件内核实施手册（审定）](designs/event-driven-trace-cache-implementation-PLAN.md)。M0 已经 ed10d19 原生 CI 验收，PR-0～3b 首批代码已接入；P-TRACE-0/C0（含极简离线 context/calls 与 coverage/quality 契约）首批已接入；物理 attempt 账本、有效 wire 前缀证明及 Trace 大体积分段验证待续，缓存/预算与实际 E1 数据裁决后续切片，未发布新 Release。内核设计 v1.2 新增 P1 独立前后台执行、P2 持久通知与受控唤醒、P3 可信并发准入与交互保留槽（仅设计，E5 待实施；09 受限原语已接入但真实并发未启用），同一 Session 不是永久运行的模型线程。详见基础设计 §8 和实施手册 §6.4，不新增单独框架。
 
 [9e495fd / GitHub Actions 52541278236](https://github.com/MGter/xStreamGent/actions/runs/52541278236) 五项全绿：Linux 3000 passed / 25 skipped（4 collection warnings），Windows 440 passed / 17 skipped，Linux 原生严格 bwrap 1 passed，真实 Chromium 18 passed；Ruff、Pyright（0 errors）、JS 单测、局部 checkJs、协议生成及 eval fake/dry-run 均通过。实际 wheel 安装态验证见 41-E/F 记录。**不代表真实模型评测或 Windows Desktop 实机安装已完成。**
 

@@ -9,6 +9,7 @@ const EXPORT_SECTIONS = [
   { key: "harness", label: "内核健康", desc: "运行轨迹与阶段耗时" },
   { key: "user", label: "用户指纹", desc: "建议选择与偏好统计" },
   { key: "rsi", label: "RSI 失败登记", desc: "高频问题聚类与优先级" },
+  { key: "execution_trace", label: "执行时间轴（Perfetto）", desc: "可选脱敏离线轨迹，不自动上传" },
 ];
 
 async function auditRequest(path, payload, method = "POST") {
@@ -681,9 +682,9 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     }
     filterSection.append(sessionHeader, listing);
 
-    const activeSections = Array.isArray(state.includeSections) ? state.includeSections : EXPORT_SECTIONS.map((s) => s.key);
+    const activeSections = Array.isArray(state.includeSections) ? state.includeSections : EXPORT_SECTIONS.filter((s) => s.key !== "execution_trace").map((s) => s.key);
     const contentSection = h("fieldset.audit-export-group", { disabled: locked || Boolean(state.loading) },
-      h("legend", {}, "2. 选择导出内容（默认全选）"),
+      h("legend", {}, "2. 选择导出内容（时间轴默认关闭）"),
       h("div.audit-export-sections-grid", {},
         ...EXPORT_SECTIONS.map((sec) => {
           const checked = activeSections.includes(sec.key);

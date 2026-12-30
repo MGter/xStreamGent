@@ -2090,6 +2090,7 @@ def audit_export(
     "--keyword", "adhoc_keywords", multiple=True, help="本次导出附加的脱敏关键词（可重复）"
 )
 @click.option("--include-cost", is_flag=True, help="显式包含已知 USD 费用估算；默认不导出金额")
+@click.option("--execution-trace", is_flag=True, help="附加脱敏 Perfetto 时间轴（默认关闭）")
 @click.option("--preview", is_flag=True, help="仅预览时间窗命中的会话清单，不打包")
 @click.option("--dry-run", is_flag=True, help="干跑脱敏预审与体量估算，不写盘")
 @click.option("--unsafe-no-redact", is_flag=True, help="显式跳过脱敏（仅限本地受控排障）")
@@ -2108,6 +2109,7 @@ def audit_bundle(
     redact_profile: str,
     adhoc_keywords: tuple[str, ...],
     include_cost: bool,
+    execution_trace: bool,
     preview: bool,
     dry_run: bool,
     unsafe_no_redact: bool,
@@ -2115,6 +2117,7 @@ def audit_bundle(
 ) -> None:
     """按时间范围与层级导出脱敏审计 ZIP 包（支持两段式预览、干跑与仅统计/全文切换）。"""
     from xsgent.app.audit.scoped_export import (
+        DEFAULT_EXPORT_SECTIONS,
         ExportSelection,
         build_scoped_export_bundle,
         dry_run_scoped_export,
@@ -2136,6 +2139,7 @@ def audit_bundle(
         models=list(models) if models else None,
         archetypes=list(archetypes) if archetypes else None,
         include_cost=include_cost,
+        include_sections=(*DEFAULT_EXPORT_SECTIONS, "execution_trace") if execution_trace else None,
         content_mode=content_mode,  # type: ignore[arg-type]
         redact_profile=effective_profile,  # type: ignore[arg-type]
         adhoc_keywords=list(adhoc_keywords),
@@ -2501,8 +2505,11 @@ def audit_inspect_context(
     from xsgent.app.audit.diagnostics import format_context_diagnostics_text, inspect_context
 
     store = SessionStore(sessions_dir) if sessions_dir is not None else SessionStore()
-    target_id = session_id or store.latest().id
-    doc = inspect_context(store, target_id)
+    try:
+        target_id = session_id or store.latest().id
+        doc = inspect_context(store, target_id)
+    except SessionError as exc:
+        raise click.ClickException(str(exc)) from exc
     if output_format.lower() == "json":
         click.echo(json.dumps(doc, ensure_ascii=False, indent=2))
         return
@@ -2539,8 +2546,11 @@ def audit_inspect_calls(
     from xsgent.app.audit.diagnostics import format_calls_diagnostics_text, inspect_calls
 
     store = SessionStore(sessions_dir) if sessions_dir is not None else SessionStore()
-    target_id = session_id or store.latest().id
-    doc = inspect_calls(store, target_id)
+    try:
+        target_id = session_id or store.latest().id
+        doc = inspect_calls(store, target_id)
+    except SessionError as exc:
+        raise click.ClickException(str(exc)) from exc
     if output_format.lower() == "json":
         click.echo(json.dumps(doc, ensure_ascii=False, indent=2))
         return

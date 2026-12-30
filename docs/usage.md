@@ -671,3 +671,14 @@ xsgent update rollback --yes --wait
 [0046](designs/0046-release-distribution-and-self-update-PLAN.md) 验签刷新固定文件并安装
 声明 rpc-v1 的版本，不得手工修改收据绕过限制。未迁移前继续使用 Web 更新。
 源码已接入，正式签名包与真实跨版本升级、回滚仍须单独验收。
+
+
+### 本地离线诊断与执行时间轴（v0.37.0）
+
+```bash
+xsgent audit inspect context --session SESSION_ID --format json
+xsgent audit inspect calls --session SESSION_ID --format text
+xsgent audit bundle --session SESSION_ID --execution-trace --out audit.zip
+```
+
+Web 导出中心亦可勾选「执行时间轴（Perfetto）」，默认关闭。解压后在本地查看器打开 `traces/execution_trace.chrome.json`；不会自动上传。独立会话以相对墙钟派生时间表示，不可据此认定跨会话同时发生。费用默认不导出；显式 `--include-cost` 时按已知配置估价，未知写价和不明物理 attempt 费用不冒充已知。context 中最后一次已观测输入与累计输入是不同量纲，局部折叠和前缀候选不等于实际服务商缓存未命中。
