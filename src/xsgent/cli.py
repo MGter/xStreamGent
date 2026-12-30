@@ -139,6 +139,7 @@ from xsgent.render import (  # 终端输出的角色化排版
     default_status_enabled,
     format_count,
 )
+from xsgent.update_cli import update_group as _update_group
 
 if TYPE_CHECKING:
     from xsgent.attachments import Attachment
@@ -1090,6 +1091,10 @@ def main(ctx: click.Context) -> None:
 
     运行日志在 ~/.xsgent/logs/xsgent.log，级别与大小上限见 config.toml 的 [log]。
     """
+    # The supervised update client is intentionally exempt from writer leases:
+    # no application log or configuration writes may occur in its process.
+    if ctx.invoked_subcommand == "update":
+        return
     import os
 
     from xsgent.logs import get_logger, setup_logging
@@ -3365,121 +3370,4 @@ def install_info_cmd(as_json: bool) -> None:
         click.echo(f"说明: {info.reason}")
 
 
-@main.group("update")
-def update_group() -> None:
-    """管理 xsgent 受管安装的在线检查、升级与回滚（0046）。"""
-
-
-@update_group.command("status")
-@click.option("--json", "as_json", is_flag=True, help="以 JSON 格式输出更新状态。")
-def update_status_cmd(as_json: bool) -> None:
-    """查看当前安装模式、更新事务与维护状态。"""
-    from xsgent.app.update import UpdateService
-
-    data = UpdateService().status(client_ip="local-cli")
-    if as_json:
-        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
-        return
-    install = data["install"]
-    click.echo(
-        f"v{install['version']} ({install['installMode']}) | 状态: {data['state']} "
-        f"| rev={data['stateRevision']} | 可回滚: {'是' if data['hasPrevious'] else '否'}"
-    )
-    if data.get("mutationBlockedReason"):
-        click.echo(f"提示: {data['mutationBlockedReason']}")
-
-
-@update_group.command("check")
-@click.option("--json", "as_json", is_flag=True, help="以 JSON 格式输出检查结果。")
-def update_check_cmd(as_json: bool) -> None:
-    """检查并离线验签最新可用版本（有更新时退出码 10，无更新时退出码 0）。"""
-    from xsgent.app.update import EXIT_OK, EXIT_UPDATE_AVAILABLE, UpdateError, UpdateService
-
-    try:
-        data = UpdateService().check(client_ip="local-cli")
-    except UpdateError as exc:
-        if as_json:
-            click.echo(json.dumps({"error": str(exc), "code": exc.code}, ensure_ascii=False))
-        else:
-            click.echo(f"检查更新失败：{exc}", err=True)
-        sys.exit(exc.exit_code)
-    if as_json:
-        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
-    else:
-        cand = data.get("candidate") or {}
-        if data.get("updateAvailable"):
-            click.echo(f"发现新版本: v{cand.get('version', '')} ({cand.get('tag', '')})")
-        elif data.get("releaseFound") is False:
-            click.echo("尚未找到正式 GitHub Release（仅查询，未安装）")
-        else:
-            click.echo(f"没有发现更高的正式版本: v{data['install']['version']}")
-    sys.exit(EXIT_UPDATE_AVAILABLE if data.get("updateAvailable") else EXIT_OK)
-
-
-@update_group.command("install")
-@click.option("--tag", "target_tag", default="", help="目标发布 tag（默认使用最近一次验签候选）。")
-@click.option("--operation-id", "operation_id", default="", help="幂等操作 ID。")
-@click.option("--no-systemd", is_flag=True, help="仅写入事务，不自动触发 systemd unit。")
-@click.option("--json", "as_json", is_flag=True, help="以 JSON 格式输出事务结果。")
-def update_install_cmd(
-    target_tag: str,
-    operation_id: str,
-    no_systemd: bool,
-    as_json: bool,
-) -> None:
-    """提交在线更新事务并触发固定无参更新器单元。"""
-    from xsgent.app.update import UpdateError, UpdateService
-
-    svc = UpdateService()
-    status = svc.status(client_ip="local-cli")
-    cand = status.get("candidate") or {}
-    tag = target_tag.strip() or str(cand.get("tag") or "")
-    op_id = operation_id.strip() or f"cli-upd-{int(time.time())}"
-    try:
-        data = svc.request_install(
-            target_tag=tag,
-            expected_revision=int(status["stateRevision"]),
-            operation_id=op_id,
-            client_ip="local-cli",
-            trigger_systemd=not no_systemd,
-        )
-    except UpdateError as exc:
-        if as_json:
-            click.echo(json.dumps({"error": str(exc), "code": exc.code}, ensure_ascii=False))
-        else:
-            click.echo(f"发起更新失败：{exc}", err=True)
-        sys.exit(exc.exit_code)
-    if as_json:
-        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
-    else:
-        click.echo(f"已提交更新事务 {op_id} -> {tag}")
-
-
-@update_group.command("rollback")
-@click.option("--operation-id", "operation_id", default="", help="幂等操作 ID。")
-@click.option("--no-systemd", is_flag=True, help="仅写入回滚事务，不自动触发 systemd unit。")
-@click.option("--json", "as_json", is_flag=True, help="以 JSON 格式输出回滚结果。")
-def update_rollback_cmd(operation_id: str, no_systemd: bool, as_json: bool) -> None:
-    """提交回滚事务以原子切回 previous 版本。"""
-    from xsgent.app.update import UpdateError, UpdateService
-
-    svc = UpdateService()
-    status = svc.status(client_ip="local-cli")
-    op_id = operation_id.strip() or f"cli-rb-{int(time.time())}"
-    try:
-        data = svc.request_rollback(
-            expected_revision=int(status["stateRevision"]),
-            operation_id=op_id,
-            client_ip="local-cli",
-            trigger_systemd=not no_systemd,
-        )
-    except UpdateError as exc:
-        if as_json:
-            click.echo(json.dumps({"error": str(exc), "code": exc.code}, ensure_ascii=False))
-        else:
-            click.echo(f"发起回滚失败：{exc}", err=True)
-        sys.exit(exc.exit_code)
-    if as_json:
-        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
-    else:
-        click.echo(f"已提交回滚事务 {op_id}")
+main.add_command(_update_group, "update")

@@ -645,3 +645,27 @@ uv run pytest --testmon
 
 ### 更新中心（三渠道）
 点击 Web 版本号，可手动检查 Stable（默认）、签名 Preview 或官方 master Source。Preview 仅在人工生成并发布后出现。Source 需明确确认未经签名的风险，不提供使用后数据无损回滚保证。旧受管 Supervisor 必须先依照 [0046](designs/0046-release-distribution-and-self-update-PLAN.md) 使用正式签名发行刷新，不能用未验签的源码覆盖。源码工作树只查状态，停止服务后手动同步；受管模式才支持独立目录一键部署并重启。
+
+#### CLI / Web 同一更新中心（受管 Linux，0049）
+
+使用已签名且具备新版 bootstrap 与 rpc-v1 安装收据的受管 Linux 安装；
+运行中的 Web 服务是唯一控制面，CLI 不另外启动更新器。
+
+```bash
+xsgent update                          # TTY 交互菜单；非 TTY 查询状态
+xsgent update status --json            # 服务离线则本地只读快照
+xsgent update check --channel stable   # 退出 10：有新版本；0：无更新
+xsgent update install --channel stable --yes --wait
+xsgent update wait --operation-id <ID>
+xsgent update cancel --operation-id <ID> --yes
+xsgent update rollback --yes --wait
+```
+
+自定义 Web 端口可用 `--url http://127.0.0.1:5080`；仅接受本机回环，
+先验证服务身份再连接认证 RPC。Source 必须显式确认未签名风险，
+客户端从不自动重试写操作；Ctrl+C 或等待超时仅结束本地观察，
+后台事务继续，另用 cancel 才能请求取消。切换后不允许取消。
+旧固定 bootstrap 不会经 Python wheel 更新自动替换；请依照
+[0046](designs/0046-release-distribution-and-self-update-PLAN.md) 验签刷新固定文件并安装
+声明 rpc-v1 的版本，不得手工修改收据绕过限制。未迁移前继续使用 Web 更新。
+源码已接入，正式签名包与真实跨版本升级、回滚仍须单独验收。

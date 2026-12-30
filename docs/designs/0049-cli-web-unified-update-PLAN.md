@@ -1,6 +1,6 @@
-# 0046-U5 CLI / Web 统一更新中心实施 PLAN
+# 0049：0046-U5 CLI / Web 统一更新中心实施 PLAN
 
-- 状态：**待实施，设计评审稿**；本文件不代表 CLI 交互、启动器免租约或跨端验收已经交付。
+- 状态：**代码已接入，正式发行与真实跨版本升级仍待验收**。旧受管 bootstrap 不随 Python wheel 自动替换；验签刷新前保持 Web 更新入口。
 - 日期：2026-12-30；复核基线：master `9e8c3fe`（v0.32.1）。
 - 上位契约：[0046 正式发布、安装器与在线升级](0046-release-distribution-and-self-update-PLAN.md)，尤其第 16 节三渠道与 LRO-07/08 取消、恢复修订。
 - 目标：在已受管 Linux 机器直接执行 `xsgent update`，得到与 Web 版本更新中心一致的检查、安装、切换、取消、恢复和回滚体验；保留原脚本接口。
@@ -47,8 +47,8 @@ CLI (Click 菜单/命令)                 Web (原生 ESM 更新中心)
 | 新增 `src/xsgent/update_cli.py`（L4，需将该前缀显式加入 layer guard） | Click 选项/TTY 菜单、风险确认、格式化、退出码；`cli.py` 仅注册和转发，不机械搬动系统 |
 | `src/xsgent/app/update.py` | 复用全部方法；必要时补齐稳定响应字段/错误码；不改变已验证的 release sequence、验签、版本兼容和 CAS |
 | `web/ops/update.py`、`web/routes/ws.py` | 保留同一入口；更新 RPC 按 owner/drain 原则管理取消；不新增通用代理执行能力 |
-| `web/update_control.py` | 维护准入若需调整，仅开放既有安全只读状态/身份探测；不为 CLI 绕过写门禁 |
-| `packaging/bootstrap/supervisor.py` | update 无写者租约入口、能力标志；维持其他命令的共享锁、Web 独占生命周期约束 |
+| `web/update_control.py` | 维护 `draining` 阶段放行只读、无数据访问的 `GET /api/desktop/health`（保持回环与 HMAC 校验，`stopping` 仍拒）；不为 CLI 绕过写门禁 |
+| `packaging/bootstrap/supervisor.py`、`scripts/install.sh` | update 无写者租约入口、能力标志；所有 `install-receipt.json` 写入入口同步写入 `cli_update_protocol`；维持其他命令的共享锁、Web 独占生命周期约束 |
 | `web/protocol.py` / `scripts/gen_web_protocol_dts.py` | 仅在确需补充公共响应契约时调整并重生成；不要在 CLI/JS 分别维护业务状态机 |
 
 在 `tests/test_layering.py:LAYER` 中登记 `("xsgent.update_cli", 4)`，保持各层白名单零增长，L3 不反向 import L4 Pydantic Web 模型，线协议使用最小共享字段常量/纯数据定义（若已有则复用）。仅为更新域使用现有 websockets 和 HTTP 客户端，不引入第三方库。TUI 后续沿用同一 client，本期不增加 /update 弹窗。
@@ -87,12 +87,12 @@ CLI (Click 菜单/命令)                 Web (原生 ESM 更新中心)
 - **先挑战后凭据**：调用现有 `/api/desktop/health?nonce=port-<PORT>-<fresh-random>`，校验 service、nonce、HMAC-SHA256(`xsgent-health:<nonce>`) 的 proof（常数时间比较），端口绑定、必要的进程信息。普通 /api/update/health 的 ok 仅是可达性，不足以证明服务身份。验证失败绝不发送 token/Cookie。
 - 验证身份后，使用现有 /login 表单获得端口作用域 Cookie，拒绝跨 origin 重定向；也可从共享认证纯函数生成现有 Cookie 值，不能复制不同散列算法。只把临时 Cookie 发给同一个经验证地址，WebSocket Origin 与 Host 一致；服务端依然使用真实连接 client_ip、IP access control 与 auth.allowed。
 - 控制 HTTP/WS 使用独立 direct transport，显式不继承系统 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY（根据锁定 websockets 版本选择参数并测实际行为）。下载代理仍作为 RPC 的 proxyUrl，使用现有 normalize_update_proxy_url，绝不使身份请求绕到代理。TLS 不关闭证书验证。传输设置连接/读超时、最大帧及 JSON shape 检查，无凭据日志。
-- 维护期间 desktop health/login 可能 503，因此已认证连接断开后等待服务恢复、重新挑战再使用 Cookie；不要为了重连把维护所有 HTTP 请求打开。若必须让只读健康端点通过，单独列出不触及数据的 GET 并仍执行原身份/IP 门禁。
-- 未运行：交互显示 `xsgent web --no-open`（原安装参数/端口），检测确有 systemd 用户 unit 时才提示 `systemctl --user start xsgent-web`；不启动、停止或修改服务。明确区分离线/权限/身份不匹配/未受管/维护中/协议不兼容。
+- 维护 `draining` 期间放行只读、无数据访问的 `GET /api/desktop/health`（仍受回环 + HMAC + IP 门禁约束，`stopping` 仍返回 503）；HMAC 挑战通过后直接以共享纯函数生成端口作用域 Cookie 连接 `/ws`，避免依赖 `POST /login`，确保 `draining` 阶段仍可建连观察与发起 `update.cancel`。
+- 未运行：交互显示 `xsgent web --no-open`（原安装参数/端口），检测确有 systemd 用户 unit 时才提示 `systemctl --user start xsgent-web`；不启动、停止或修改服务。明确区分离线/权限/身份不匹配/未受管/维护中/协议不兼容；只读 `xsgent update status` 在 Web 未运行时可安全降级展示本地只读快照并附启动指引，所有写操作仍严格要求已认证运行中服务。
 
 ## 5. RPC 契约与三渠道
 
-现有 /ws 控制请求 `{"id":"unique-rpc-id","op":"update.status","args":{}}`，响应 `{"re":"unique-rpc-id","data":{...}}` 或 `{"re":"...","error":"...","extra":{"code":"..."}}`。客户端只消费对应 re 的回复；忽略异步事件，不订阅 agent 会话。RPC id 与 operationId 不相同。拒绝未知 op；服务端保留 Pydantic extra=forbid 与现有注册/校验路径。
+现有 /ws 控制请求 `{"id":"unique-rpc-id","op":"update.status","args":{}}`，响应 `{"re":"unique-rpc-id","data":{...}}` 或 `{"re":"...","error":"...","extra":{"code":"..."}}`。客户端运行独立后台 reader 协程持续排空并丢弃非 `re` 异步广播事件（防止活跃回合流式推送塞满 `hub.clients` 队列触发 `1013` 踢线），仅按 `re` 派发对应回复，不订阅 agent 会话。RPC id 与 operationId 不相同。拒绝未知 op；服务端保留 Pydantic extra=forbid 与现有注册/校验路径。
 
 | CLI 行为 | 现有 RPC | 参数与判定 |
 |---|---|---|

@@ -79,6 +79,10 @@ class UpdateControl:
             )
             and not any(
                 not task.done()
+                for task in getattr(self.hub, "_update_workers", ())
+            )
+            and not any(
+                not task.done()
                 and task.get_name().startswith(
                     (
                         "xsgent-web-schedule-",
@@ -172,8 +176,19 @@ class UpdateAdmission:
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
-        tracked = not (kind == "websocket" and path == "/ws")
-        if self.control.draining() and (tracked or self.control.health):
+        is_health_probe = (
+            kind == "http"
+            and str(scope.get("method", "")).upper() == "GET"
+            and path == "/api/desktop/health"
+        )
+        tracked = not ((kind == "websocket" and path == "/ws") or is_health_probe)
+        maintenance = self.control.maintenance()
+        draining = bool(maintenance and maintenance.active)
+        allow_probe = bool(
+            is_health_probe and maintenance and maintenance.reason == "draining"
+            and not self.control.health
+        )
+        if draining and ((tracked or self.control.health or is_health_probe) and not allow_probe):
             if kind == "http":
                 await JSONResponse({"error": "更新维护中，请稍后重试"}, status_code=503)(
                     scope, receive, send

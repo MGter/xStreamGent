@@ -18,7 +18,7 @@ dependencies = [
     "textual>=4.0",
     "tzdata>=2025.2; sys_platform == 'win32'",
     "uvicorn>=0.30",
-    "websockets>=13",
+    "websockets>=15",
 ]
 
 [project.scripts]

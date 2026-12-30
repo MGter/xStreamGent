@@ -28,6 +28,13 @@ def _service_for(hub: Any) -> UpdateService:
     return UpdateService()
 
 
+async def _run_mutation(hub: Any, name: str, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+    runner: Any = getattr(hub, "run_update_worker", None)
+    if runner is not None:
+        return await runner(name, fn, *args, **kwargs)
+    return await asyncio.to_thread(fn, *args, **kwargs)
+
+
 async def handle_update_status(hub: Any, client: Client, req: UpdateStatusRequest) -> Any:
     del req
     svc = _service_for(hub)
@@ -37,7 +44,10 @@ async def handle_update_status(hub: Any, client: Client, req: UpdateStatusReques
 async def handle_update_check(hub: Any, client: Client, req: UpdateCheckRequest) -> Any:
     svc = _service_for(hub)
     try:
-        return await asyncio.to_thread(
+        # Check stores a candidate and revision in the update journal.
+        return await _run_mutation(
+            hub,
+            "check",
             svc.check,
             channel=req.channel,
             proxy_url=req.proxy_url,
@@ -50,7 +60,9 @@ async def handle_update_check(hub: Any, client: Client, req: UpdateCheckRequest)
 async def handle_update_install(hub: Any, client: Client, req: UpdateInstallRequest) -> Any:
     svc = _service_for(hub)
     try:
-        return await asyncio.to_thread(
+        return await _run_mutation(
+            hub,
+            "install",
             svc.request_install,
             target_tag=req.target_tag,
             expected_revision=req.expected_revision,
@@ -66,7 +78,9 @@ async def handle_update_install(hub: Any, client: Client, req: UpdateInstallRequ
 async def handle_update_cancel(hub: Any, client: Client, req: UpdateCancelRequest) -> Any:
     svc = _service_for(hub)
     try:
-        return await asyncio.to_thread(
+        return await _run_mutation(
+            hub,
+            "cancel",
             svc.request_cancel,
             expected_revision=req.expected_revision,
             operation_id=req.operation_id,
@@ -79,7 +93,9 @@ async def handle_update_cancel(hub: Any, client: Client, req: UpdateCancelReques
 async def handle_update_rollback(hub: Any, client: Client, req: UpdateRollbackRequest) -> Any:
     svc = _service_for(hub)
     try:
-        return await asyncio.to_thread(
+        return await _run_mutation(
+            hub,
+            "rollback",
             svc.request_rollback,
             expected_revision=req.expected_revision,
             operation_id=req.operation_id,
@@ -92,7 +108,9 @@ async def handle_update_rollback(hub: Any, client: Client, req: UpdateRollbackRe
 async def handle_update_switch(hub: Any, client: Client, req: UpdateSwitchRequest) -> Any:
     svc = _service_for(hub)
     try:
-        return await asyncio.to_thread(
+        return await _run_mutation(
+            hub,
+            "switch",
             svc.request_switch,
             target_dir=req.target_dir,
             expected_revision=req.expected_revision,
@@ -107,7 +125,9 @@ async def handle_update_switch(hub: Any, client: Client, req: UpdateSwitchReques
 async def handle_update_dev_check(hub: Any, client: Client, req: UpdateDevCheckRequest) -> Any:
     svc = _service_for(hub)
     try:
-        return await asyncio.to_thread(
+        return await _run_mutation(
+            hub,
+            "dev-check",
             svc.dev_check,
             branch=req.branch,
             proxy_url=req.proxy_url,
@@ -120,7 +140,9 @@ async def handle_update_dev_check(hub: Any, client: Client, req: UpdateDevCheckR
 async def handle_update_dev_install(hub: Any, client: Client, req: UpdateDevInstallRequest) -> Any:
     svc = _service_for(hub)
     try:
-        return await asyncio.to_thread(
+        return await _run_mutation(
+            hub,
+            "dev-install",
             svc.request_dev_install,
             target_sha=req.target_sha,
             expected_revision=req.expected_revision,
@@ -136,7 +158,9 @@ async def handle_update_dev_install(hub: Any, client: Client, req: UpdateDevInst
 async def handle_update_git_sync(hub: Any, client: Client, req: UpdateGitSyncRequest) -> Any:
     svc = _service_for(hub)
     try:
-        return await asyncio.to_thread(
+        return await _run_mutation(
+            hub,
+            "git-sync",
             svc.request_git_sync,
             branch=req.branch,
             run_uv_sync=req.run_uv_sync,

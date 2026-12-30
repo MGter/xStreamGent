@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
 import os
 import secrets
@@ -25,8 +24,13 @@ from starlette.routing import Route
 
 from xsgent import __version__
 from xsgent.app.pairing import PairingTicketVerifier
+from xsgent.app.update_lifecycle import (
+    WEB_AUTH_COOKIE_PREFIX,
+    web_cookie_name,
+    web_cookie_value,
+)
 
-_COOKIE = "xsgent_web"
+_COOKIE = WEB_AUTH_COOKIE_PREFIX
 
 
 class WebAuth:
@@ -34,7 +38,7 @@ class WebAuth:
 
     def __init__(self, token: str) -> None:
         self._token = token.encode()
-        self.cookie_value = hashlib.sha256(b"xsgent-web:" + self._token).hexdigest()
+        self.cookie_value = web_cookie_value(token)
 
     def token_ok(self, candidate: str) -> bool:
         return hmac.compare_digest(candidate.strip().encode(), self._token)
@@ -42,7 +46,7 @@ class WebAuth:
     @staticmethod
     def cookie_name(connection: HTTPConnection) -> str:
         """Cookie 不区分端口：名字带上端口，同一主机上的多个实例互不覆盖。"""
-        return f"{_COOKIE}_{connection.url.port or 'default'}"
+        return web_cookie_name(connection.url.port)
 
     def allowed(self, connection: HTTPConnection) -> bool:
         value = connection.cookies.get(self.cookie_name(connection), "")

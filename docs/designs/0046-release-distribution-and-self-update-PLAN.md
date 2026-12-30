@@ -516,4 +516,4 @@ PY
 
 ## 17. CLI / Web 统一更新中心（U5，待实施）
 
-详见 [0046-U5 CLI / Web 统一更新实施 PLAN](0046-cli-web-unified-update-PLAN.md)。先解决固定启动器对非 Web 命令持有 writer.lock 导致更新客户端自锁的问题；复用现有 RPC、鉴权、三渠道、事务与 supervisor，禁止另建更新器，未实施前继续使用现有 Web 更新入口。
+详见 [0049（0046-U5）CLI / Web 统一更新实施 PLAN](0049-cli-web-unified-update-PLAN.md)。源码已接入严格限定 update 命令的无 writer 租约客户端，复用现有 RPC、鉴权、三渠道、事务与 supervisor，不设第二更新器。旧受管安装需使用正式签名包刷新固定 bootstrap 并安装带 rpc-v1 能力收据的版本；只更新 wheel 不生效。真实签名跨版本升级仍须独立验收。

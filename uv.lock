@@ -2117,7 +2117,7 @@ requires-dist = [
     { name = "tree-sitter-typescript", marker = "extra == 'langs'", specifier = ">=0.23.2" },
     { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2025.2" },
     { name = "uvicorn", specifier = ">=0.30" },
-    { name = "websockets", specifier = ">=13" },
+    { name = "websockets", specifier = ">=15" },
     { name = "zstandard", marker = "extra == 'storage'", specifier = ">=0.23" },
 ]
 provides-extras = ["cpp", "web", "langs", "desktop", "storage"]

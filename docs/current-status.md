@@ -14,7 +14,7 @@ v0.28.2：Linux 3196 passed / 25 skipped、Windows 485 passed / 21 skipped、Chr
 
 v0.32.1 / [9e8c3fe CI 52758826938](https://github.com/MGter/xStreamGent/actions/runs/52758826938) 已通过 GitHub Actions 五项（Linux pytest、Windows pytest、web-e2e、eval-smoke、lint-and-type）；未发布正式 Release。
 
-[0046-U5 CLI / Web 统一更新 PLAN](designs/0046-cli-web-unified-update-PLAN.md)（待实施）：同一 Web RPC、控制面与监督器；先消除 CLI 长等待持有 writer.lock 的自锁，补齐本机鉴权、跨重启观察与终态验收。当前不代表 CLI 交互式更新已交付。
+[0049（0046-U5）CLI / Web 统一更新 PLAN](designs/0049-cli-web-unified-update-PLAN.md)（源码已接入）：共享 Web RPC、控制面与监督器；严格限定 update 客户端的免写者租约入口，本机 HMAC 鉴权、跨重启观察与终态判定。旧受管 bootstrap 须使用正式签名包刷新并安装带 rpc-v1 能力收据的版本；正式发行和真实跨版本安装/回滚仍待独立验收。
 
 [0048—0051 PLAN](designs/0048-evidence-first-roadmap-PLAN.md) 为下一阶段执行索引，真实模型 E1 优先、记忆/网络/生态适配有准入条件；计划不是已交付功能。
 

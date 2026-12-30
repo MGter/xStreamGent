@@ -135,6 +135,12 @@ receipt = {"schema_version": 1, "install_mode": "managed", "version": version,
            "uv_path": uv_path, "channel": "stable", "installed_at": datetime.now(UTC).isoformat()}
 if commit:
     receipt["commit"] = commit
+try:
+    from xsgent.app.update_lifecycle import CLI_UPDATE_PROTOCOL
+except Exception:
+    CLI_UPDATE_PROTOCOL = ""
+if CLI_UPDATE_PROTOCOL:
+    receipt["cli_update_protocol"] = CLI_UPDATE_PROTOCOL
 (Path(path) / "install-receipt.json").write_text(json.dumps(receipt) + "\n", encoding="utf-8")
 PYEOF
 ln -s "versions/$ver_dir_name" "$managed_root/current"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,20 @@ try:
     import fcntl as _fcntl
 except ImportError:  # pragma: no cover - Windows
     _fcntl = None  # type: ignore[assignment]
+
+
+CLI_UPDATE_PROTOCOL = "rpc-v1"
+WEB_AUTH_COOKIE_PREFIX = "xsgent_web"
+
+
+def web_cookie_name(port: int | None) -> str:
+    """Cookie 不区分端口：名字带上端口，同一主机上的多个实例互不覆盖。"""
+    return f"{WEB_AUTH_COOKIE_PREFIX}_{port or 'default'}"
+
+
+def web_cookie_value(token: str) -> str:
+    """计算 Web 认证 Cookie 摘要值（供 WebAuth 与本地 CLI 客户端共享）。"""
+    return hashlib.sha256(b"xsgent-web:" + token.encode()).hexdigest()
 
 
 def managed_root_dir(override: Path | None = None) -> Path:

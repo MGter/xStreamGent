@@ -647,11 +647,15 @@ def stage(
             if result.stdout.strip() != version:
                 raise upd.UpdaterError("候选解释器版本不匹配", code="verify_failed")
             run([str(python), "-I", "-m", "xsgent", "--help"])
+            cli_proto = _detect_cli_update_protocol(
+                python, checkpoint=checkpoint, lease_fd=lease_fd, cwd=scratch, env=env
+            )
             checkpoint()
             upd.atomic_write_json(
                 target / "install-receipt.json",
                 {
                     **receipt,
+                    "cli_update_protocol": cli_proto,
                     "channel": channel,
                     "tag": manifest["tag"],
                     "version": version,
@@ -820,11 +824,15 @@ def stage_dev_commit(
             )
             # Source has no signed compatibility declaration. Startup health rollback is
             # safe before writes are enabled; later data rollback requires explicit consent.
+            cli_proto = _detect_cli_update_protocol(
+                python, checkpoint=checkpoint, lease_fd=lease_fd, cwd=scratch, env=env
+            )
             checkpoint()
             upd.atomic_write_json(
                 target / "install-receipt.json",
                 {
                     **receipt,
+                    "cli_update_protocol": cli_proto,
                     "channel": "dev",
                     "version": version,
                     "tag": f"dev-{sha[:12]}",
@@ -842,6 +850,50 @@ def stage_dev_commit(
             shutil.rmtree(target, ignore_errors=True)
             raise
     return save(root, tx, "staged", staged_version_dir=name), target
+
+
+
+def _detect_cli_update_protocol(
+    python: Path,
+    *,
+    checkpoint,
+    lease_fd: int,
+    cwd: Path,
+    env: dict[str, str],
+) -> str:
+    try:
+        res = run_stage_command(
+            [
+                str(python),
+                "-I",
+                "-c",
+                "from xsgent.app.update_lifecycle import CLI_UPDATE_PROTOCOL; "
+                "print(CLI_UPDATE_PROTOCOL)",
+            ],
+            checkpoint=checkpoint,
+            lease_fd=lease_fd,
+            cwd=cwd,
+            env=env,
+            check=False,
+            timeout=15,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if res.returncode == 0 and res.stdout.strip() == "rpc-v1":
+        return "rpc-v1"
+    return ""
+
+
+def _is_lockless_update_cli(version_dir: Path, args: list[str]) -> bool:
+    if not args or args[0] != "update":
+        return False
+    try:
+        raw = install_receipt(version_dir)
+    except upd.UpdaterError:
+        return False
+    return raw.get("cli_update_protocol") == "rpc-v1"
 
 
 class Supervisor:
@@ -1312,6 +1364,16 @@ def main():
     root = ns.root.resolve()
     args = ns.args[1:] if ns.args[:1] == ["--"] else ns.args
     if not args or args[0] != "web":
+        # Only the narrowly scoped update client may snapshot the version before
+        # the writer lock. Ordinary commands resolve current *under* the lease.
+        version_dir = get_version_dir(root) if args[:1] == ["update"] else None
+        if version_dir is not None and _is_lockless_update_cli(version_dir, args):
+            env = dict(os.environ)
+            env["XSGENT_UPDATE_CLI_PROTOCOL"] = "rpc-v1"
+            return subprocess.call(
+                [str(version_dir / ".venv/bin/python"), "-I", "-m", "xsgent", *args],
+                env=env,
+            )
         with file_lock(root / "update/writer.lock", fcntl.LOCK_SH | fcntl.LOCK_NB):
             if (root / "update/maintenance.json").exists():
                 raise SystemExit("更新维护中，请稍后再试")

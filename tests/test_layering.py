@@ -38,6 +38,7 @@ LAYER: tuple[tuple[str, int], ...] = (
     ("xsgent.app", 3),
     ("xsgent.render", 3),
     ("xsgent.cli", 4),
+    ("xsgent.update_cli", 4),
     ("xsgent.tui", 4),
     ("xsgent.web", 4),
     ("xsgent.desktop", 4),

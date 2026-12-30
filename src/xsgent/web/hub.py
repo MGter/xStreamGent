@@ -214,6 +214,8 @@ class Hub:
             # 默认根沿用构造注入的扩展运行时（测试可注入假实现）
             self._extensions_by_root[default_key] = (extensions, self.settings)
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._update_workers: set[asyncio.Task[Any]] = set()
+        self.update_service: Any = None
         self._closing = False
         self._started = False
         self.update_control: Any = None
@@ -376,6 +378,9 @@ class Hub:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        update_workers = set(self._update_workers)
+        if update_workers:
+            await asyncio.gather(*update_workers, return_exceptions=True)
         await self.read_cache.aclose()
         self._snapshot_cache.close()
         self._inbox.close()
@@ -396,6 +401,26 @@ class Hub:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    async def run_update_worker(
+        self, name: str, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+    ) -> Any:
+        """在 hub 托管的 shielded 任务中执行写类更新 RPC，防止 WS 断连提前释放排空栅栏。"""
+        if self._closing:
+            raise HubError("服务正在停止，请稍后重试")
+        worker: asyncio.Task[Any] = asyncio.create_task(
+            asyncio.to_thread(fn, *args, **kwargs),
+            name=f"xsgent-web-update-{name}",
+        )
+        self._update_workers.add(worker)
+
+        def _cleanup(done: asyncio.Task[Any]) -> None:
+            self._update_workers.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        worker.add_done_callback(_cleanup)
+        return await asyncio.shield(worker)
 
     async def handle(self, client: Client, op: str, args: dict[str, Any]) -> Any:
         """统一入口：查 OpRouter -> Pydantic 校验请求 -> 调域处理器 -> 序列化响应。"""
