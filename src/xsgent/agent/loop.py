@@ -133,7 +133,11 @@ from xsgent.agent.kernel import (
     ToolRuntime,
     WorkspaceState,
 )
-from xsgent.agent.kernel.context_pipeline import visible_tool_result_ids
+from xsgent.agent.kernel.context_pipeline import (
+    classify_prefix_break_reason,
+    visible_tool_result_ids,
+)
+from xsgent.agent.kernel.contracts import PrefixBreakReason
 from xsgent.agent.kernel.round_state import REPEAT_STOP_AT, REPEAT_WARN_AT, RepeatGuard
 from xsgent.agent.kernel.stream_reducer import CollectedModelTurn, TurnStreamReducer
 from xsgent.agent.kernel.tool_runtime import finalize_tool_result
@@ -3034,6 +3038,18 @@ class Agent:
             cache_note, changed_sections = stats_for(session).record_prompt(system_prompt, tools)
             if cache_note is not None:
                 _log.info("前缀缓存变化 session=%s %s", session.id, cache_note)
+            newly_folded_cnt = int(assembled.trimmed_info.get("newly_folded_tools") or 0)
+            hard_trim_flag = bool(
+                (assembled.trimmed_info.get("dropped_turns") or 0)
+                or (assembled.trimmed_info.get("hard_shortened_tools") or 0)
+                or (assembled.trimmed_info.get("dropped_messages") or 0)
+            )
+            prefix_break_reason = classify_prefix_break_reason(
+                prefix_changed=bool(cache_note),
+                prefix_changed_sections=changed_sections,
+                newly_folded_count=newly_folded_cnt,
+                hard_trimmed=hard_trim_flag,
+            )
             read_ids = visible_tool_result_ids(assembled.request_messages)
             try:
                 collected = await self._collect_turn(
@@ -3045,6 +3061,7 @@ class Agent:
                     trimmed_info=assembled.trimmed_info,
                     prefix_changed=bool(cache_note),
                     prefix_changed_sections=changed_sections,
+                    prefix_break_reason=prefix_break_reason,
                 )
             except _HardSteerInterrupt:
                 # 未落盘任何 assistant/tool 消息：协议完整无撕裂，立即回到顶部注入 hard 信封重算
@@ -3687,6 +3704,7 @@ class Agent:
         trimmed_info: dict[str, Any] | None = None,
         prefix_changed: bool = False,
         prefix_changed_sections: Sequence[str] = (),
+        prefix_break_reason: PrefixBreakReason = "none",
     ) -> CollectedModelTurn:
         """请求一轮模型回复并记录：会话、消息数、首字延迟、思考/生成耗时、用量、工具调用。"""
         started = time.monotonic()
@@ -4010,6 +4028,7 @@ class Agent:
                     or {"dropped_turns": 0, "shortened_tools": 0, "dropped_messages": 0},
                     "prefix_changed": prefix_changed,
                     "prefix_changed_sections": list(prefix_changed_sections),
+                    "prefix_break_reason": prefix_break_reason,
                 },
             )
         self._record_llm_attempts(

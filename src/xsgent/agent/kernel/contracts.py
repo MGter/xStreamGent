@@ -13,6 +13,26 @@ from typing import Any, Literal
 
 from xsgent.agent.telemetry import ReasonCode, ToolStatus
 
+PrefixBreakReason = Literal[
+    "none",
+    "rolling_tool_fold",
+    "schema_change",
+    "model_or_route_change",
+    "security_or_privacy_epoch",
+    "manual_compact",
+    "unknown",
+]
+
+PREFIX_BREAK_REASONS: tuple[PrefixBreakReason, ...] = (
+    "none",
+    "rolling_tool_fold",
+    "schema_change",
+    "model_or_route_change",
+    "security_or_privacy_epoch",
+    "manual_compact",
+    "unknown",
+)
+
 
 @dataclass(frozen=True)
 class FileStamp:
@@ -63,6 +83,8 @@ class AssembledContext:
     dropped_messages: int = 0
     rolling_compacted_tools: int = 0
     compacted_tool_call_ids: tuple[str, ...] = ()
+    newly_folded_tool_call_ids: tuple[str, ...] = ()
+    prefix_break_reason: PrefixBreakReason = "none"
     dropped_images: int = 0
     estimated_tokens: int = 0
     budget_exceeded: bool = False

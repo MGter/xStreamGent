@@ -414,6 +414,8 @@ def assemble_round_request(
                 0, trimmed.shortened_tool_messages - trimmed.rolling_compacted_tools
             ),
             "rolling_tool_call_ids": list(trimmed.compacted_tool_call_ids),
+            "newly_folded_tool_call_ids": list(trimmed.newly_folded_tool_call_ids),
+            "newly_folded_tools": len(trimmed.newly_folded_tool_call_ids),
             "dropped_messages": trimmed.dropped_messages,
         },
     )

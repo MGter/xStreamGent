@@ -10,6 +10,8 @@ from xsgent.agent.context_snapshots import (
     ContextSnapshotStore,
     default_context_snapshot_store,
 )
+from xsgent.agent.kernel.context_pipeline import classify_prefix_break_reason
+from xsgent.agent.kernel.contracts import PREFIX_BREAK_REASONS
 from xsgent.app.audit.events import (
     EDIT_TOOLS,
     READ_TOOLS,
@@ -129,6 +131,8 @@ def analyze_prefix_and_cold_starts(
     zero_cache_large: list[dict[str, Any]] = []
     missing_cache_info_count = 0
     attribution_counts: Counter[str] = Counter()
+    prefix_break_reason_counts: Counter[str] = Counter()
+    seen_folded_ids: set[str] = set()
     unexpected_cold_starts_count = 0
     ttl_cold_starts_count = 0
     previous: dict[str, Any] | None = None
@@ -214,7 +218,59 @@ def analyze_prefix_and_cold_starts(
                         "attribution": attribution,
                     }
                 )
-        if ev.get("prefix_changed"):
+        trimmed = ev.get("context_trimmed")
+        trimmed_dict: dict[str, Any] = trimmed if isinstance(trimmed, dict) else {}
+        raw_folded_ids = trimmed_dict.get("rolling_tool_call_ids")
+        folded_ids = (
+            [str(cid) for cid in raw_folded_ids if cid] if isinstance(raw_folded_ids, list) else []
+        )
+        raw_newly_folded = trimmed_dict.get("newly_folded_tool_call_ids")
+        if isinstance(raw_newly_folded, list):
+            newly_folded_count = len([cid for cid in raw_newly_folded if cid])
+            seen_folded_ids.update(folded_ids)
+        else:
+            newly_folded_ids = [cid for cid in folded_ids if cid not in seen_folded_ids]
+            newly_folded_count = len(newly_folded_ids)
+            seen_folded_ids.update(folded_ids)
+        model_or_route_changed = bool(
+            previous is not None
+            and (
+                (
+                    previous.get("model")
+                    and ev.get("model")
+                    and previous.get("model") != ev.get("model")
+                )
+                or (
+                    previous.get("provider")
+                    and ev.get("provider")
+                    and previous.get("provider") != ev.get("provider")
+                )
+            )
+        )
+        hard_trimmed = bool(
+            (trimmed_dict.get("dropped_turns") or 0)
+            or (trimmed_dict.get("hard_shortened_tools") or 0)
+            or (trimmed_dict.get("dropped_messages") or 0)
+        )
+        explicit_reason = ev.get("prefix_break_reason")
+        if (
+            isinstance(explicit_reason, str)
+            and explicit_reason in PREFIX_BREAK_REASONS
+            and explicit_reason != "none"
+        ):
+            break_reason = explicit_reason
+        else:
+            break_reason = classify_prefix_break_reason(
+                prefix_changed=bool(ev.get("prefix_changed")),
+                prefix_changed_sections=ev.get("prefix_changed_sections") or (),
+                newly_folded_count=newly_folded_count,
+                model_or_route_changed=model_or_route_changed,
+                manual_compacted=compacted,
+                hard_trimmed=hard_trimmed,
+            )
+        if break_reason != "none" or ev.get("prefix_changed"):
+            final_reason = break_reason if break_reason != "none" else "unknown"
+            prefix_break_reason_counts[final_reason] += 1
             prefix_breaks.append(
                 {
                     "at": ev.get("at"),
@@ -222,12 +278,19 @@ def analyze_prefix_and_cold_starts(
                     "turn_id": turn,
                     "scope": scope,
                     "sections": ev.get("prefix_changed_sections") or [],
+                    "reason": final_reason,
+                    "newly_folded_tools": newly_folded_count,
                 }
             )
         previous = ev
 
     return {
         "prefix_breaks": prefix_breaks,
+        "prefix_break_reasons": {
+            key: prefix_break_reason_counts[key]
+            for key in PREFIX_BREAK_REASONS
+            if key != "none" and prefix_break_reason_counts.get(key)
+        },
         "same_model_cold_starts": cold_starts,
         "unexpected_cold_starts_count": unexpected_cold_starts_count,
         "ttl_cold_starts_count": ttl_cold_starts_count,

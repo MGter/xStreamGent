@@ -16,7 +16,7 @@ from xsgent.agent.context import (
     build_request_messages,
     estimate_messages_tokens,
 )
-from xsgent.agent.kernel.contracts import AssembledContext
+from xsgent.agent.kernel.contracts import AssembledContext, PrefixBreakReason
 from xsgent.attachments import replace_images_for_text_model
 
 
@@ -39,6 +39,43 @@ def visible_tool_result_ids(messages: Sequence[Any]) -> frozenset[str]:
     return frozenset(call_id for call_id in visible if counts[call_id] == 1)
 
 
+def classify_prefix_break_reason(
+    *,
+    prefix_changed: bool = False,
+    prefix_changed_sections: Sequence[str] = (),
+    newly_folded_count: int = 0,
+    model_or_route_changed: bool = False,
+    manual_compacted: bool = False,
+    security_or_privacy_changed: bool = False,
+    hard_trimmed: bool = False,
+) -> PrefixBreakReason:
+    """归因前缀缓存断裂原因；仅对本步新增折叠触发 rolling_tool_fold，不重复计算存量。"""
+    sections = [str(s).strip().lower() for s in prefix_changed_sections if str(s).strip()]
+    if manual_compacted or any(
+        "compact" in s or "summary" in s or "摘要" in s or "压缩" in s for s in sections
+    ):
+        return "manual_compact"
+    if security_or_privacy_changed or any(
+        "permission" in s
+        or "security" in s
+        or "privacy" in s
+        or "sandbox" in s
+        or "权限" in s
+        or "隐私" in s
+        for s in sections
+    ):
+        return "security_or_privacy_epoch"
+    if model_or_route_changed:
+        return "model_or_route_change"
+    if any("tool" in s or "schema" in s or "工具" in s for s in sections):
+        return "schema_change"
+    if newly_folded_count > 0:
+        return "rolling_tool_fold"
+    if prefix_changed or hard_trimmed:
+        return "unknown"
+    return "none"
+
+
 class ContextPipeline:
     """统一上下文组装与实测 Token 校准管线。"""
 
@@ -57,6 +94,7 @@ class ContextPipeline:
         self._calibration_ratio: float = 1.0
         self._calibration_samples: int = 0
         self._calibration_scope: tuple[str, str, str, str, str] | None = None
+        self._seen_folded_tool_call_ids: set[str] = set()
 
     @property
     def calibration_ratio(self) -> float:
@@ -78,9 +116,12 @@ class ContextPipeline:
         """切换会话/模型/来源/协议时不继承其他路由的估算校准。"""
         scope = (session_id, model, provider, protocol, prefix_fingerprint)
         if scope != self._calibration_scope:
+            prev_session = self._calibration_scope[0] if self._calibration_scope else None
             self._calibration_scope = scope
             self._calibration_ratio = 1.0
             self._calibration_samples = 0
+            if prev_session != session_id:
+                self._seen_folded_tool_call_ids.clear()
 
     def observe_usage(self, estimated_prompt_tokens: int, actual_prompt_tokens: int) -> float:
         """用服务端真实 ``prompt_tokens`` 校准本地估算系数（平滑且限幅防噪）。"""
@@ -153,13 +194,26 @@ class ContextPipeline:
             self.calibrated_estimate(estimate_messages_tokens(request_messages) + schema_estimate)
             + output_reserve
         )
+        current_folded = tuple(trimmed.compacted_tool_call_ids)
+        newly_folded = tuple(
+            cid for cid in current_folded if cid not in self._seen_folded_tool_call_ids
+        )
+        self._seen_folded_tool_call_ids.update(current_folded)
+        hard_shortened = max(0, trimmed.shortened_tool_messages - trimmed.rolling_compacted_tools)
+        hard_trimmed = bool(trimmed.dropped_turns or hard_shortened or trimmed.dropped_messages)
+        reason = classify_prefix_break_reason(
+            newly_folded_count=len(newly_folded),
+            hard_trimmed=hard_trimmed,
+        )
         return AssembledContext(
             messages=request_messages,
             dropped_turns=trimmed.dropped_turns,
             shortened_tool_messages=trimmed.shortened_tool_messages,
             dropped_messages=trimmed.dropped_messages,
             rolling_compacted_tools=trimmed.rolling_compacted_tools,
-            compacted_tool_call_ids=trimmed.compacted_tool_call_ids,
+            compacted_tool_call_ids=current_folded,
+            newly_folded_tool_call_ids=newly_folded,
+            prefix_break_reason=reason,
             dropped_images=dropped_images,
             estimated_tokens=estimated,
             budget_exceeded=estimated > max_tokens,
