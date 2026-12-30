@@ -750,7 +750,8 @@ async def test_ask_bridge_reserves_count_before_wait_and_does_not_refund_cancel(
     session = _session(tmp_path)
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def responder(_request: AskRequest) -> AskResponse:
+    async def responder(request: AskRequest) -> AskResponse:
+        del request
         started.set()
         await release.wait()
         return AskResponse(AskOutcome.SKIPPED)
