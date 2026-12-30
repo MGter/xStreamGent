@@ -9,7 +9,9 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import urllib.error
@@ -45,6 +47,11 @@ RELEASES_LIST_API = "https://api.github.com/repos/MGter/xStreamGent/releases?per
 _STABLE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 _PREVIEW_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9A-Za-z.-]+$")
 _SUPERVISOR_FEATURES = "channels-v2"
+_CANCEL_PROTOCOL = "intent-v1"
+_CANCEL_STATES = frozenset(
+    {"checking", "downloading", "verifying", "preparing", "staged", "waiting_idle", "draining"}
+)
+
 _IDLE_STATES = ("idle", "available", "committed", "rolled_back", "staged")
 
 
@@ -85,6 +92,64 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return raw if isinstance(raw, dict) else None
+
+
+def _cancel_requested(root: Path, tx: dict[str, Any]) -> bool:
+    # Single small mailbox, bound to a fresh generation, never a second transaction.
+    if not tx.get("pending_action"):
+        return False
+    generation = tx.get("cancel_generation")
+    if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
+        return False
+    try:
+        if not hasattr(os, "getuid"):
+            return False
+        fd = os.open(
+            root / "update/cancel-intent.json",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        )
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+                or info.st_nlink != 1
+            ):
+                return False
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return False
+        intent = json.loads(raw)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(intent, dict):
+        return False
+    requested = intent.get("requested_revision")
+    return (
+        intent.get("schema_version") == 1
+        and intent.get("operation_id") == tx.get("operation_id")
+        and intent.get("generation") == generation
+        and type(requested) is int
+        and 0 <= requested <= int(tx.get("state_revision") or 0)
+    )
+
+
+def _write_cancel_intent(root: Path, tx: dict[str, Any]) -> None:
+    _atomic_write_json(
+        root / "update/cancel-intent.json",
+        {
+            "schema_version": 1,
+            "operation_id": tx["operation_id"],
+            "generation": tx["cancel_generation"],
+            "requested_revision": int(tx["state_revision"]),
+        },
+    )
+    fd = os.open(root / "update", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def is_loopback_ip(client_ip: str) -> bool:
@@ -887,6 +952,11 @@ class UpdateService:
             "stateRevision": int(tx.get("state_revision") or 0),
             "operationId": str(tx.get("operation_id") or ""),
             "pendingAction": str(tx.get("pending_action") or ""),
+            "cancelRequested": _cancel_requested(self.root, tx),
+            "supportsCancelIntent": (
+                info.update_supported
+                and os.environ.get("XSGENT_UPDATE_CANCEL_PROTOCOL") == _CANCEL_PROTOCOL
+            ),
             "candidate": tx.get("candidate"),
             "targetVersion": str(tx.get("target_version") or ""),
             "targetTag": str(tx.get("target_tag") or ""),
@@ -1275,8 +1345,8 @@ class UpdateService:
             raise UpdateError(auth_reason, code="forbidden_remote", exit_code=1)
 
         op_id = operation_id.strip()
-        if not op_id:
-            raise UpdateError("缺少 operationId", code="invalid_argument", exit_code=1)
+        if not op_id or len(op_id.encode("utf-8")) > 256:
+            raise UpdateError("operationId 缺失或超长", code="invalid_argument", exit_code=1)
 
         tx = self._load_tx()
         # 幂等重放：相同 operation_id 直接返回当前事务状态
@@ -1336,6 +1406,7 @@ class UpdateService:
                 raise UpdateError("目标不是可用的正式版本", code="verify_failed")
 
         tx["operation_id"] = op_id
+        tx["cancel_generation"] = secrets.token_hex(16)
         tx["state"] = "checking"
         tx["from_version"] = info.version
         tx["from_version_dir"] = Path(info.current_dir).name
@@ -1359,8 +1430,81 @@ class UpdateService:
         out["trigger"] = trigger_info
         return out
 
-    @_serialize_mutation
     def request_cancel(
+        self,
+        *,
+        expected_revision: int,
+        operation_id: str,
+        client_ip: str = "127.0.0.1",
+    ) -> dict[str, Any]:
+        """提交取消意图；仅 supervisor 可以结算运行中的事务。"""
+        if os.environ.get("XSGENT_UPDATE_CANCEL_PROTOCOL") != _CANCEL_PROTOCOL:
+            # Fixed older bootstrap cannot consume an intent. Retain its old
+            # locked path; do not report success for an ignored request.
+            return self._request_cancel_legacy(
+                expected_revision=expected_revision,
+                operation_id=operation_id,
+                client_ip=client_ip,
+            )
+        info = self.install_info()
+        if not info.update_supported:
+            raise UpdateError(info.reason or "当前安装模式不支持在线更新", code="unsupported")
+        allowed, reason = authorize_update_mutation(client_ip, managed_root=self.root)
+        if not allowed:
+            raise UpdateError(reason, code="forbidden_remote")
+        op_id = operation_id.strip()
+        if not op_id or len(op_id.encode("utf-8")) > 256:
+            raise UpdateError("operationId 缺失或超长", code="invalid_argument")
+        # Linux managed installs only. This lock is never held during
+        # downloading, verifying or installing. It gates the irreversible
+        # 'switching' journal entry against an acknowledged cancellation.
+        import fcntl
+
+        update_dir = self.root / "update"
+        info_stat = update_dir.lstat()
+        if (
+            not stat.S_ISDIR(info_stat.st_mode)
+            or info_stat.st_uid != os.getuid()
+            or info_stat.st_mode & 0o022
+        ):
+            raise UpdateError("更新目录权限不可信", code="unsafe_stage")
+        fd = os.open(
+            update_dir / "cancel.lock",
+            os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            lock_info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(lock_info.st_mode)
+                or lock_info.st_uid != os.getuid()
+                or lock_info.st_mode & 0o077
+                or lock_info.st_nlink != 1
+            ):
+                raise UpdateError("取消意图锁不可信", code="unsafe_stage")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise UpdateError("更新切换状态正在结算，请刷新", code="busy") from exc
+            tx = self._load_tx()
+            if tx.get("operation_id") != op_id or not tx.get("pending_action"):
+                raise UpdateError("取消请求与当前事务不匹配", code="revision_conflict")
+            if tx.get("state") not in _CANCEL_STATES:
+                raise UpdateError("更新已进入不可取消的切换/探活阶段", code="cannot_cancel")
+            # Idempotent replay of a previously acknowledged intent.
+            if not _cancel_requested(self.root, tx):
+                if expected_revision != int(tx.get("state_revision") or 0):
+                    raise UpdateError("更新状态已变更，请刷新", code="revision_conflict")
+                if not re.fullmatch(r"[0-9a-f]{32}", str(tx.get("cancel_generation", ""))):
+                    raise UpdateError("该事务不支持取消意图", code="cannot_cancel")
+                _write_cancel_intent(self.root, tx)
+        finally:
+            os.close(fd)
+        # Return current status only; cancellation is not completion.
+        return self.status(client_ip=client_ip)
+
+    @_serialize_mutation
+    def _request_cancel_legacy(
         self,
         *,
         expected_revision: int,
@@ -1437,8 +1581,8 @@ class UpdateService:
                     "未证明数据回滚兼容，请在本地版本列表另行确认风险", code="incompatible_data"
                 )
         op_id = operation_id.strip()
-        if not op_id:
-            raise UpdateError("缺少 operationId", code="invalid_argument", exit_code=1)
+        if not op_id or len(op_id.encode("utf-8")) > 256:
+            raise UpdateError("operationId 缺失或超长", code="invalid_argument", exit_code=1)
 
         tx = self._load_tx()
         if tx.get("operation_id") == op_id and tx.get("pending_action") == "rollback":
@@ -1457,6 +1601,7 @@ class UpdateService:
         if tx.get("pending_action"):
             raise UpdateError("已有升级事务", code="busy", exit_code=EXIT_BUSY)
         tx["operation_id"] = op_id
+        tx["cancel_generation"] = secrets.token_hex(16)
         tx["pending_action"] = "rollback"
         tx["state"] = "checking"
         tx["last_error"] = None
@@ -1500,8 +1645,8 @@ class UpdateService:
             raise UpdateError("非法的目标版本目录名", code="invalid_argument", exit_code=1)
 
         op_id = operation_id.strip()
-        if not op_id:
-            raise UpdateError("缺少 operationId", code="invalid_argument", exit_code=1)
+        if not op_id or len(op_id.encode("utf-8")) > 256:
+            raise UpdateError("operationId 缺失或超长", code="invalid_argument", exit_code=1)
 
         installed = _list_installed_versions(self.root)
         matched = next((item for item in installed if item["dir"] == dir_name), None)
@@ -1538,6 +1683,7 @@ class UpdateService:
             raise UpdateError("已有升级事务", code="busy", exit_code=EXIT_BUSY)
 
         tx["operation_id"] = op_id
+        tx["cancel_generation"] = secrets.token_hex(16)
         tx["pending_action"] = "switch"
         tx["from_version_dir"] = Path(info.current_dir).name
         tx["target_version_dir"] = dir_name
@@ -1645,8 +1791,8 @@ class UpdateService:
                 "非法的目标提交 SHA（需 40 位十六进制）", code="invalid_argument", exit_code=1
             )
         op_id = operation_id.strip()
-        if not op_id:
-            raise UpdateError("缺少 operationId", code="invalid_argument", exit_code=1)
+        if not op_id or len(op_id.encode("utf-8")) > 256:
+            raise UpdateError("operationId 缺失或超长", code="invalid_argument", exit_code=1)
 
         tx = self._load_tx()
         if (
@@ -1684,6 +1830,7 @@ class UpdateService:
         tx["target_sequence"] = 0
         tx["allow_unverified_dev"] = True
         tx["operation_id"] = op_id
+        tx["cancel_generation"] = secrets.token_hex(16)
         tx["pending_action"] = "install_dev"
         tx["proxy_url"] = normalized_proxy
         tx["target_sha"] = sha

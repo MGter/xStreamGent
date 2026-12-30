@@ -102,6 +102,7 @@ class LspClient:
         """启动服务器进程并完成 initialize 握手。"""
         stderr: Any = asyncio.subprocess.DEVNULL
         if self.log_path is not None:
+
             def _open_log() -> Any:
                 assert self.log_path is not None
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -204,8 +205,14 @@ class LspClient:
         try:
             await self._send({"id": request_id, "method": method, "params": params})
             return await asyncio.wait_for(future, timeout or self.request_timeout)
-        except TimeoutError as exc:
-            raise LspError(f"语言服务器响应超时（{method}）") from exc
+        except (asyncio.CancelledError, TimeoutError) as exc:
+            # Standard LSP cancellation notification. The peer may ignore it;
+            # local cancellation is not a guarantee of server-side completion.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.notify("$/cancelRequest", {"id": request_id}), 0.5)
+            if isinstance(exc, TimeoutError):
+                raise LspError(f"语言服务器响应超时（{method}）") from exc
+            raise
         finally:
             self._pending.pop(request_id, None)
 

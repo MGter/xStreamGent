@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from threading import Event
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -34,6 +35,7 @@ from xsgent.agent.toolchain.task_contract import (
     build_task_graph,
     parse_task_contract,
 )
+from xsgent.agent.toolchain.worker import await_settled_worker, run_thread_settled
 from xsgent.agent.tools import Tool, ToolContext, ToolRegistry
 
 DetailLevel = Literal["brief", "summary", "full"]
@@ -291,7 +293,7 @@ async def _merge_queue_submit_handler(args: MergeQueueSubmitArgs, context: ToolC
         return candidate, queue.summary()
 
     try:
-        candidate, summary = await asyncio.to_thread(_run_sync)
+        candidate, summary = await run_thread_settled(_run_sync)
     except (TaskContractError, MergeQueueError, LeaseError) as exc:
         return _error(exc)
     return _dump(
@@ -313,7 +315,7 @@ async def _merge_queue_submit_handler(args: MergeQueueSubmitArgs, context: ToolC
 
 async def _merge_queue_process_handler(args: MergeQueueProcessArgs, context: ToolContext) -> str:
     try:
-        queue = await asyncio.to_thread(MergeQueue, Path(context.root), target_ref=args.target_ref)
+        queue = await run_thread_settled(MergeQueue, Path(context.root), target_ref=args.target_ref)
         runner = ToolchainAcceptanceRunner(
             acceptance_map=args.acceptance_map,
             targets=args.targets,
@@ -365,24 +367,28 @@ async def _merge_queue_status_handler(args: MergeQueueStatusArgs, context: ToolC
         return summary
 
     try:
-        payload = await asyncio.to_thread(_run_sync)
+        payload = await run_thread_settled(_run_sync)
     except MergeQueueError as exc:
         return _error(exc)
     return _dump(payload)
 
 
 async def _merge_queue_deliver_handler(args: MergeQueueDeliverArgs, context: ToolContext) -> str:
+    cancel_event = Event()
+
     def _run_sync() -> tuple[Any, str]:
         queue = MergeQueue(Path(context.root), target_ref=args.target_ref)
         report = queue.deliver(
             merge_permission=args.merge_permission,
             task_ids=args.task_ids,
+            _cancel_event=cancel_event,
         )
         rounds_table = render_rounds_table(queue.state.rounds) if args.detail != "brief" else ""
         return report, rounds_table
 
     try:
-        report, rounds_table = await asyncio.to_thread(_run_sync)
+        worker = asyncio.create_task(asyncio.to_thread(_run_sync))
+        report, rounds_table = await await_settled_worker(worker, cancel_event=cancel_event)
     except (TaskContractError, MergeQueueError) as exc:
         return _error(exc)
     payload = report.model_dump(mode="json")

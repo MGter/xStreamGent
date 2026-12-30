@@ -1,4 +1,4 @@
-"""合成中断/乱序回归：已实测未修复，严格 xfail 不计为通过。"""
+"""LRO-01 / LRO-11：合成中断与乱序的永久回归。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from xsgent.agent.session import SessionStore
 from xsgent.web.read_cache import SingleflightCache
 
 
-@pytest.mark.xfail(strict=True, reason="LRO-01: 解封存权威切换与旧归档清理未原子化")
 def test_decompress_interrupted_after_active_write_does_not_duplicate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -38,7 +37,6 @@ def test_decompress_interrupted_after_active_write_does_not_duplicate(
     assert fresh.verify_session(session.id) == []
 
 
-@pytest.mark.xfail(strict=True, reason="LRO-11: 旧指纹迟到结果覆盖新版缓存，造成重复计算")
 async def test_singleflight_late_old_generation_never_invalidates_new_cache() -> None:
     cache = SingleflightCache()
     old_started, release_old = asyncio.Event(), asyncio.Event()

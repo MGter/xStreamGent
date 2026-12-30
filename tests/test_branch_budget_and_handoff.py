@@ -340,7 +340,9 @@ async def test_branch_budget_integration_emits_events_and_handoff(
         approval_service=ApprovalService(session, []),
         max_branch_depth=1,
         branch_router_enabled=False,
-        branch_timeout_seconds=0.4,
+        # Exercise real thresholds without letting Git/worktree startup under
+        # parallel CI consume the entire synthetic sub-second branch budget.
+        branch_timeout_seconds=1.5,
         policy=policy,
     )
     try:

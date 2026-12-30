@@ -223,14 +223,16 @@ function drawSchedules() {
     return;
   }
   scheduleList.replaceChildren(...scheduleRows.map((row) => {
-    const statusClass = row.lastStatus === "running" ? "running"
-      : !row.enabled ? "paused"
-      : row.lastStatus === "failed" ? "failed"
-      : row.lastStatus === "ok" ? "ok" : "idle";
+    const active = row.lastStatus === "running" || row.lastStatus === "queued";
+    const statusClass = active ? "running"
+      : ["failed", "interrupted"].includes(row.lastStatus) ? "failed"
+      : row.lastStatus === "ok" ? "ok" : !row.enabled ? "paused" : "idle";
     const statusTitle = row.lastStatus === "running" ? "运行中"
-      : !row.enabled ? "已停用"
+      : row.lastStatus === "queued" ? "已排队，尚未执行"
+      : row.lastStatus === "interrupted" ? "上次中断，执行结果未知"
+      : row.lastStatus === "skipped" ? "上次已取消"
       : row.lastStatus === "failed" ? `上次失败：${row.lastError || ""}`
-      : row.lastStatus === "ok" ? "上次成功" : "等待触发";
+      : row.lastStatus === "ok" ? "上次成功" : !row.enabled ? "已停用" : "等待触发";
     const toggleBtn = iconButton("power", row.enabled ? "点击停用" : "点击启用", (event) => {
       event.stopPropagation();
       attempt(api.call("schedules.toggle", { id: row.id, enabled: !row.enabled }));
@@ -240,7 +242,8 @@ function drawSchedules() {
       event.stopPropagation();
       attempt(api.call("schedules.run", { id: row.id }));
     }, "sched-run");
-    const metaParts = [row.summary];
+    runBtn.disabled = active;
+    const metaParts = [row.summary, statusTitle];
     if (row.enabled && row.nextRunAt) metaParts.push(formatNextRun(row.nextRunAt));
     else if (!row.enabled) metaParts.push("已停用");
     return h("div.sched-row" + (!row.enabled ? ".disabled" : ""), {},

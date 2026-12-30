@@ -29,7 +29,9 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -55,6 +57,7 @@ ANSWER_NAME = "ANSWER.txt"
 DEFAULT_PERMISSION = "workspace-write"  # xsgent run --permission 的预设名
 CHECK_TIMEOUT = 300
 MAX_CHECK_OUTPUT = 2000
+MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 SCHEMA_VERSION = 2
 EXIT_DRAFT_TODO = 2
 WILSON_Z_95 = 1.959963984540054
@@ -238,6 +241,55 @@ class CheckResult:
     returncode: int | None = None
 
 
+def run_eval_process(
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run in an owned process group; drain via temp files and bound retained output.
+
+    Reuse the Harness tree-termination implementation, including Windows
+    taskkill fallback. The parent is always settled before callers delete the
+    workspace, even on timeout or KeyboardInterrupt.
+    """
+    from xsgent.agent.process_runtime import decode_process_output, terminate_process_tree
+    from xsgent.winconsole import IS_WINDOWS, hidden_window_kwargs
+
+    async def execute(stdout, stderr) -> int:
+        options: dict[str, Any] = (
+            hidden_window_kwargs(new_process_group=True)
+            if IS_WINDOWS
+            else {"start_new_session": True}
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=cwd,
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            **options,
+        )
+        try:
+            return await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except TimeoutError as exc:
+            raise subprocess.TimeoutExpired(command, timeout) from exc
+        finally:
+            await terminate_process_tree(proc)
+            await proc.wait()
+
+    def tail(handle) -> str:
+        size = handle.seek(0, os.SEEK_END)
+        handle.seek(max(0, size - MAX_CAPTURE_BYTES))
+        return decode_process_output(handle.read(MAX_CAPTURE_BYTES))
+
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        code = asyncio.run(execute(stdout, stderr))
+        return subprocess.CompletedProcess(command, code, tail(stdout), tail(stderr))
+
+
 def run_check(task: Task, workspace: Path, answer: str) -> CheckResult:
     """在工作区里运行检查命令；回答通过 EVAL_ANSWER_FILE 传给它。"""
     command = task.check.replace("{python}", shlex.quote(sys.executable)).replace(
@@ -253,14 +305,11 @@ def run_check(task: Task, workspace: Path, answer: str) -> CheckResult:
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         try:
-            proc = subprocess.run(
+            proc = run_eval_process(
                 shlex.split(command),
                 cwd=workspace,
                 env=env,
-                capture_output=True,
-                text=True,
                 timeout=CHECK_TIMEOUT,
-                check=False,
             )
         except subprocess.TimeoutExpired:
             return CheckResult(False, f"检查超时（{CHECK_TIMEOUT}s）", returncode=None)
@@ -401,10 +450,10 @@ def session_stats(
     if not path.is_file():
         return stats
     turns = tool_calls = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in store.iter_lines(session_id):
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeError):
             continue
         message = event.get("message") if event.get("type") == "message" else None
         if isinstance(message, dict) and message.get("role") == "assistant":
@@ -468,6 +517,103 @@ def session_stats(
     return stats
 
 
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _tree_hash(directory: Path) -> str:
+    """Fingerprint paths and bytes, excluding generated caches."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in directory.rglob("*") if p.is_file()):
+        rel = path.relative_to(directory)
+        if "__pycache__" in rel.parts or ".git" in rel.parts or path.suffix == ".pyc":
+            continue
+        # Length/field framing via JSON prevents ambiguities between files.
+        fingerprint = (
+            ["symlink", os.readlink(path)] if path.is_symlink() else ["file", _hash_file(path)]
+        )
+        digest.update(json.dumps([rel.as_posix(), fingerprint], ensure_ascii=False).encode())
+    return digest.hexdigest()
+
+
+def compute_task_set_hash(tasks: list[Task]) -> str:
+    digest = hashlib.sha256()
+    for task in sorted(tasks, key=lambda item: item.id):
+        digest.update(json.dumps([task.id, _tree_hash(task.dir)], ensure_ascii=False).encode())
+    return digest.hexdigest()
+
+
+def _resume_fingerprint(
+    tasks: list[Task],
+    args: argparse.Namespace,
+    harness: dict[str, Any],
+    prices: dict[str, Any],
+    effective_model: str | None,
+) -> dict[str, Any]:
+    """Freeze actual task/checker contents, evaluator/harness and launch parameters.
+
+    Provider route variables are hashed, not written in cleartext. A prior
+    legacy report lacking this fingerprint is not safe to append to.
+    """
+    command = xsgent_command()
+    command_files = []
+    for arg in command:
+        candidate = Path(arg)
+        if candidate.is_file():
+            command_files.append(_hash_file(candidate))
+    route_environment = {
+        name: os.environ.get(name)
+        for name in (
+            "XSGENT_PROVIDER",
+            "XSGENT_BASE_URL",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_BASE_URL",
+            "XSGENT_REASONING_EFFORT",
+            "XSGENT_TEMPERATURE",
+            "XSGENT_SEED",
+        )
+    }
+    route_hash = hashlib.sha256(json.dumps(route_environment, sort_keys=True).encode()).hexdigest()
+    return {
+        "task_set_hash": compute_task_set_hash(tasks),
+        "task_order": [task.id for task in tasks],
+        "model": effective_model,
+        "seed": args.seed,
+        "temperature": args.temperature,
+        "permission": args.permission,
+        "repeat": args.repeat,
+        "harness": harness,
+        "harness_source_hash": _tree_hash(EVALS_DIR.parent / "src"),
+        "evaluator_hash": _hash_file(Path(__file__)),
+        "checklib_hash": _hash_file(EVALS_DIR / "checklib.py"),
+        "command_hash": hashlib.sha256(
+            json.dumps([command, command_files], ensure_ascii=False).encode()
+        ).hexdigest(),
+        "route_hash": route_hash,
+        "price_snapshot": prices,
+    }
+
+
+@contextlib.contextmanager
+def _exclusive_checkpoint(path: Path):
+    """OS-held lease; kernel releases after death, no stale pid-file guessing."""
+    from xsgent.agent.storage.locks import acquire_io_lock
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if not acquire_io_lock(fd, exclusive=True, blocking=False):
+            raise ValueError("评测检查点已被其他进程持有")
+        yield
+    finally:
+        os.close(fd)
+
+
 def _read_harness_fingerprint() -> dict[str, Any]:
     try:
         from xsgent.agent.telemetry import harness_fingerprint
@@ -515,95 +661,97 @@ def run_task(
 ) -> dict[str, Any]:
     """在临时工作区里跑一次 xsgent，然后运行检查。"""
     tmp = Path(tempfile.mkdtemp(prefix=f"xsgent-eval-{task.id}-"))
-    workspace = tmp / "work"
-    home = tmp / "home"  # 隔离评测会话，避免污染真实 ~/.xsgent/sessions
-    home.mkdir(parents=True, exist_ok=True)
-    prepare_workspace(task, workspace)
-    command = [
-        *xsgent_command(),
-        "run",
-        "--output-format",
-        "json",
-        "--permission",
-        permission,
-        "--cwd",
-        str(workspace),
-        task.prompt,
-    ]
-    env = dict(os.environ)
-    env["XSGENT_HOME"] = str(home)
-    if model:
-        env["XSGENT_MODEL"] = model
-    if temperature is not None:
-        env["XSGENT_TEMPERATURE"] = str(temperature)
-    if seed is not None:
-        env["XSGENT_SEED"] = str(seed)
-    record: dict[str, Any] = {
-        "task": task.id,
-        "attempt": attempt,
-        "workspace": str(workspace),
-        "difficulty": task.difficulty,
-        "tags": list(task.tags),
-    }
-    if task.provenance is not None:
-        record["provenance"] = task.provenance
-    started = time.monotonic()
-    payload: dict[str, Any] = {}
     try:
-        proc = subprocess.run(
-            command,
-            cwd=workspace,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=task.timeout,
-            check=False,
-            stdin=subprocess.DEVNULL,
-        )
-        record["exit_code"] = proc.returncode
+        workspace = tmp / "work"
+        home = tmp / "home"  # 隔离评测会话，避免污染真实 ~/.xsgent/sessions
+        home.mkdir(parents=True, exist_ok=True)
+        prepare_workspace(task, workspace)
+        command = [
+            *xsgent_command(),
+            "run",
+            "--output-format",
+            "json",
+            "--permission",
+            permission,
+            "--cwd",
+            str(workspace),
+            task.prompt,
+        ]
+        env = dict(os.environ)
+        env["XSGENT_HOME"] = str(home)
+        if model:
+            env["XSGENT_MODEL"] = model
+        if temperature is not None:
+            env["XSGENT_TEMPERATURE"] = str(temperature)
+        if seed is not None:
+            env["XSGENT_SEED"] = str(seed)
+        record: dict[str, Any] = {
+            "task": task.id,
+            "attempt": attempt,
+            "workspace": str(workspace),
+            "difficulty": task.difficulty,
+            "tags": list(task.tags),
+        }
+        if task.provenance is not None:
+            record["provenance"] = task.provenance
+        started = time.monotonic()
+        payload: dict[str, Any] = {}
         try:
-            payload = (
-                json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
+            proc = run_eval_process(
+                command,
+                cwd=workspace,
+                env=env,
+                timeout=task.timeout,
             )
-        except json.JSONDecodeError:
-            payload = {}
-        if not payload:
-            record["error"] = (proc.stderr.strip() or "没有 JSON 输出")[-MAX_CHECK_OUTPUT:]
-        elif payload.get("is_error"):
-            record["error"] = payload.get("error")
-    except subprocess.TimeoutExpired:
-        record["exit_code"] = None
-        record["error"] = f"超时（{task.timeout}s）"
-    record["duration_s"] = round(time.monotonic() - started, 2)
-    payload_tokens = _normalize_usage(payload.get("usage"))
-    s_stats = session_stats(payload.get("session_id"), sessions_dir=home / "sessions")
-    combined_tokens = s_stats.pop("combined_tokens", None)
-    main_tokens = s_stats.pop("main_tokens", None)
-    subagent_tokens = s_stats.pop("subagent_tokens", None)
-    # 优先采用审计中的 combined（主 + 子代理，含 cached / reasoning），避免丢失子代理/缓存/思考用量
-    if isinstance(combined_tokens, dict) and combined_tokens.get("total_tokens", 0) > 0:
-        tokens: dict[str, int] | None = combined_tokens
-    elif payload_tokens is not None:
-        tokens = payload_tokens
-    else:
-        tokens = None
-    record["tokens"] = tokens
-    record["main_tokens"] = main_tokens
-    record["subagent_tokens"] = subagent_tokens
-    record.update(s_stats)
-    answer = payload.get("result") or ""
-    check = run_check(task, workspace, answer)
-    execution_ok = record.get("exit_code") == 0 and not record.get("error")
-    record["execution_ok"] = execution_ok
-    record["artifact_ok"] = check.passed
-    record["verification_ok"] = check.passed
-    record["passed"] = bool(execution_ok and check.passed)
-    record["check_output"] = check.output
-    record["answer"] = answer[-MAX_CHECK_OUTPUT:]
-    if not keep:
-        shutil.rmtree(tmp, ignore_errors=True)
-        record.pop("workspace")
-    return record
+            record["exit_code"] = proc.returncode
+            try:
+                payload = (
+                    json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
+                )
+            except json.JSONDecodeError:
+                payload = {}
+            if not isinstance(payload, dict) or not payload:
+                payload = {}
+                record["error"] = (proc.stderr.strip() or "没有 JSON 输出")[-MAX_CHECK_OUTPUT:]
+                record["outcome_unknown"] = True
+            elif payload.get("is_error"):
+                record["error"] = payload.get("error")
+        except subprocess.TimeoutExpired:
+            record["exit_code"] = None
+            record["error"] = f"超时（{task.timeout}s）"
+            record["outcome_unknown"] = True
+        record["duration_s"] = round(time.monotonic() - started, 2)
+        payload_tokens = _normalize_usage(payload.get("usage"))
+        s_stats = session_stats(payload.get("session_id"), sessions_dir=home / "sessions")
+        combined_tokens = s_stats.pop("combined_tokens", None)
+        main_tokens = s_stats.pop("main_tokens", None)
+        subagent_tokens = s_stats.pop("subagent_tokens", None)
+        # 优先采用审计中的 combined（主 + 子代理，含 cached / reasoning）
+        if isinstance(combined_tokens, dict) and combined_tokens.get("total_tokens", 0) > 0:
+            tokens: dict[str, int] | None = combined_tokens
+        elif payload_tokens is not None:
+            tokens = payload_tokens
+        else:
+            tokens = None
+        record["tokens"] = tokens
+        record["main_tokens"] = main_tokens
+        record["subagent_tokens"] = subagent_tokens
+        record.update(s_stats)
+        answer = payload.get("result") or ""
+        check = run_check(task, workspace, answer)
+        execution_ok = record.get("exit_code") == 0 and not record.get("error")
+        record["execution_ok"] = execution_ok
+        record["artifact_ok"] = check.passed
+        record["verification_ok"] = check.passed
+        record["passed"] = bool(execution_ok and check.passed)
+        record["check_output"] = check.output
+        record["answer"] = answer[-MAX_CHECK_OUTPUT:]
+        if not keep:
+            record.pop("workspace")
+        return record
+    finally:
+        if not keep:
+            shutil.rmtree(tmp)
 
 
 # ---------------- 统计与汇总 ----------------
@@ -691,9 +839,7 @@ def _summarize_group(
         "runs": total,
         "pass_rate": passed / total,
         "pass_rate_ci": wilson_ci_95(passed, total),
-        "execution_ok_rate": (
-            sum(1 for r in records if r.get("execution_ok", True)) / total
-        ),
+        "execution_ok_rate": (sum(1 for r in records if r.get("execution_ok", True)) / total),
         "pass_at_k": pass_at_k,
         "pass_pow_k": pass_pow_k,
         "tokens": _mean(tok_vals),
@@ -731,8 +877,11 @@ def _summarize_group(
             ]
         ),
         "read_evidence_coverage": _mean(
-            [float(r["read_evidence_coverage"]) for r in records
-             if isinstance(r.get("read_evidence_coverage"), int | float)]
+            [
+                float(r["read_evidence_coverage"])
+                for r in records
+                if isinstance(r.get("read_evidence_coverage"), int | float)
+            ]
         ),
         "read_dedup_hit_rate": _mean(
             [
@@ -795,8 +944,8 @@ def summarize(results: list[dict[str, Any]], *, k: int | None = None) -> dict[st
     if results:
         task_items = [summary[name] for name in sorted(groups) if name in summary]
         pat_vals = [
-        float(item["pass_at_k"]) for item in task_items if item["pass_at_k"] is not None
-    ]
+            float(item["pass_at_k"]) for item in task_items if item["pass_at_k"] is not None
+        ]
         ppow_vals = [
             float(item["pass_pow_k"]) for item in task_items if item["pass_pow_k"] is not None
         ]
@@ -945,9 +1094,7 @@ def compare(old_path: Path, new_path: Path) -> str:
             continue
         a, b = old_summary[name], new_summary[name]
         extras: list[str] = []
-        if has_repeat and (
-            a.get("pass_pow_k") is not None or b.get("pass_pow_k") is not None
-        ):
+        if has_repeat and (a.get("pass_pow_k") is not None or b.get("pass_pow_k") is not None):
             extras.append(f"pass^k {_delta(a.get('pass_pow_k'), b.get('pass_pow_k'), pct=True)}")
             extras.append(f"pass@k {_delta(a.get('pass_at_k'), b.get('pass_at_k'), pct=True)}")
         if a.get("tokens_per_success") is not None or b.get("tokens_per_success") is not None:
@@ -967,16 +1114,15 @@ def compare(old_path: Path, new_path: Path) -> str:
         if a.get("active_s") is not None or b.get("active_s") is not None:
             extras.append(f"主动s {_delta(a.get('active_s'), b.get('active_s'), 1)}")
         if a.get("duplicate_read_rate") is not None or b.get("duplicate_read_rate") is not None:
-            dup_delta = _delta(
-                a.get("duplicate_read_rate"), b.get("duplicate_read_rate"), pct=True
-            )
+            dup_delta = _delta(a.get("duplicate_read_rate"), b.get("duplicate_read_rate"), pct=True)
             extras.append(f"重复读 {dup_delta}")
             if (
                 a.get("read_evidence_coverage") is not None
                 or b.get("read_evidence_coverage") is not None
             ):
                 extras.append(
-                    "读证据 " + _delta(
+                    "读证据 "
+                    + _delta(
                         a.get("read_evidence_coverage"), b.get("read_evidence_coverage"), pct=True
                     )
                 )
@@ -1033,6 +1179,12 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
+        if os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
@@ -1049,6 +1201,17 @@ def _spent_totals(results: list[dict[str, Any]]) -> tuple[float, int]:
         int(v) for r in results if (v := _extract_tok(r, "total_tokens")) is not None
     )
     return round(spent_cost, 6), spent_tokens
+
+
+def _budget_usage_known(record: dict[str, Any], args: argparse.Namespace) -> bool:
+    def valid(value: Any) -> bool:
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    if args.max_tokens is not None and not valid(_extract_tok(record, "total_tokens")):
+        return False
+    return args.max_cost_usd is None or (
+        valid(record.get("cost_usd")) and record.get("cost_complete") is True
+    )
 
 
 # ---------------- 命令行 ----------------
@@ -1115,24 +1278,76 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n{len(tasks)} 个任务，{skipped} 个跳过，{drafts} 个草稿，{failed} 个校验失败")
         return 1 if failed else 0
 
-    output = args.output or args.resume or (RESULTS_DIR / f"{datetime.now():%Y%m%d-%H%M%S}.json")
+    if (
+        args.repeat <= 0
+        or any(
+            value is not None and (not math.isfinite(value) or value < 0)
+            for value in (args.max_cost_usd, args.max_tokens)
+        )
+        or (args.temperature is not None and not math.isfinite(args.temperature))
+    ):
+        print("重复次数、预算或温度无效", file=sys.stderr)
+        return 2
+    output = (
+        args.output or args.resume or (RESULTS_DIR / f"{datetime.now():%Y%m%d-%H%M%S}.json")
+    ).resolve()
+    if args.resume is not None and args.resume.resolve() != output:
+        print("断点续跑必须继续原检查点，不能分叉费用账本", file=sys.stderr)
+        return 2
+    try:
+        with _exclusive_checkpoint(output):
+            return _run_live(args, tasks, output)
+    except (OSError, ValueError) as exc:
+        print(f"评测检查点拒绝执行：{exc}", file=sys.stderr)
+        return 2
+
+
+def _run_live(args: argparse.Namespace, tasks: list[Task], output: Path) -> int:
     started_at = datetime.now().astimezone().isoformat(timespec="seconds")
     results: list[dict[str, Any]] = []
     done_keys: set[tuple[str, int]] = set()
-    if args.resume is not None and args.resume.is_file():
-        prev = json.loads(args.resume.read_text(encoding="utf-8"))
-        prev_results = prev.get("results") or []
-        if isinstance(prev_results, list):
-            for rec in prev_results:
-                if isinstance(rec, dict) and "task" in rec and "attempt" in rec:
-                    results.append(rec)
-                    done_keys.add((str(rec["task"]), int(rec["attempt"])))
-        started_at = str(prev.get("started_at") or started_at)
-        print(f"断点续跑：已加载 {len(results)} 条已完成样本（{args.resume}）", file=sys.stderr)
-
+    in_flight: dict[str, Any] | None = None
     fp = _read_harness_fingerprint()
     price_snapshot = _read_price_snapshot()
     effective_model = args.model or os.environ.get("XSGENT_MODEL")
+    if effective_model is None:
+        from xsgent.config import DEFAULT_MODEL
+
+        effective_model = DEFAULT_MODEL
+    fingerprint = _resume_fingerprint(tasks, args, fp, price_snapshot, effective_model)
+    if args.resume is not None:
+        if not output.is_file():
+            raise ValueError("断点续跑文件不存在")
+        prev = json.loads(output.read_text(encoding="utf-8"))
+        if not isinstance(prev, dict) or prev.get("resume_fingerprint") != fingerprint:
+            raise ValueError("断点续跑指纹不一致或旧报表缺少验证指纹；禁止混用样本")
+        if "in_flight" not in prev or prev["in_flight"] is not None:
+            raise ValueError("存在未结算/结果未知样本；须核实原运行，禁止自动重试或继续付费")
+        prev_results = prev.get("results")
+        if not isinstance(prev_results, list):
+            raise ValueError("断点续跑样本列表非法")
+        task_ids = {task.id for task in tasks}
+        for rec in prev_results:
+            if (
+                not isinstance(rec, dict)
+                or rec.get("task") not in task_ids
+                or type(rec.get("attempt")) is not int
+                or not 1 <= rec["attempt"] <= args.repeat
+                or rec.get("outcome_unknown") is True
+            ):
+                raise ValueError("断点续跑包含越界或未结算样本")
+            key = (rec["task"], rec["attempt"])
+            if key in done_keys:
+                raise ValueError("断点续跑包含重复样本")
+            if not _budget_usage_known(rec, args):
+                raise ValueError("断点续跑样本费用或用量未知；禁止继续预算运行")
+            results.append(rec)
+            done_keys.add(key)
+        started_at = str(prev.get("started_at") or started_at)
+        print(f"断点续跑：已加载 {len(results)} 条已完成样本", file=sys.stderr)
+    elif output.exists():
+        raise ValueError("结果文件已存在，请选择新路径或显式 --resume")
+
     task_meta = {
         t.id: {
             "title": t.title,
@@ -1149,6 +1364,8 @@ def main(argv: list[str] | None = None) -> int:
         spent_cost, spent_tokens = _spent_totals(results)
         return {
             "schema_version": SCHEMA_VERSION,
+            "resume_fingerprint": fingerprint,
+            "in_flight": in_flight,
             "started_at": started_at,
             "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "model": effective_model,
@@ -1173,6 +1390,8 @@ def main(argv: list[str] | None = None) -> int:
 
     stopped_early = False
     stop_reason: str | None = None
+    # A crash before the first attempt starts still leaves an auditable ledger.
+    _atomic_write_json(output, _build_report())
     for task in tasks:
         if stopped_early:
             break
@@ -1194,21 +1413,43 @@ def main(argv: list[str] | None = None) -> int:
                 break
             if args.max_tokens is not None and spent_tokens >= args.max_tokens:
                 stopped_early = True
-                stop_reason = (
-                    f"达到 token 预算上限（已消耗 {spent_tokens} >= {args.max_tokens}）"
-                )
+                stop_reason = f"达到 token 预算上限（已消耗 {spent_tokens} >= {args.max_tokens}）"
                 print(f"预算停止：{stop_reason}", file=sys.stderr)
                 break
             print(f"运行 {task.id} #{attempt} …", file=sys.stderr, flush=True)
-            record = run_task(
-                task,
-                attempt=attempt,
-                model=args.model,
-                permission=args.permission,
-                keep=args.keep,
-                temperature=args.temperature,
-                seed=args.seed,
-            )
+            in_flight = {"task": task.id, "attempt": attempt, "state": "admitted"}
+            # Persist admission before the first possibly paid operation.
+            _atomic_write_json(output, _build_report())
+            try:
+                record = run_task(
+                    task,
+                    attempt=attempt,
+                    model=effective_model,
+                    permission=args.permission,
+                    keep=args.keep,
+                    temperature=args.temperature,
+                    seed=args.seed,
+                )
+            except (Exception, KeyboardInterrupt) as exc:
+                in_flight["state"] = "unknown"
+                stopped_early = True
+                stop_reason = f"样本未结算（{type(exc).__name__}）；请核实，不自动重试"
+                _atomic_write_json(
+                    output,
+                    _build_report(
+                        stopped_early=stopped_early,
+                        stop_reason=stop_reason,
+                    ),
+                )
+                break
+            if record.get("task") != task.id or record.get("attempt") != attempt:
+                in_flight["state"] = "unknown"
+                stopped_early = True
+                stop_reason = "样本身份不一致；须核实原操作，不自动重试或继续付费"
+                _atomic_write_json(
+                    output, _build_report(stopped_early=True, stop_reason=stop_reason)
+                )
+                break
             mark = "通过" if record["passed"] else "失败"
             print(
                 f"  {mark}  token={_fmt_tokens(record.get('tokens'))} "
@@ -1217,7 +1458,31 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             results.append(record)
+            if record.get("outcome_unknown") is True:
+                in_flight["state"] = "unknown"
+                stopped_early = True
+                stop_reason = "样本结果未知；须核实原操作，不自动重试或继续付费"
+                _atomic_write_json(
+                    output,
+                    _build_report(
+                        stopped_early=True,
+                        stop_reason=stop_reason,
+                    ),
+                )
+                break
             done_keys.add((task.id, attempt))
+            in_flight = None
+            if not _budget_usage_known(record, args):
+                stopped_early = True
+                stop_reason = "本次样本费用或用量未知；预算任务安全停止"
+                _atomic_write_json(
+                    output,
+                    _build_report(
+                        stopped_early=True,
+                        stop_reason=stop_reason,
+                    ),
+                )
+                break
             _atomic_write_json(output, _build_report())
 
     report = _build_report(stopped_early=stopped_early, stop_reason=stop_reason)

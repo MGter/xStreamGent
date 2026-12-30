@@ -32,6 +32,8 @@ export function createInitialUpdateState(hello = null) {
     stateRevision: 0,
     operationId: "",
     pendingAction: "",
+    cancelRequested: false,
+    supportsCancelIntent: false,
     candidate: null,
     updateAvailable: false,
     releaseFound: null,
@@ -91,6 +93,8 @@ export function applyUpdateStatusPayload(prev, payload) {
     stateRevision: Number.isInteger(payload.stateRevision) ? payload.stateRevision : base.stateRevision,
     operationId: String(payload.operationId || ""),
     pendingAction: String(payload.pendingAction || ""),
+    cancelRequested: Boolean(payload.cancelRequested),
+    supportsCancelIntent: Boolean(payload.supportsCancelIntent),
     candidate,
     updateAvailable,
     releaseFound: payload.releaseFound ?? base.releaseFound ?? null,
@@ -182,8 +186,10 @@ export function deriveUpdateButtons(viewState) {
     Boolean(s.canMutate) &&
     !s.loading &&
     !s.busy &&
-    ["available", "staged", "waiting_idle", "draining"].includes(s.state) &&
-    Boolean(s.pendingAction);
+    Boolean(s.supportsCancelIntent) &&
+    !s.cancelRequested &&
+    ["checking", "downloading", "verifying", "preparing", "staged", "waiting_idle", "draining"].includes(s.state) &&
+    Boolean(s.pendingAction && s.operationId);
   const canRollback =
     Boolean(s.canMutate) && !s.loading && !s.busy && !inFlight && Boolean(s.hasPrevious) && Boolean(s.rollbackSafe);
   const canSwitch = Boolean(s.supportsChannels && s.canMutate) && !s.loading && !s.busy && !inFlight && !s.pendingAction;

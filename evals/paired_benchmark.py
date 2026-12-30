@@ -174,18 +174,8 @@ def _sha256_json(data: Any, length: int = 16) -> str:
 
 
 def compute_task_set_hash(tasks: Sequence[Any]) -> str:
-    """Hash inputs and hidden checker/solution files, excluding generated Python caches."""
-    h = hashlib.sha256()
-    for task in sorted(tasks, key=lambda t: t.id):
-        h.update(f"TASK:{task.id}\n".encode())
-        task_dir = Path(task.dir)
-        for fp in sorted(p for p in task_dir.rglob("*") if p.is_file()):
-            rel = fp.relative_to(task_dir)
-            if "__pycache__" in rel.parts or ".git" in rel.parts or fp.suffix == ".pyc":
-                continue
-            h.update(f"FILE:{rel.as_posix()}\n".encode())
-            h.update(fp.read_bytes())
-    return h.hexdigest()[:16]
+    """Reuse the single-runner task input/checker fingerprint."""
+    return str(_load_eval_runner().compute_task_set_hash(list(tasks)))
 
 
 def compute_prompt_hash(tasks: Sequence[Any]) -> str:
@@ -1364,15 +1354,11 @@ def _real_run_task(
         started = time.monotonic()
         payload: dict[str, Any] = {}
         try:
-            proc = subprocess.run(
+            proc = runner.run_eval_process(
                 command,
                 cwd=workspace,
                 env=env,
-                capture_output=True,
-                text=True,
                 timeout=task.timeout,
-                check=False,
-                stdin=subprocess.DEVNULL,
             )
             record["exit_code"] = proc.returncode
             try:
@@ -1381,13 +1367,16 @@ def _real_run_task(
                 )
             except json.JSONDecodeError:
                 payload = {}
-            if not payload:
+            if not isinstance(payload, dict) or not payload:
+                payload = {}
                 record["error"] = (proc.stderr.strip() or "没有 JSON 输出")[-MAX_CHECK_OUTPUT:]
+                record["outcome_unknown"] = True
             elif payload.get("is_error"):
                 record["error"] = payload.get("error")
         except subprocess.TimeoutExpired:
             record["exit_code"] = None
             record["error"] = f"超时（{task.timeout}s）"
+            record["outcome_unknown"] = True
 
         record["duration_s"] = round(time.monotonic() - started, 2)
         raw_usage = payload.get("usage")
@@ -1939,6 +1928,14 @@ def run_benchmark(
             rec["cost_usd"] = None
         if _record_total_tokens(rec) is None:
             rec["tokens"] = None
+        if rec.get("outcome_unknown") is True:
+            # Retain the pending-attempt marker so even an explicit --resume
+            # cannot silently continue spending after ambiguous termination.
+            results_by_strategy[name].append(rec)
+            stopped_early = True
+            stop_reason = "unverified_attempt_outcome"
+            _save_checkpoint()
+            break
         results_by_strategy[name].append(rec)
         settled_keys.add(key)
         in_flight = None

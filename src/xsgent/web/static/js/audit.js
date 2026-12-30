@@ -5,6 +5,7 @@ import { createAuditExportView } from "./audit_export_ui.js";
 import { api } from "./api.js";
 import {
   RADAR_AXES,
+  auditCoverageWarning,
   beginAuditQuery,
   behMetrics,
   buildRadarCohort,
@@ -1733,6 +1734,8 @@ function makeExpandableTable(title, headers, rows, mapRow, emptyText, initialCou
 
 function renderMulti(multi, state) {
   const root = h("div.audit-body");
+  const warning = auditCoverageWarning(multi.scope?.coverage);
+  if (warning) root.append(h("div.error.audit-meta", { role: "status" }, warning));
   const details = multi.model_details || {};
   const modelNames = Object.keys(details);
   const view = state.multiView && (state.multiView === "overall" || details[state.multiView])
@@ -2458,7 +2461,8 @@ function renderTraces(data, st) {
       ))
     )
   );
-  return h("div.audit-choices-root", {}, kpis, table);
+  const warning = auditCoverageWarning(data?.global_trace_coverage);
+  return h("div.audit-choices-root", {}, warning ? h("div.error.audit-meta", { role: "status" }, warning) : null, kpis, table);
 }
 
 function renderChoices(data, st) {

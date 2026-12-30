@@ -243,11 +243,20 @@ def test_make_audit_routes_paths_and_methods(tmp_path: Path) -> None:
         "/api/audit/export/preview",
         "/api/audit/export/dry-run",
         "/api/audit/export/bundle",
+        "/api/audit/export/progress",
+        "/api/audit/export/job",
+        "/api/audit/export/cancel",
+        "/api/audit/export/archives",
+        "/api/audit/export/archive/download",
+        "/api/audit/export/archive/delete",
         "/api/audit/redact-rules",
         "/api/audit/redact-rules/test",
     }
     assert "POST" in (by_path["/api/audit/review"] or set())
     assert "POST" in (by_path["/api/audit/to-eval"] or set())
+    for path, methods in by_path.items():
+        if path.startswith("/api/audit/export/"):
+            assert methods == {"POST"}
     assert "approved" in ALLOWED_REVIEW_VERDICTS
 
 
@@ -262,6 +271,9 @@ def test_audit_routes_auth_and_csrf_guards(tmp_path: Path) -> None:
     csrf_client = TestClient(_make_audit_test_app(tmp_path, allowed=True, same_origin=False))
     assert csrf_client.post("/api/audit/review", json={"session_id": "s1"}).status_code == 401
     assert csrf_client.post("/api/audit/to-eval", json={"session_id": "s1"}).status_code == 401
+    for suffix in ("progress", "job", "cancel", "archives", "archive/download", "archive/delete"):
+        assert unauth_client.post("/api/audit/export/" + suffix, json={}).status_code == 401
+        assert csrf_client.post("/api/audit/export/" + suffix, json={}).status_code == 401
 
     # Authenticated + same-origin validation errors -> 400
     ok_client = TestClient(_make_audit_test_app(tmp_path, allowed=True, same_origin=True))

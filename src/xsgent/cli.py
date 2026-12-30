@@ -3045,14 +3045,46 @@ def _agent_ipc_call(
     session_id: str | None,
     cwd: Path | None,
     as_json: bool,
+    operation_id: str | None = None,
 ) -> None:
     from xsgent.agent.branch import BranchControlError
+    from xsgent.agent.branch.models import HOST_NOT_RUNNING, IPC_OUTCOME_UNKNOWN
     from xsgent.agent.ipc import call_session_ipc, find_active_session_socket
+
+    def on_operation_id(value: str) -> None:
+        nonlocal operation_id
+        operation_id = value
+        if not as_json:
+            click.echo(f"operation_id: {value}", err=True)
 
     try:
         sock = find_active_session_socket(cwd or Path.cwd(), session_id=session_id)
-        resp = asyncio.run(call_session_ipc(sock, op, args))
+        resp = asyncio.run(
+            call_session_ipc(
+                sock, op, args, operation_id=operation_id, on_operation_id=on_operation_id
+            )
+        )
+    except KeyboardInterrupt:
+        if operation_id is None:
+            raise
+        _handle_control_error(
+            BranchControlError(
+                IPC_OUTCOME_UNKNOWN,
+                "调用者中断等待，原操作结果未知",
+                data={"operation_id": operation_id, "state": "unknown"},
+                next_action=f"核对原宿主状态，使用 --operation-id {operation_id} 重试原请求。",
+            ),
+            as_json=as_json,
+        )
+        return
     except BranchControlError as exc:
+        if operation_id and exc.code == HOST_NOT_RUNNING:
+            exc = BranchControlError(
+                IPC_OUTCOME_UNKNOWN,
+                "无法核对原宿主操作结果，不自动重放",
+                data={"operation_id": operation_id, "state": "unknown"},
+                next_action="先核对分支状态，勿发送新操作。",
+            )
         _handle_control_error(exc, as_json=as_json)
         return
     if as_json:
@@ -3073,6 +3105,7 @@ def _agent_ipc_call(
 @click.option("--session", "session_id", default=None)
 @click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
 @click.option("--json", "as_json", is_flag=True)
+@click.option("--operation-id", default=None, help="同一宿主操作回执 ID；重试原请求时使用。")
 def branch_send_cmd(
     branch_id: str,
     text: str,
@@ -3081,6 +3114,7 @@ def branch_send_cmd(
     session_id: str | None,
     cwd: Path | None,
     as_json: bool,
+    operation_id: str | None,
 ) -> None:
     """向活跃会话中的分支发送消息（需宿主正在运行）。"""
     _agent_ipc_call(
@@ -3089,6 +3123,7 @@ def branch_send_cmd(
         session_id=session_id,
         cwd=cwd,
         as_json=as_json,
+        operation_id=operation_id,
     )
 
 
@@ -3133,6 +3168,7 @@ def branch_wait_cmd(
 @click.option("--session", "session_id", default=None)
 @click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
 @click.option("--json", "as_json", is_flag=True)
+@click.option("--operation-id", default=None, help="同一宿主操作回执 ID；重试原请求时使用。")
 def branch_stop_cmd(
     branch_id: str,
     reason: str,
@@ -3140,6 +3176,7 @@ def branch_stop_cmd(
     session_id: str | None,
     cwd: Path | None,
     as_json: bool,
+    operation_id: str | None,
 ) -> None:
     """停止或关闭活跃会话中的分支（需宿主正在运行）。"""
     _agent_ipc_call(
@@ -3148,6 +3185,7 @@ def branch_stop_cmd(
         session_id=session_id,
         cwd=cwd,
         as_json=as_json,
+        operation_id=operation_id,
     )
 
 
@@ -3233,6 +3271,7 @@ def agent_logs_cmd(
 @click.option("--session", "session_id", default=None)
 @click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
 @click.option("--json", "as_json", is_flag=True)
+@click.option("--operation-id", default=None, help="同一宿主操作回执 ID；重试原请求时使用。")
 def agent_send_cmd(
     agent_id: str,
     text: str,
@@ -3240,6 +3279,7 @@ def agent_send_cmd(
     session_id: str | None,
     cwd: Path | None,
     as_json: bool,
+    operation_id: str | None,
 ) -> None:
     """向活跃会话中的子代理发送消息（需宿主正在运行）。"""
     _agent_ipc_call(
@@ -3248,6 +3288,7 @@ def agent_send_cmd(
         session_id=session_id,
         cwd=cwd,
         as_json=as_json,
+        operation_id=operation_id,
     )
 
 
@@ -3284,12 +3325,14 @@ def agent_wait_cmd(
 @click.option("--session", "session_id", default=None)
 @click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
 @click.option("--json", "as_json", is_flag=True)
+@click.option("--operation-id", default=None, help="同一宿主操作回执 ID；重试原请求时使用。")
 def agent_stop_cmd(
     agent_id: str,
     close: bool,
     session_id: str | None,
     cwd: Path | None,
     as_json: bool,
+    operation_id: str | None,
 ) -> None:
     """停止或关闭活跃会话中的子代理（需宿主正在运行）。"""
     _agent_ipc_call(
@@ -3298,6 +3341,7 @@ def agent_stop_cmd(
         session_id=session_id,
         cwd=cwd,
         as_json=as_json,
+        operation_id=operation_id,
     )
 
 

@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import hashlib
 import inspect
@@ -28,6 +27,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, model_validator
 
 from xsgent.agent.toolchain.runner import CheckRunner, ExecSpec, RawExecution, SandboxedRunner
+from xsgent.agent.toolchain.worker import run_thread_settled
 from xsgent.agent.tools import ToolContext, shell_argv
 
 DIFF_WORK_RELATIVE_DIR = Path(".xsgent") / "localize" / "diff"
@@ -373,8 +373,8 @@ class DifferentialTester:
             workdir.mkdir(parents=True, exist_ok=True)
             input_path.write_text(case.input, encoding="utf-8")
 
-        await asyncio.to_thread(_prep_case)
         try:
+            await run_thread_settled(_prep_case)
             previous_state = await self._read_state(workdir)
             runs: list[DiffRun] = []
             for run_index in range(1, repeat + 1):
@@ -419,7 +419,7 @@ class DifferentialTester:
             )
         finally:
             with contextlib.suppress(OSError):
-                await asyncio.to_thread(shutil.rmtree, session, True)
+                await run_thread_settled(shutil.rmtree, session, True)
 
     def _compare_case(
         self,
@@ -540,9 +540,9 @@ class DifferentialTester:
         parent = (
             self.work_dir or (self.root / DIFF_WORK_RELATIVE_DIR)
         ) / f"run-{uuid.uuid4().hex[:8]}"
-        parent.mkdir(parents=True, exist_ok=True)
         comparisons: list[CaseComparison] = []
         try:
+            await run_thread_settled(parent.mkdir, parents=True, exist_ok=True)
             for case in cases:
                 case_repeat = case.repeat if case.repeat is not None else repeat
                 if case_repeat < 1:
@@ -552,7 +552,7 @@ class DifferentialTester:
                 comparisons.append(self._compare_case(case, case_repeat, old_runs, new_runs))
         finally:
             with contextlib.suppress(OSError):
-                shutil.rmtree(parent, ignore_errors=True)
+                await run_thread_settled(shutil.rmtree, parent, ignore_errors=True)
 
         counts: dict[str, int] = {}
         for comparison in comparisons:

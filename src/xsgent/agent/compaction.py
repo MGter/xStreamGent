@@ -451,6 +451,7 @@ async def compact_session(
         final_content = None
         finish_reason = None
         usage = None
+        completed = False
         try:
             async for event in llm.stream_turn(request_messages):
                 if isinstance(event, TextDelta):
@@ -459,6 +460,9 @@ async def compact_session(
                     final_content = event.turn.content
                     finish_reason = getattr(event, "finish_reason", None)
                     usage = event.usage
+                    completed = True
+            if not completed:
+                raise CompactionError("摘要流未正常结束，不提交不完整摘要")
             last_exc = None
             break
         except Exception as exc:  # 超限则缩小预算重试，否则变成压缩错误且不修改会话日志
@@ -486,7 +490,8 @@ async def compact_session(
 
     elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
     summary = (final_content if final_content is not None else "".join(deltas)).strip()
-    if not summary:
+    invalid_finish = finish_reason in {"length", "content_filter", "refusal", "tool_calls"}
+    if not summary and not invalid_finish:
         raise CompactionError("模型返回了空摘要")
 
     from xsgent.agent.telemetry import usage_to_dict
@@ -499,7 +504,7 @@ async def compact_session(
             "model": model,
             "protocol": protocol,
             "finish_reason": finish_reason,
-            "status": "ok",
+            "status": "error" if invalid_finish else "ok",
             "duration_ms": elapsed_ms,
             "ttft_ms": None,
             "reasoning_ms": 0,
@@ -511,6 +516,8 @@ async def compact_session(
     if usage is not None:
         # 摘要调用是真实模型调用，计入会话累计用量（与标题生成一致）
         session.record_usage(usage, model=model, purpose="compaction")
+    if invalid_finish:
+        raise CompactionError(f"摘要未完整结束（{finish_reason}），保持原始历史")
 
     _log.info(
         "上下文压缩完成 session=%s trigger=%s 耗时%.2fs 摘要%d字 tokens=%s reasoning=%s",

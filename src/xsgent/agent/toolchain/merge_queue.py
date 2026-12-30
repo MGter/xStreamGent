@@ -25,6 +25,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import BaseModel, Field, ValidationError
@@ -51,6 +52,7 @@ from xsgent.agent.toolchain.isolation import (
 )
 from xsgent.agent.toolchain.runner import CheckRunner
 from xsgent.agent.toolchain.task_contract import TaskContract, acceptance_items_of
+from xsgent.agent.toolchain.worker import drain_settled_worker, run_thread_settled
 from xsgent.agent.worktrees import WorktreeError, WorktreeStore, atomic_write_json
 
 if TYPE_CHECKING:
@@ -580,6 +582,11 @@ class DeliveryReport(BaseModel):
     test_report: dict[str, Any] = Field(default_factory=dict)
     remaining_risks: list[str] = Field(default_factory=list)
     message: str = ""
+    operation_id: str | None = None
+    settlement: (
+        Literal["cancelled_before_commit", "committed", "patch_only", "unknown_conflict"] | None
+    ) = None
+    cancel_requested: bool = False
 
 
 @dataclass
@@ -853,6 +860,7 @@ class MergeQueue:
                         "tasks": intent_tasks,
                         "merge_permission": bool(intent.get("merge_permission", True)),
                         "merged": True,
+                        "settlement": "committed",
                         "recovered": True,
                     }
                 )
@@ -1579,9 +1587,11 @@ class MergeQueue:
             build = await asyncio.shield(build_task)
         except asyncio.CancelledError:
             # to_thread 取消不停止 Git；先等待它结束再释放队列事务锁。
-            build = await build_task
-            if build.path is not None:
-                await asyncio.to_thread(self._cleanup_worktree, repo, build.path)
+            # 即使再次取消，仍取得实际 build 结果，清理其私有工作树。
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                build = await drain_settled_worker(build_task)
+                if build.path is not None:
+                    await run_thread_settled(self._cleanup_worktree, repo, build.path)
             raise
         round_candidates = [
             RoundCandidate(
@@ -1680,7 +1690,7 @@ class MergeQueue:
                 outcome = await runner.run(request)
                 if outcome.passed:
                     combo_repo = Repo(combo_path)
-                    actual_combo, dirty_combo = await asyncio.to_thread(
+                    actual_combo, dirty_combo = await run_thread_settled(
                         lambda: (
                             combo_repo.run("rev-parse", "--verify", "HEAD", isolate=True).strip(),
                             combo_repo.run("status", "--porcelain", "-uall", isolate=True).strip(),
@@ -1699,14 +1709,7 @@ class MergeQueue:
                     raw_output=message,
                 )
         finally:
-            cleanup_task = asyncio.create_task(
-                asyncio.to_thread(self._cleanup_worktree, repo, combo_path)
-            )
-            try:
-                await asyncio.shield(cleanup_task)
-            except asyncio.CancelledError:
-                await cleanup_task
-                raise
+            await run_thread_settled(self._cleanup_worktree, repo, combo_path)
 
         failed_items = [
             item for item in acceptance_items if not bool(outcome.item_results.get(item, False))
@@ -1742,7 +1745,7 @@ class MergeQueue:
             if combo_commit:
                 verified_ref = f"{VERIFIED_REF_PREFIX}-{round_number:03d}"
                 with contextlib.suppress(OSError, GitStateError):
-                    await asyncio.to_thread(
+                    await run_thread_settled(
                         repo.run, "update-ref", verified_ref, combo_commit, isolate=True
                     )
             action = (
@@ -2330,18 +2333,68 @@ class MergeQueue:
         *,
         merge_permission: bool = False,
         task_ids: Sequence[str] | None = None,
+        _cancel_event: Event | None = None,
     ) -> DeliveryReport:
         """交付前核对实际目标 HEAD 与已验证候选起点，输出补丁、报告与剩余风险。
 
         默认没有合并权限：只交付补丁、测试报告与剩余风险，不修改目标分支、不 push。
         显式 ``merge_permission=True`` 且目标为当前干净检出的分支时才尝试快进合并。
+        取消在启动 merge 前生效；已启动的 Git 操作必须完成并核对实际 HEAD，
+        不能按调用方取消猜测是否提交。
         """
         with self._queue_lock(), self._workspace_lifecycle_lock(self._repo()):
             self._reload_state()
             repo = self._repo()
             actual_head = self.resolve_target_head()
             self._reconcile_pending_delivery(repo, actual_head)
+            operation_id = uuid.uuid4().hex[:12]
 
+            def cancelled() -> bool:
+                return _cancel_event is not None and _cancel_event.is_set()
+
+            def stop_before_commit(plan: _DeliveryPlan | None = None) -> DeliveryReport | None:
+                if not cancelled():
+                    return None
+                # 只撤销本次尚未提交 Git 的 intent，既有冲突事务不能在取消时清除。
+                intent = self.state.pending_delivery
+                if intent is not None and intent.get("operation_id") == operation_id:
+                    self.state.pending_delivery = None
+                current_head = self.resolve_target_head()
+                tasks = list(plan.selected if plan else task_ids or [])
+                self.state.deliveries.append(
+                    {
+                        "operation_id": operation_id,
+                        "delivered_at": _now(),
+                        "mode": "blocked",
+                        "target_ref": self.target_ref,
+                        "target_head": current_head,
+                        "tasks": tasks,
+                        "merge_permission": merge_permission,
+                        "merged": False,
+                        "settlement": "cancelled_before_commit",
+                        "cancel_requested": True,
+                    }
+                )
+                self._save()
+                return DeliveryReport(
+                    ready=False,
+                    consistent=False,
+                    mode="blocked",
+                    target_ref=self.target_ref,
+                    actual_target_head=current_head,
+                    tasks=tasks,
+                    merge_permission=merge_permission,
+                    verified_target_head=plan.verified_target if plan else None,
+                    verified_combo_commit=plan.combo_commit if plan else None,
+                    test_report={"passed": False, "error": "delivery_cancelled"},
+                    operation_id=operation_id,
+                    settlement="cancelled_before_commit",
+                    cancel_requested=True,
+                    message="交付已取消；本次未提交目标分支。",
+                )
+
+            if (stopped := stop_before_commit()) is not None:
+                return stopped
             plan_or_blocked = self._prepare_delivery_plan(
                 repo,
                 actual_head,
@@ -2351,6 +2404,8 @@ class MergeQueue:
             if isinstance(plan_or_blocked, DeliveryReport):
                 return plan_or_blocked
             plan = plan_or_blocked
+            if (stopped := stop_before_commit(plan)) is not None:
+                return stopped
 
             try:
                 patch = repo.run(
@@ -2372,7 +2427,8 @@ class MergeQueue:
             remaining_risks = [_DYNAMIC_DEPENDENCY_RISK]
             mode: DeliveryMode = "patch_only"
             merged = False
-            operation_id = uuid.uuid4().hex[:12]
+            if (stopped := stop_before_commit(plan)) is not None:
+                return stopped
             if merge_permission:
                 current_branch = repo.run(
                     "symbolic-ref", "--quiet", "--short", "HEAD", check=False, isolate=True
@@ -2387,6 +2443,8 @@ class MergeQueue:
                     if dirty.strip():
                         remaining_risks.append("主工作区不干净，无法安全快进合并；回退为补丁交付")
                     else:
+                        if (stopped := stop_before_commit(plan)) is not None:
+                            return stopped
                         self.state.pending_delivery = {
                             "operation_id": operation_id,
                             "expected_old_head": plan.actual_head,
@@ -2410,6 +2468,10 @@ class MergeQueue:
                                 or not all(self._candidate_writer_valid(c) for c in plan.candidates)
                             ):
                                 raise GitStateError("交付前版本或写者已变化，拒绝执行快进")
+                            # 这是不可逆提交边界。取消发生在此边界之后时，
+                            # 继续执行下面的 HEAD 核对与 journal 结算。
+                            if (stopped := stop_before_commit(plan)) is not None:
+                                return stopped
                             repo.run("merge", "--ff-only", plan.combo_commit, isolate=True)
                         except GitStateError as exc:
                             remaining_risks.append(f"快进命令异常，重新核对实际 HEAD：{exc}")
@@ -2439,6 +2501,9 @@ class MergeQueue:
                                 test_report={"passed": False, "error": "pending_delivery_conflict"},
                                 remaining_risks=remaining_risks,
                                 message="交付后 HEAD 与预期不符，保留事务现场，需人工核对",
+                                operation_id=operation_id,
+                                settlement="unknown_conflict",
+                                cancel_requested=cancelled(),
                             )
                 if merged:
                     now = _now()
@@ -2454,6 +2519,12 @@ class MergeQueue:
                     "无合并权限：仅交付补丁、测试报告与剩余风险；未修改目标分支，未执行 push"
                 )
 
+            if not merged and (stopped := stop_before_commit(plan)) is not None:
+                return stopped
+            cancel_requested = cancelled()
+            if merged and cancel_requested:
+                remaining_risks.append("收到取消请求时 Git 合并已提交，已按实际 HEAD 结算")
+            settlement = "committed" if merged else "patch_only"
             if mode == "merge":
                 message = (
                     f"已核对目标 HEAD 与已验证候选起点一致（{_short(plan.verified_target)}），"
@@ -2479,6 +2550,9 @@ class MergeQueue:
                 test_report=test_report,
                 remaining_risks=remaining_risks,
                 message=message,
+                operation_id=operation_id,
+                settlement=settlement,
+                cancel_requested=cancel_requested,
             )
             self.state.deliveries.append(
                 {
@@ -2487,11 +2561,14 @@ class MergeQueue:
                     "mode": mode,
                     "target_ref": self.target_ref,
                     "target_head": plan.actual_head,
+                    "new_target_head": plan.combo_commit if merged else plan.actual_head,
                     "combo_commit": plan.combo_commit,
                     "round": plan.round_record.round,
                     "tasks": list(plan.selected),
                     "merge_permission": merge_permission,
                     "merged": merged,
+                    "settlement": settlement,
+                    "cancel_requested": cancel_requested,
                 }
             )
             self._save()
@@ -2546,5 +2623,6 @@ class MergeQueue:
             "rounds_table": render_rounds_table(self.state.rounds),
             "rounds": [item.model_dump(mode="json") for item in self.state.rounds],
             "deliveries": list(self.state.deliveries),
+            "pending_delivery": self.state.pending_delivery,
             "updated_at": self.state.updated_at,
         }

@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import inspect
 import json
@@ -25,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from xsgent.agent.toolchain.replay import FailureSignature, build_signature
 from xsgent.agent.toolchain.runner import CheckRunner, ExecSpec, SandboxedRunner
+from xsgent.agent.toolchain.worker import run_thread_settled
 from xsgent.agent.tools import ToolContext
 
 ItemT = TypeVar("ItemT")
@@ -347,8 +347,8 @@ class FailureSignaturePredicate:
             input_dir.mkdir(parents=True, exist_ok=True)
             input_path.write_text(text, encoding="utf-8")
 
-        await asyncio.to_thread(_write_input)
         try:
+            await run_thread_settled(_write_input)
             replaced = False
             argv: list[str] = []
             for token in self.argv:
@@ -369,7 +369,7 @@ class FailureSignaturePredicate:
             raw = await self.runner.run(spec, context)
         finally:
             with contextlib.suppress(OSError):
-                await asyncio.to_thread(input_path.unlink)
+                await run_thread_settled(input_path.unlink)
         if raw.timed_out or raw.denied or raw.missing or raw.error is not None:
             return None
         if raw.exit_code == 0:

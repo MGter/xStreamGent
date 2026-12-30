@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from xsgent.agent.git_state import ensure_excluded, open_repo
 from xsgent.agent.toolchain.runner import CheckRunner, ExecSpec, RawExecution, SandboxedRunner
+from xsgent.agent.toolchain.worker import run_thread_settled
 from xsgent.agent.tools import ToolContext, shell_argv
 from xsgent.agent.worktrees import atomic_write_json
 
@@ -525,21 +526,21 @@ class MutationTester:
                 ensure_excluded(repo, "/.xsgent/")
             _copy_workspace(self.root, copy_dir)
 
-        await asyncio.to_thread(_prepare_copy)
-        base_context = context or self.context
-        child_context = self._child_context(copy_dir)
-        if base_context is not None and context is not None:
-            child_context = ToolContext(
-                root=copy_dir,
-                confine=context.confine,
-                policy=context.policy,
-                provider=context.provider,
-            )
         results: list[MutantResult] = []
         survivors: list[MutantSpec] = []
         try:
+            await run_thread_settled(_prepare_copy)
+            base_context = context or self.context
+            child_context = self._child_context(copy_dir)
+            if base_context is not None and context is not None:
+                child_context = ToolContext(
+                    root=copy_dir,
+                    confine=context.confine,
+                    policy=context.policy,
+                    provider=context.provider,
+                )
             for spec in mutants:
-                await asyncio.to_thread(
+                await run_thread_settled(
                     (copy_dir / rel_target).write_text, spec.source, encoding="utf-8"
                 )
                 exec_spec = ExecSpec(
@@ -568,7 +569,7 @@ class MutationTester:
                 if status == "survived":
                     survivors.append(spec)
         finally:
-            await asyncio.to_thread(shutil.rmtree, copy_dir, True)
+            await run_thread_settled(shutil.rmtree, copy_dir, True)
         workspace_unchanged = (await asyncio.to_thread(target_abs.read_bytes)) == original_bytes
         killed = sum(1 for item in results if item.status == "killed")
         survived = sum(1 for item in results if item.status == "survived")

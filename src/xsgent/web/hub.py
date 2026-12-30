@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import time
+import uuid
 from collections.abc import Callable, Coroutine, Sequence
 from datetime import datetime
 from functools import partial
@@ -213,11 +214,16 @@ class Hub:
             # 默认根沿用构造注入的扩展运行时（测试可注入假实现）
             self._extensions_by_root[default_key] = (extensions, self.settings)
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._closing = False
+        self._started = False
         self.update_control: Any = None
         self._pending_remote: RemoteWorkspace | None = None  # 已连上、还没选工作区
         self._remote_lock = asyncio.Lock()
         self.schedules, self._schedules_sig, _ = sched.read_schedules_snapshot()
         self._running_schedules: set[str] = set()
+        # request_id 贯穿持久化收件箱、队列迁移及实际回合，不能以入队当作成功。
+        self._schedule_inputs: dict[str, tuple[str, float, asyncio.Future[tuple[str, str]]]] = {}
+        self._schedule_active_inputs: dict[str, str] = {}
         self._sessions_list_task: asyncio.Task[list[Any]] | None = None
         self._git_status_inflight: dict[tuple[str, bool], asyncio.Task[dict[str, Any]]] = {}
         self._branch_tree_inflight: dict[
@@ -249,6 +255,10 @@ class Hub:
     def start(self) -> None:
         from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
 
+        if self._started or self._closing:
+            return
+        self._started = True
+        self._recover_schedule_status()
         DEFAULT_FREEZE_REGISTRY.add_listener(self._on_freeze_change)
         self._spawn(self._watch_subagents(), "subagents")
         self._spawn(self._watch_external(), "external")
@@ -286,7 +296,8 @@ class Hub:
         """把非空本机空闲会话的快照异步写入 SQLite，供下次冷重启秒开。"""
         session = view.session
         if (
-            session.remote is not None
+            self._closing
+            or session.remote is not None
             or session.path is None
             or not session.messages
             or view.busy
@@ -304,7 +315,7 @@ class Hub:
         snap.pop("privacyEvents", None)  # live counters are not part of disk snapshot cache
         sig = self._snapshot_settings_sig()
         self._spawn(
-            asyncio.to_thread(
+            _owned_thread(
                 self._snapshot_cache.put,
                 session.id,
                 mtime_ns=fp.mtime_ns,
@@ -341,18 +352,31 @@ class Hub:
         except Exception:
             _log.debug("后台预热会话缓存失败", exc_info=True)
 
+    @property
+    def closing(self) -> bool:
+        return self._closing
+
+    def begin_shutdown(self) -> None:
+        """先关闭输入和自动续跑入口，再取消、等待拥有资源的任务。"""
+        self._closing = True
+        self.read_cache.stop_admission()
+
     async def aclose(self) -> None:
         from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
 
+        self.begin_shutdown()
         DEFAULT_FREEZE_REGISTRY.remove_listener(self._on_freeze_change)
-        for view in self.views.values():
+        for view in list(self.views.values()):
             view.queue.clear()
             view.queued_item_ids.clear()
             if view.task is not None and not view.task.done():
                 view.session.request_cancel("shutdown", "shutdown")
-        for task in list(self._tasks):
+        tasks = set(self._tasks)
+        tasks.update(self._open_inflight.values())
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self.read_cache.aclose()
         self._snapshot_cache.close()
         self._inbox.close()
         runtimes = self._cached_extensions()
@@ -365,6 +389,9 @@ class Hub:
         remote_active.set_active(None)
 
     def _spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
+        if self._closing:
+            coro.close()
+            raise HubError("服务正在停止，请稍后重试")
         task = asyncio.create_task(coro, name=f"xsgent-web-{name}")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -372,6 +399,8 @@ class Hub:
 
     async def handle(self, client: Client, op: str, args: dict[str, Any]) -> Any:
         """统一入口：查 OpRouter -> Pydantic 校验请求 -> 调域处理器 -> 序列化响应。"""
+        if self._closing:
+            raise HubError("服务正在停止，请稍后重试")
         control = self.update_control
         if control and control.enabled:
             if not control.allow_rpc(op):
@@ -683,7 +712,7 @@ class Hub:
                         )
                 return loaded, WebRenderer.build_replay_items(loaded), recovered
 
-            session, prebuilt, recovered = await asyncio.to_thread(_load_bundle)
+            session, prebuilt, recovered = await _owned_thread(_load_bundle)
             if self.store.is_deleted(session_id):
                 raise HubError("会话已删除")
             problem = workspace_problem(session)
@@ -702,7 +731,7 @@ class Hub:
                 prebuilt_items=prebuilt,
                 suppress_publish=True,
             )
-            items = await asyncio.to_thread(
+            items = await _owned_thread(
                 self._inbox.list_items,
                 session.id,
                 states=[InboxState.STAGED],
@@ -1239,8 +1268,13 @@ class Hub:
 
     def _clear_queue(self, view: View) -> None:
         """清空队列并删除对应未消费的持久化排队条目。"""
+        requests = {
+            item.id: item.request_id
+            for item in self._inbox.list_items(view.session.id, states=[InboxState.QUEUED])
+        }
         for item_id in view.queued_item_ids:
             self._inbox.remove(view.session.id, item_id)
+            self._settle_schedule_input(requests.get(item_id, ""), "cancelled", view.session.id)
         view.queue.clear()
         view.queued_item_ids.clear()
 
@@ -1430,6 +1464,8 @@ class Hub:
         inbox_item_id: str = "",
         choice_meta: dict[str, Any] | None = None,
     ) -> None:
+        if self._closing:
+            raise HubError("服务正在停止，请稍后重试")
         att_tuple = tuple(attachments)
         summary = f"{text} [{len(att_tuple)}附件]".strip() if att_tuple else text
         _log.info("任务开始 session=%s %s", view.session.id, preview(summary, 40))
@@ -1448,6 +1484,8 @@ class Hub:
             ),
             f"turn-{view.session.id}",
         )
+        if request_id in self._schedule_inputs:
+            self._schedule_active_inputs[view.session.id] = request_id
         view.task.add_done_callback(partial(self._cancelled_early, view))
         self._changed(view)
 
@@ -1470,6 +1508,14 @@ class Hub:
         request_id: str = "",
     ) -> None:
         try:
+            schedule_run = self._schedule_inputs.get(request_id)
+            if schedule_run is not None:
+                task_id, started, _ = schedule_run
+                if not self._write_schedule_status(
+                    task_id, started, "running", None, target_session_id=view.session.id
+                ):
+                    view.state = "cancelled"
+                    return
             if not attachments and text.startswith("/"):
                 await self._execute_slash(view, text)
             else:
@@ -1491,6 +1537,8 @@ class Hub:
             self._turn_finished(view)
 
     def _turn_finished(self, view: View) -> None:
+        schedule_input = self._schedule_active_inputs.pop(view.session.id, "")
+        self._settle_schedule_input(schedule_input, view.state, view.session.id)
         auto_after_cancel = bool(
             view.cancelling and view.pending_after_cancel and not view.queue_paused and view.queue
         )
@@ -1514,6 +1562,9 @@ class Hub:
         view.last_active = time.monotonic()
         view.synced_size = view.file_size()
         _log.info("任务结束 session=%s 状态=%s", view.session.id, view.state)
+        if self._closing:
+            # 队列留在持久收件箱；重启恢复为需人工确认的暂存，不启动新回合。
+            return
         next_queued = bool(
             view.queue
             and not view.queue_paused
@@ -1920,7 +1971,7 @@ class Hub:
                     client.sessions.add(session.id)
                     event = {"type": "switch", "from": previous.id, "session": previous.id}
                     client.send({**event, "snapshot": self._snapshot(fresh)})
-            if fresh.queue:
+            if fresh.queue and not self._closing:
                 nxt, item_id, request_id = self._pop_queue(fresh)
                 if isinstance(nxt, QueuedInput):
                     self._start_input(
@@ -2684,8 +2735,54 @@ class Hub:
                 return index, task
         raise HubError(f"未找到定时任务：{task_id}")
 
+    def _recover_schedule_status(self) -> None:
+        """启动时只恢复没有持有跨进程运行租约的旧状态。"""
+        try:
+            self.schedules, self._schedules_sig = sched.recover_interrupted_schedules()
+        except (ValueError, OSError):
+            _log.exception("恢复定时任务状态失败，保留原记录")
+
+    def _write_schedule_status(
+        self,
+        task_id: str,
+        started: float,
+        status: sched.ScheduleStatus,
+        error: str | None,
+        *,
+        target_session_id: str | None = None,
+        bound_session_id: str | None = None,
+    ) -> bool:
+        def _mutate(
+            tasks: list[sched.ScheduleTask],
+        ) -> tuple[list[sched.ScheduleTask], bool]:
+            index = next((i for i, item in enumerate(tasks) if item.id == task_id), None)
+            if index is None:
+                return tasks, False
+            task = tasks[index]
+            # 不能用旧结算覆盖另一轮（或删除后重建的任务）。
+            if task.last_run_at != started:
+                return tasks, False
+            updates: dict[str, Any] = {"last_status": status, "last_error": error}
+            if target_session_id is not None:
+                updates["last_session_id"] = target_session_id
+            if bound_session_id is not None and task.session_mode == "reuse":
+                updates["session_id"] = bound_session_id
+            tasks[index] = task.model_copy(update=updates)
+            return tasks, True
+
+        self.schedules, updated, self._schedules_sig = sched.update_schedules_with_signature(
+            _mutate
+        )
+        self._broadcast_schedules()
+        return updated
+
+    def _settle_schedule_input(self, request_id: str, state: str, session_id: str) -> None:
+        entry = self._schedule_inputs.get(request_id)
+        if entry is not None and not entry[2].done():
+            entry[2].set_result((state, session_id))
+
     async def _watch_schedules(self) -> None:
-        while True:
+        while not self._closing:
             try:
                 if self.update_control and self.update_control.draining():
                     await asyncio.sleep(0.2)
@@ -2710,7 +2807,7 @@ class Hub:
                 await asyncio.sleep(2)
 
     async def _run_schedule(self, task_id: str, *, manual: bool) -> None:
-        if self.update_control and self.update_control.draining():
+        if self._closing or (self.update_control and self.update_control.draining()):
             return
         if task_id in self._running_schedules:
             from xsgent.agent.trace_audit import append_global_trace
@@ -2721,7 +2818,17 @@ class Hub:
                 reason="already_running",
             )
             return
-        self._running_schedules.add(task_id)
+        # 同一 schedules.json 可能受多个 Web 进程访问，运行/启动恢复使用同一把租约。
+        with sched.schedule_run_lock(task_id) as locked:
+            if not locked:
+                return
+            self._running_schedules.add(task_id)
+            try:
+                await self._run_schedule_owned(task_id, manual=manual)
+            finally:
+                self._running_schedules.discard(task_id)
+
+    async def _run_schedule_owned(self, task_id: str, *, manual: bool) -> None:
         now = time.time()
         from xsgent.agent.trace_audit import append_global_trace
 
@@ -2738,6 +2845,10 @@ class Hub:
             if idx is None:
                 raise ValueError(f"未找到定时任务：{task_id}")
             item = tasks[idx]
+            if not manual and (
+                not item.enabled or item.next_run_at is None or item.next_run_at > now
+            ):
+                raise ValueError("该定时任务已由其他进程触发或停用")
             next_enabled = item.enabled
             next_run: float | None = item.next_run_at
             if not manual:
@@ -2767,10 +2878,12 @@ class Hub:
                 _mark_running
             )
         except ValueError:
-            self._running_schedules.discard(task_id)
             return
         self._broadcast_schedules()
 
+        request_id = f"schedule-{uuid.uuid4().hex}"
+        future: asyncio.Future[tuple[str, str]] = asyncio.get_running_loop().create_future()
+        self._schedule_inputs[request_id] = (task_id, now, future)
         final_status: sched.ScheduleStatus = "failed"
         final_error: str | None = None
         target_session_id: str | None = None
@@ -2805,63 +2918,90 @@ class Hub:
                 if mode == "reuse":
                     bound_session_id = session.id
             target_session_id = view.session.id
-            if view.running:
-                self._enqueue(view, task.prompt)
+            if view.running or view.queue_paused:
+                if not self._write_schedule_status(
+                    task_id,
+                    now,
+                    "queued",
+                    None,
+                    target_session_id=target_session_id,
+                    bound_session_id=bound_session_id,
+                ):
+                    return
+                self._enqueue(view, task.prompt, request_id=request_id)
                 view.renderer.aside(
                     f"定时任务「{task.name}」已入队（第 {len(view.queue)} 条），"
                     "当前回合结束后自动执行"
                 )
                 self._changed(view)
-                final_status = "ok"
-                final_error = None
             else:
-                self._start_input(view, task.prompt)
-                running_task = view.task
-                if running_task is not None:
-                    await asyncio.shield(running_task)
-                if view.state == "done":
-                    final_status = "ok"
-                elif view.state == "cancelled":
-                    final_status = "skipped"
-                    final_error = "任务已取消"
-                else:
-                    final_status = "failed"
-                    final_error = "会话执行失败"
+                self._start_input(view, task.prompt, request_id=request_id)
+                # 同步完成的调用（例如无工作即返回）也必须结算。
+                if view.task is None:
+                    self._settle_schedule_input(request_id, view.state, view.session.id)
+            outcome, target_session_id = await asyncio.shield(future)
+            if outcome == "done":
+                final_status = "ok"
+            elif outcome == "cancelled":
+                final_status = "skipped"
+                final_error = "任务已取消或排队消息已清除"
+            else:
+                final_status = "failed"
+                final_error = "会话执行失败"
         except asyncio.CancelledError:
-            final_status = "skipped"
-            final_error = "服务停止"
+            # 不把取消等待等同于执行成功；若已经启动回合，等其自己的收尾再释放运行租约。
+            final_status = "interrupted"
+            final_error = "服务或任务停止，执行结果待确认；未自动重试"
+            for sid, active_id in list(self._schedule_active_inputs.items()):
+                if active_id != request_id:
+                    continue
+                active_view = self.views.get(sid)
+                active_task = active_view.task if active_view is not None else None
+                if active_task is not None:
+                    active_task.cancel()
+                    while not active_task.done():
+                        try:
+                            await asyncio.shield(active_task)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            break
+                break
+            if not self._closing:
+                # 独立取消调度协程时撤销尚未执行的该请求，不影响其他排队消息。
+                for queued_view in list(self.views.values()):
+                    entries = {
+                        row.id: row.request_id
+                        for row in self._inbox.list_items(
+                            queued_view.session.id, states=[InboxState.QUEUED]
+                        )
+                    }
+                    for i in range(len(queued_view.queued_item_ids) - 1, -1, -1):
+                        item_id = queued_view.queued_item_ids[i]
+                        if entries.get(item_id) == request_id:
+                            self._inbox.remove(queued_view.session.id, item_id)
+                            del queued_view.queued_item_ids[i]
+                            del queued_view.queue[i]
             raise
         except Exception as exc:
             final_status = "failed"
             final_error = str(exc)
             _log.exception("定时任务执行失败 task=%s", task_id)
         finally:
-            self._running_schedules.discard(task_id)
-
-            def _mark_done(
-                tasks: list[sched.ScheduleTask],
-            ) -> tuple[list[sched.ScheduleTask], None]:
-                cur_idx = sched.find_schedule_index(tasks, task_id)
-                if cur_idx is None:
-                    raise ValueError(f"未找到定时任务：{task_id}")
-                cur_task = tasks[cur_idx]
-                done_updates: dict[str, Any] = {
-                    "last_status": final_status,
-                    "last_error": final_error,
-                    "last_session_id": target_session_id or cur_task.last_session_id,
-                }
-                if bound_session_id and cur_task.session_mode == "reuse":
-                    done_updates["session_id"] = bound_session_id
-                tasks[cur_idx] = cur_task.model_copy(update=done_updates)
-                return tasks, None
-
+            self._schedule_inputs.pop(request_id, None)
+            if not future.done():
+                future.cancel()
             try:
-                self.schedules, _, self._schedules_sig = sched.update_schedules_with_signature(
-                    _mark_done
+                self._write_schedule_status(
+                    task_id,
+                    now,
+                    final_status,
+                    final_error,
+                    target_session_id=target_session_id,
+                    bound_session_id=bound_session_id,
                 )
-                self._broadcast_schedules()
-            except ValueError:
-                pass
+            except (ValueError, OSError):
+                _log.exception("定时任务状态结算失败 task=%s", task_id)
             if final_status == "ok":
                 self._toast(f"定时任务「{task.name}」已完成")
             elif final_status == "failed":
@@ -3068,3 +3208,21 @@ class Hub:
     @sessions_list_task.setter
     def sessions_list_task(self, value: asyncio.Task[list[Any]] | None) -> None:
         self._sessions_list_task = value
+
+
+async def _owned_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Do not close a shared resource while its sync worker is still using it."""
+    task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            task.exception()
+        raise

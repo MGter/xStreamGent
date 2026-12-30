@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from xsgent.agent.git_state import GitStateError, Repo, ensure_excluded, open_repo
 from xsgent.agent.toolchain.runner import CheckRunner, ExecSpec, RawExecution, SandboxedRunner
+from xsgent.agent.toolchain.worker import run_thread_settled
 from xsgent.agent.tools import ToolContext, shell_argv
 
 BISECT_WORK_RELATIVE_DIR = Path(".xsgent") / "localize" / "worktrees"
@@ -256,7 +257,7 @@ class BisectLocator:
         phase: Literal["verify_good", "verify_bad", "bisect"],
     ) -> BisectStep:
         try:
-            await asyncio.to_thread(
+            await run_thread_settled(
                 Repo(worktree).run, "checkout", "--detach", commit, isolate=True
             )
         except GitStateError as exc:
@@ -340,15 +341,6 @@ class BisectLocator:
             ensure_excluded(repo, "/.xsgent/")
             repo.run("worktree", "add", "--detach", str(worktree), bad_sha, isolate=True)
 
-        try:
-            await asyncio.to_thread(_setup_wt)
-        except GitStateError as exc:
-            raise BisectError(
-                ERR_BISECT_WORKTREE_FAILED,
-                f"创建隔离 worktree 失败：{exc}",
-                next_action="检查 git worktree 状态后重试",
-            ) from exc
-
         steps: list[BisectStep] = []
         skipped: set[str] = set()
         max_steps = request.max_steps
@@ -377,6 +369,14 @@ class BisectLocator:
             )
 
         try:
+            try:
+                await run_thread_settled(_setup_wt)
+            except GitStateError as exc:
+                raise BisectError(
+                    ERR_BISECT_WORKTREE_FAILED,
+                    f"创建隔离 worktree 失败：{exc}",
+                    next_action="检查 git worktree 状态后重试",
+                ) from exc
             # 端点校验：避免 good 本身已失败或 bad 未复现时给出误导结论
             if request.validate_endpoints:
                 if len(steps) >= max_steps:
@@ -457,10 +457,16 @@ class BisectLocator:
                 )
             return finish(hi_bad, status, note)
         finally:
-            with contextlib.suppress(GitStateError):
-                repo.run("worktree", "remove", "--force", str(worktree), check=False, isolate=True)
-            with contextlib.suppress(GitStateError):
-                repo.run("worktree", "prune", check=False, isolate=True)
-            with contextlib.suppress(OSError):
-                if worktree.exists():
-                    shutil.rmtree(worktree, ignore_errors=True)
+
+            def _cleanup_wt() -> None:
+                with contextlib.suppress(GitStateError):
+                    repo.run(
+                        "worktree", "remove", "--force", str(worktree), check=False, isolate=True
+                    )
+                with contextlib.suppress(GitStateError):
+                    repo.run("worktree", "prune", check=False, isolate=True)
+                with contextlib.suppress(OSError):
+                    if worktree.exists():
+                        shutil.rmtree(worktree, ignore_errors=True)
+
+            await run_thread_settled(_cleanup_wt)

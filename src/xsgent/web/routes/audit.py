@@ -24,6 +24,7 @@ from xsgent.app.audit.economics import effective_model_prices, price_snapshot_re
 from xsgent.redaction_categories import canonical_redaction_category, project_redaction_counts
 from xsgent.web.hub import Hub, HubError, View
 from xsgent.web.read_cache import (
+    ReadCacheBusy,
     sessions_dir_fingerprint,
     single_session_fingerprint,
 )
@@ -112,6 +113,8 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             return JSONResponse(audit_doc, headers=common_headers)
         except FileNotFoundError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
+        except ReadCacheBusy as exc:
+            return JSONResponse({"error": str(exc)}, status_code=429, headers={"Retry-After": "1"})
         except user_errors as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -179,6 +182,8 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             if (await asyncio.to_thread(load_redact_rules_config)).revision != cfg.revision:
                 return _stale()
             return JSONResponse(multi, headers=common_headers)
+        except ReadCacheBusy as exc:
+            return JSONResponse({"error": str(exc)}, status_code=429, headers={"Retry-After": "1"})
         except user_errors as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -210,7 +215,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             from xsgent.agent.choices import load_choice_history
             from xsgent.agent.trace_audit import (
                 build_lifecycle_traces_audit,
-                load_global_trace,
+                read_global_trace_snapshot,
             )
             from xsgent.app.audit import parse_since_days
 
@@ -234,15 +239,14 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                     else []
                 )
                 if session_id and session_only:
-                    scoped_global = [
-                        ev
-                        for ev in load_global_trace(since_days=None)
-                        if str(ev.get("session_id") or "") == session_id
-                    ]
+                    scoped_global = read_global_trace_snapshot(
+                        since_days=None, session_id=session_id
+                    )
                     return build_lifecycle_traces_audit(
                         session_events=sess_events,
                         choice_events=load_choice_history(days=None, session_id=session_id),
-                        global_events=scoped_global,
+                        global_events=scoped_global.events,
+                        global_coverage=scoped_global.coverage,
                         since_days=None,
                     )
                 return build_lifecycle_traces_audit(
@@ -410,6 +414,8 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 force_refresh=force_refresh,
             )
             return JSONResponse(report)
+        except ReadCacheBusy as exc:
+            return JSONResponse({"error": str(exc)}, status_code=429, headers={"Retry-After": "1"})
         except user_errors as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 

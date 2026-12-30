@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy  # 记录请求快照
 import json  # 构造/检查会话事件
 from collections.abc import AsyncIterator  # 假 LLM 返回类型
@@ -823,3 +824,72 @@ def test_compaction_reasoning_effort_prefers_lightest_supported_level() -> None:
             ),
         )
         assert compaction_reasoning_effort(original, "demo", "high") == "low"
+
+
+async def test_cancelled_partial_compaction_keeps_history(tmp_path: Path) -> None:
+    session = _store_session(tmp_path)
+    _append_basic(session)
+    before = list(session.messages)
+    entered, settled = asyncio.Event(), asyncio.Event()
+
+    class CancelSummary(FakeSummaryLLM):
+        async def stream_turn(self, messages, tools=None):
+            yield TextDelta("partial synthetic summary")
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                settled.set()
+
+    task = asyncio.create_task(
+        compact_session(_llm(CancelSummary()), session, max_context_tokens=1000, force=True)
+    )
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert settled.is_set()
+    assert session.messages == before
+    assert session.compaction_count == 0
+    assert session.usage == TokenUsage()
+
+
+async def test_compaction_missing_terminal_event_fails_closed(tmp_path: Path) -> None:
+    session = _store_session(tmp_path)
+    _append_basic(session)
+    before = list(session.messages)
+
+    class Unterminated(FakeSummaryLLM):
+        async def stream_turn(self, messages, tools=None):
+            yield TextDelta("partial synthetic summary")
+
+    with pytest.raises(CompactionError, match="未正常结束"):
+        await compact_session(_llm(Unterminated()), session, max_context_tokens=1000, force=True)
+    assert session.messages == before
+    assert session.compaction_count == 0
+
+
+async def test_compaction_truncated_terminal_usage_recorded_without_checkpoint(
+    tmp_path: Path,
+) -> None:
+    session = _store_session(tmp_path)
+    _append_basic(session)
+    before = list(session.messages)
+    used = TokenUsage(prompt_tokens=10, completion_tokens=3, total_tokens=13)
+
+    class Truncated(FakeSummaryLLM):
+        async def stream_turn(self, messages, tools=None):
+            yield TextDelta("partial synthetic summary")
+            yield TurnComplete(
+                AssistantTurn(content="partial synthetic summary"),
+                usage=used,
+                finish_reason="length",
+            )
+
+    with pytest.raises(CompactionError, match="未完整结束"):
+        await compact_session(_llm(Truncated()), session, max_context_tokens=1000, force=True)
+    assert session.messages == before
+    assert session.compaction_count == 0
+    assert session.usage == used
+    calls = [ev for ev in _events(session) if ev.get("type") == "llm/call"]
+    assert calls[-1]["status"] == "error" and calls[-1]["finish_reason"] == "length"

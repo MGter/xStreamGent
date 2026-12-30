@@ -36,6 +36,7 @@ from xsgent.agent.tools import ToolError
 from xsgent.config import xsgent_home
 from xsgent.logs import get_logger
 from xsgent.remote.protocol import (
+    CANCELLABLE_METHODS,
     MAX_LINE_BYTES,
     PROTOCOL_POLICY_VERSION,
     PROTOCOL_VERSION,
@@ -230,7 +231,12 @@ class RemoteWorkspace:
         self, method: str, params: dict[str, Any] | None = None, timeout: float = SYNC_CALL_TIMEOUT
     ) -> Any:
         """同步调用（用于系统提示词拼装等同步代码）；不能在后台循环线程里调用。"""
-        return self._submit(self._call(method, params or {})).result(timeout)
+        future = self._submit(self._call(method, params or {}))
+        try:
+            return future.result(timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
 
     async def execute_structured(
         self, name: str, arguments: str, policy: dict[str, Any] | None
@@ -601,7 +607,11 @@ class RemoteWorkspace:
 
     async def _connect(self) -> None:
         _conn_started = time.monotonic()
-        argv = await asyncio.to_thread(self._command)
+        from xsgent.agent.toolchain.worker import run_thread_settled
+
+        # Deployment may still be writing its private bundle/cache if the
+        # caller cancels; do not release the connection owner until it settles.
+        argv = await run_thread_settled(self._command)
         _log.info("远程宿主启动：%s", self.target.display())
         self._stderr.clear()
         env = self._ssh_env() if self._launcher is None else None
@@ -626,6 +636,16 @@ class RemoteWorkspace:
             task.add_done_callback(self._readers.discard)
         try:
             hello = await asyncio.wait_for(self._request(proc, "hello", {}), CONNECT_TIMEOUT)
+        except asyncio.CancelledError:
+            if proc.stdin is not None:
+                proc.stdin.close()
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), 5)
+            if self._proc is proc:
+                self._proc = None
+            raise
         except (TimeoutError, RemoteError, _RemoteCallError) as exc:
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
@@ -713,14 +733,30 @@ class RemoteWorkspace:
         request_id = next(self._ids)
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
+        sent = False
         try:
             proc.stdin.write(encode({"id": request_id, "method": method, "params": params}))
+            sent = True
             await proc.stdin.drain()
-        except (ConnectionError, RuntimeError) as exc:
-            self._pending.pop(request_id, None)
-            raise RemoteError(f"发送请求失败：{exc}") from exc
-        try:
             return await asyncio.wait_for(future, CALL_TIMEOUT)
+        except (ConnectionError, RuntimeError) as exc:
+            raise RemoteError(f"发送请求失败：{exc}") from exc
+        except (asyncio.CancelledError, TimeoutError):
+            # Old hosts ignore capability-free cancellation. Never retry a
+            # mutation or claim remote rollback merely because local wait ends.
+            if sent and self.hello.get("request_cancel") is True and method in CANCELLABLE_METHODS:
+                with contextlib.suppress(Exception):
+                    proc.stdin.write(
+                        encode(
+                            {
+                                "id": next(self._ids),
+                                "method": "cancel",
+                                "params": {"request_id": request_id},
+                            }
+                        )
+                    )
+                    await asyncio.wait_for(proc.stdin.drain(), 1)
+            raise
         finally:
             self._pending.pop(request_id, None)
 
@@ -734,7 +770,7 @@ class RemoteWorkspace:
             except RemoteError:
                 # 连接在调用中断开：重连后重试一次（execute 只在请求没送达时才安全，
                 # 这里宿主已死，未完成的调用本就没有结果；写操作由模型看到错误后自行判断）
-                if attempt == 2 or method == "execute":
+                if attempt == 2 or method in {"execute", "exec", "checkpoint"}:
                     raise
                 _log.info("远程连接断开，重连：%s", self.target.display())
         raise AssertionError("unreachable")

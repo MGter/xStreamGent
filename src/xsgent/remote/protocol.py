@@ -22,6 +22,12 @@ from xsgent.agent.telemetry import CommandMeta, ReasonCode, ToolExecMeta, ToolSt
 
 PROTOCOL_VERSION = 1
 PROTOCOL_POLICY_VERSION = 2
+# Additive v1 capability: a cancellation request is best effort, not proof of
+# rollback/absence of external effects. Checkpoint mutation is deliberately
+# excluded because it runs in a synchronous worker.
+CANCELLABLE_METHODS = frozenset(
+    {"execute", "exec", "context", "listdir", "read_bytes", "stat", "browse"}
+)
 # 单行上限：read_file / run_command 的输出本身已截断到几十 KB，这里留足余量
 MAX_LINE_BYTES = 64 * 1024 * 1024
 
@@ -37,6 +43,7 @@ METHODS = frozenset(
         "exec",
         "ping",
         "shutdown",
+        "cancel",
     }
 )
 

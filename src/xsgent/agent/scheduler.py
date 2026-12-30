@@ -36,7 +36,7 @@ _log = get_logger("scheduler")
 
 ScheduleKind = Literal["cron", "interval", "once"]
 ScheduleSessionMode = Literal["reuse", "new", "session"]
-ScheduleStatus = Literal["ok", "failed", "running", "skipped"]
+ScheduleStatus = Literal["ok", "failed", "running", "queued", "skipped", "interrupted"]
 ScheduleAction = Literal["list", "create", "update", "enable", "disable", "delete"]
 ScheduleFileSignature = tuple[int, int, int, str] | None
 
@@ -315,6 +315,46 @@ def schedules_lock(path: Path | None = None) -> Iterator[None]:
         finally:
             _flock_release(fd)
             os.close(fd)
+
+
+@contextlib.contextmanager
+def schedule_run_lock(task_id: str, path: Path | None = None) -> Iterator[bool]:
+    """单任务运行租约；进程退出由 OS 释放，锁文件本身不能删除或重建。"""
+    from xsgent.agent.storage.locks import hold_io_lock
+
+    target = path or schedules_path()
+    name = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
+    lock_path = target.parent / ".schedule-runs" / f"{name}.lock"
+    with hold_io_lock(lock_path, exclusive=True, blocking=False) as locked:
+        yield locked
+
+
+def recover_interrupted_schedules(
+    path: Path | None = None,
+) -> tuple[list[ScheduleTask], ScheduleFileSignature]:
+    """恢复没有存活运行租约的旧 running/queued 记录，不重放可能有副作用的任务。"""
+    target = path or schedules_path()
+    with schedules_lock(target):
+        tasks, signature, valid = read_schedules_snapshot(target)
+        if not valid:
+            raise ValueError("schedules.json 内容损坏，不能恢复定时状态")
+        changed = False
+        for index, task in enumerate(tasks):
+            if task.last_status not in ("running", "queued"):
+                continue
+            with schedule_run_lock(task.id, target) as locked:
+                if not locked:
+                    continue
+                tasks[index] = task.model_copy(
+                    update={
+                        "last_status": "interrupted",
+                        "last_error": "上次服务退出，执行结果未知；未自动重试",
+                    }
+                )
+                changed = True
+        if changed:
+            signature = _save_unlocked(tasks, target)
+        return tasks, signature
 
 
 def _atomic_write(path: Path, payload: object) -> bytes:
@@ -756,13 +796,10 @@ class ScheduleToolArgs(BaseModel):
     session_id: str | None = Field(
         default=None,
         description=(
-            '目标会话：传 "current" 绑定当前会话续跑，留空则按 session_mode 处理，'
-            "也可传指定会话 ID"
+            '目标会话：传 "current" 绑定当前会话续跑，留空则按 session_mode 处理，也可传指定会话 ID'
         ),
     )
-    model: str | None = Field(
-        default=None, description="可选模型覆盖（update 传空串可清空）"
-    )
+    model: str | None = Field(default=None, description="可选模型覆盖（update 传空串可清空）")
     reasoning_effort: str | None = Field(
         default=None,
         description="可选思考强度覆盖（off/low/medium/high/xhigh；update 传空串可清空）",
@@ -773,9 +810,9 @@ class ScheduleToolArgs(BaseModel):
 SCHEDULE_TOOL_DESCRIPTION = (
     "管理 xsgent 定时任务（支持 cron / interval / once，保存在 ~/.xsgent/schedules.json，"
     "由 `xsgent web` 后台调度触发）。"
-    "用于延后执行（如“10 分钟后再统计”用 kind=\"once\" + delay_seconds=600）、定期巡检等场景；"
-    "需保留当前对话上下文时传 session_id=\"current\"，否则留空新建会话。"
-    "只读模式下仅允许 action=\"list\"。"
+    '用于延后执行（如“10 分钟后再统计”用 kind="once" + delay_seconds=600）、定期巡检等场景；'
+    '需保留当前对话上下文时传 session_id="current"，否则留空新建会话。'
+    '只读模式下仅允许 action="list"。'
 )
 
 
@@ -925,6 +962,7 @@ def execute_schedule_action(
 
     try:
         if action == "create":
+
             def _create(tasks: list[ScheduleTask]) -> tuple[list[ScheduleTask], ScheduleTask]:
                 if len(tasks) >= MAX_SCHEDULES:
                     raise ValueError(f"定时任务数量已达上限 {MAX_SCHEDULES}")
@@ -941,7 +979,7 @@ def execute_schedule_action(
             _, created = update_schedules(_create, path=path)
             note = (
                 "\n注意：当前为远程工作区，未写入远端目录路径；"
-                "建议绑定 session_id=\"current\" 或显式指定本机 workspace。"
+                '建议绑定 session_id="current" 或显式指定本机 workspace。'
                 if is_remote and not created.workspace and not created.session_id
                 else ""
             )
@@ -960,6 +998,7 @@ def execute_schedule_action(
             return f"错误：action={action!r} 需要提供 id（任务 ID 或名称）。", False
 
         if action == "update":
+
             def _update(tasks: list[ScheduleTask]) -> tuple[list[ScheduleTask], ScheduleTask]:
                 idx = find_schedule_index(tasks, target)
                 if idx is None:
@@ -1013,6 +1052,7 @@ def execute_schedule_action(
             )
 
         if action == "delete":
+
             def _delete(tasks: list[ScheduleTask]) -> tuple[list[ScheduleTask], ScheduleTask]:
                 idx = find_schedule_index(tasks, target)
                 if idx is None:

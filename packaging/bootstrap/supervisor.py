@@ -7,14 +7,15 @@ import argparse
 import contextlib
 import fcntl
 import ipaddress
+import json
 import os
 import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -86,6 +87,220 @@ def file_lock(path: Path, flag: int):
         os.close(fd)
 
 
+def check_cancel(root: Path, tx: dict[str, Any], stopping=lambda: False) -> None:
+    if stopping():
+        raise upd.UpdaterError("监督器正在停止，更新未切换", code="interrupted")
+    generation = tx.get("cancel_generation")
+    if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
+        return
+    try:
+        fd = os.open(
+            root / "update/cancel-intent.json",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        )
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+                or info.st_nlink != 1
+            ):
+                return
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return
+        intent = json.loads(raw)
+    except (OSError, ValueError):
+        return
+    if isinstance(intent, dict):
+        revision = intent.get("requested_revision")
+        # tx may be the initial snapshot. Compare against the durable
+        # revision to accept requests made during later staging phases.
+        current = upd.load_transaction(root)
+        if (
+            intent.get("schema_version") == 1
+            and intent.get("operation_id") == tx.get("operation_id")
+            and intent.get("generation") == generation
+            and current.get("cancel_generation") == generation
+            and current.get("pending_action")
+            and type(revision) is int
+            and 0 <= revision <= int(current.get("state_revision") or 0)
+        ):
+            raise upd.UpdaterError("取消升级，当前版本未被替换", code="cancelled")
+
+
+def _private_directory(path: Path, *, strict: bool = True) -> None:
+    info = path.lstat()
+    mask = 0o077 if strict else 0o022
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & mask:
+        raise upd.UpdaterError("更新临时目录权限或属主不可信", code="unsafe_stage")
+
+
+def _stage_root(root: Path) -> Path:
+    # No historical prefix-based deletion. Only directories in this dedicated
+    # private namespace have a known owner and lease protocol.
+    _private_directory(root, strict=False)
+    _private_directory(root / "update", strict=False)
+    directory = root / "update/staging-v1"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    _private_directory(directory)
+    return directory
+
+
+def _lease_open(path: Path, *, create: bool = False) -> int:
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    if create:
+        flags |= os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_nlink != 1
+        ):
+            raise upd.UpdaterError("更新暂存租约不可信", code="unsafe_stage")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def cancel_gate(root: Path):
+    path = root / "update/cancel.lock"
+    try:
+        fd = _lease_open(path, create=True)
+    except FileExistsError:
+        fd = _lease_open(path)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def stage_workspace(root: Path):
+    directory = _stage_root(root)
+    scratch = directory / ("job-" + secrets.token_hex(16))
+    scratch.mkdir(mode=0o700)
+    fd = _lease_open(scratch / ".lease", create=True)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _fsync_dir(scratch)
+        _fsync_dir(directory)
+        yield scratch, fd
+    finally:
+        # Close our descriptor and re-acquire a distinct lease. Linux flock
+        # is owned by an open file description: a child inheriting our fd
+        # can still hold the old lock after the supervisor closes it. If so,
+        # preserve all stage files instead of racing the child's writes.
+        os.close(fd)
+        retire_stage_workspace(scratch)
+
+
+def retire_stage_workspace(scratch: Path) -> None:
+    _private_directory(scratch)
+    fd = _lease_open(scratch / ".lease")
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise upd.UpdaterError("更新子进程仍持有暂存租约，暂缓清理", code="stage_busy") from exc
+        shutil.rmtree(scratch)
+        _fsync_dir(scratch.parent)
+    finally:
+        os.close(fd)
+
+
+def recover_stage_workspaces(root: Path) -> None:
+    """Called under update/lock, before candidate recovery. Never reap a live lease."""
+    directory = _stage_root(root)
+    for scratch in directory.iterdir():
+        if not re.fullmatch(r"job-[0-9a-f]{32}", scratch.name):
+            continue
+        _private_directory(scratch)
+        try:
+            # A stage child inherits the lock. A SIGKILL'd supervisor may
+            # leave that child running briefly; do not race its writes.
+            retire_stage_workspace(scratch)
+        except FileNotFoundError:
+            # Crash between mkdir and lease creation leaves an empty directory.
+            # Do not remove an unrecognized non-empty directory.
+            if scratch.is_dir() and not any(scratch.iterdir()):
+                scratch.rmdir()
+                _fsync_dir(directory)
+                continue
+            raise upd.UpdaterError("残留暂存目录缺少可信租约", code="unsafe_stage") from None
+
+
+def run_stage_command(
+    argv: list[str],
+    *,
+    checkpoint,
+    lease_fd: int,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+    capture_output: bool = False,
+    text: bool = False,
+    check: bool = True,
+    stdin=None,
+) -> subprocess.CompletedProcess:
+    """Cancellable process-group command, retaining the stage lease until exit."""
+    checkpoint()
+    with subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=stdin,
+        stdout=subprocess.PIPE if capture_output else None,
+        stderr=subprocess.PIPE if capture_output else None,
+        text=text,
+        start_new_session=True,
+        pass_fds=(lease_fd,),
+    ) as proc:
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                checkpoint()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(remaining, 0.25))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            checkpoint()
+            result = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+            if check:
+                result.check_returncode()
+            return result
+        except BaseException:
+            # A child may have started other installer processes. Stop the
+            # whole process group and reap before deleting its work directory.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.communicate(timeout=2)
+            # The leader may have exited before its grandchildren.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            try:
+                proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                # Escaped descendants holding pipes cannot pin our wait.
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                proc.wait()
+            raise
+
+
 class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         upd.validate_download_url(newurl)
@@ -96,7 +311,9 @@ class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
-def download_asset(url: str, dest: Path, *, size: int, digest: str, proxy_url: str = "") -> None:
+def download_asset(
+    url: str, dest: Path, *, size: int, digest: str, proxy_url: str = "", checkpoint=lambda: None
+) -> None:
     """Bounded, credential-free fixed-host download. Never execute archive install.sh."""
     upd.validate_download_url(url)
     proxy = _explicit_update_proxy(proxy_url)
@@ -108,20 +325,26 @@ def download_asset(url: str, dest: Path, *, size: int, digest: str, proxy_url: s
     opener = urllib.request.build_opener(handler, ReleaseRedirect())
     deadline = time.monotonic() + 300
     received = 0
+    checkpoint()
     with (
         opener.open(
             urllib.request.Request(url, headers={"User-Agent": "xStreamGent-updater"}), timeout=15
         ) as response,
         dest.open("xb") as output,
     ):
-        while chunk := response.read(1024 * 256):
+        while True:
+            checkpoint()
+            chunk = response.read(1024 * 256)
+            if not chunk:
+                break
             received += len(chunk)
             if received > size or time.monotonic() > deadline:
                 raise upd.UpdaterError("发布包下载超限", code="download_failed")
             output.write(chunk)
         output.flush()
         os.fsync(output.fileno())
-    if received != size or upd.sha256_file(dest) != digest:
+    checkpoint()
+    if received != size or upd.sha256_file(dest, checkpoint=checkpoint) != digest:
         raise upd.UpdaterError("发布包大小或 SHA256 不匹配", code="verify_failed")
 
 
@@ -295,8 +518,14 @@ def clean_install_env(root: Path, scratch: Path, *, proxy_url: str = "") -> dict
 
 
 def stage(
-    root: Path, tx: dict[str, Any], *, fetch=download_asset, channel: str = "stable"
+    root: Path,
+    tx: dict[str, Any],
+    *,
+    fetch=download_asset,
+    channel: str = "stable",
+    checkpoint=lambda: None,
 ) -> tuple[dict, Path]:
+    checkpoint()
     manifest, asset, old, receipt = verified_candidate(root, tx, channel=channel)
     profile = PROFILES.get(frozenset(receipt.get("extras", [])))
     uv = receipt.get("uv_path")
@@ -334,18 +563,19 @@ def stage(
         ):
             return save(root, tx, "staged", staged_version_dir=name), target
         raise upd.UpdaterError("候选版本目录已存在且不能确认完整", code="candidate_exists")
-    with tempfile.TemporaryDirectory(dir=root / "update", prefix="stage-") as tmp:
-        scratch = Path(tmp)
+    with stage_workspace(root) as (scratch, lease_fd):
         archive = scratch / "bundle.tar.gz"
         tx_proxy = _explicit_update_proxy(tx.get("proxy_url")) or ""
         tx = save(root, tx, "downloading")
-        if fetch is download_asset and tx_proxy:
+        checkpoint()
+        if fetch is download_asset:
             fetch(
                 f"{RELEASE_BASE}/{manifest['tag']}/{asset['name']}",
                 archive,
                 size=asset["size_bytes"],
                 digest=asset["sha256"],
                 proxy_url=tx_proxy,
+                checkpoint=checkpoint,
             )
         else:
             fetch(
@@ -354,26 +584,35 @@ def stage(
                 size=asset["size_bytes"],
                 digest=asset["sha256"],
             )
+        checkpoint()
         # Test transports also have to pass the exact same digest/size check.
         if (
             archive.stat().st_size != asset["size_bytes"]
-            or upd.sha256_file(archive) != asset["sha256"]
+            or upd.sha256_file(archive, checkpoint=checkpoint) != asset["sha256"]
         ):
             raise upd.UpdaterError("发布包摘要不匹配", code="verify_failed")
         tx = save(root, tx, "verifying")
-        unpacked = upd.safe_extract_bundle(archive, scratch / "unpack")
+        unpacked = upd.safe_extract_bundle(archive, scratch / "unpack", checkpoint=checkpoint)
         wheels = list(unpacked.glob(f"xsgent-{version}-*.whl"))
         req = unpacked / profile
         if len(wheels) != 1 or not req.is_file():
             raise upd.UpdaterError("发布包缺少 wheel 或 profile", code="verify_failed")
+        checkpoint()
         tx = save(root, tx, "preparing", staged_version_dir=name)
         target.mkdir(mode=0o700)
         env = clean_install_env(root, scratch, proxy_url=tx_proxy)
         python = target / ".venv/bin/python"
 
         def run(argv: list[str]) -> None:
-            subprocess.run(
-                argv, cwd=scratch, env=env, check=True, timeout=240, stdin=subprocess.DEVNULL
+            run_stage_command(
+                argv,
+                checkpoint=checkpoint,
+                lease_fd=lease_fd,
+                cwd=scratch,
+                env=env,
+                check=True,
+                timeout=240,
+                stdin=subprocess.DEVNULL,
             )
 
         try:
@@ -394,8 +633,10 @@ def stage(
             )
             run([uv, "pip", "install", "--python", str(python), "--no-deps", str(wheels[0])])
             run([uv, "pip", "check", "--python", str(python)])
-            result = subprocess.run(
+            result = run_stage_command(
                 [str(python), "-I", "-c", "import xsgent; print(xsgent.__version__)"],
+                checkpoint=checkpoint,
+                lease_fd=lease_fd,
                 cwd=scratch,
                 env=env,
                 check=True,
@@ -406,6 +647,7 @@ def stage(
             if result.stdout.strip() != version:
                 raise upd.UpdaterError("候选解释器版本不匹配", code="verify_failed")
             run([str(python), "-I", "-m", "xsgent", "--help"])
+            checkpoint()
             upd.atomic_write_json(
                 target / "install-receipt.json",
                 {
@@ -440,8 +682,11 @@ def stage(
     return save(root, tx, "staged", staged_version_dir=name), target
 
 
-def stage_dev_commit(root: Path, tx: dict[str, Any]) -> tuple[dict, Path]:
+def stage_dev_commit(
+    root: Path, tx: dict[str, Any], *, checkpoint=lambda: None
+) -> tuple[dict, Path]:
     """在独立版本目录部署 master 指定 commit（绝不修改当前运行目录，复用原子切换与回滚）。"""
+    checkpoint()
     sha = str(tx.get("target_sha") or "").strip().lower()
     candidate = tx.get("dev_candidate")
     if (
@@ -472,8 +717,7 @@ def stage_dev_commit(root: Path, tx: dict[str, Any]) -> tuple[dict, Path]:
     name = f"dev-{sha[:12]}-{secrets.token_hex(4)}"
     target = root / "versions" / name
     tx = save(root, tx, "preparing", staged_version_dir=name)
-    with tempfile.TemporaryDirectory(prefix="xsgent-dev-", dir=root / "update") as tmp:
-        scratch = Path(tmp)
+    with stage_workspace(root) as (scratch, lease_fd):
         target.mkdir(mode=0o700)
         tx_proxy = _explicit_update_proxy(tx.get("proxy_url")) or ""
         env = clean_install_env(root, scratch, proxy_url=tx_proxy)
@@ -489,7 +733,7 @@ def stage_dev_commit(root: Path, tx: dict[str, Any]) -> tuple[dict, Path]:
         python = target / ".venv/bin/python"
         try:
             git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
-            subprocess.run(
+            run_stage_command(
                 [
                     *git,
                     "clone",
@@ -501,14 +745,18 @@ def stage_dev_commit(root: Path, tx: dict[str, Any]) -> tuple[dict, Path]:
                     f"https://github.com/{REPOSITORY}.git",
                     str(source),
                 ],
+                checkpoint=checkpoint,
+                lease_fd=lease_fd,
                 cwd=scratch,
                 env=env,
                 check=True,
                 timeout=180,
                 stdin=subprocess.DEVNULL,
             )
-            fetched = subprocess.run(
+            fetched = run_stage_command(
                 [*git, "rev-parse", "HEAD"],
+                checkpoint=checkpoint,
+                lease_fd=lease_fd,
                 cwd=source,
                 env=env,
                 check=True,
@@ -537,11 +785,20 @@ def stage_dev_commit(root: Path, tx: dict[str, Any]) -> tuple[dict, Path]:
             ]
             for extra in sorted(extras):
                 args.extend(["--extra", extra])
-            subprocess.run(
-                args, cwd=source, env=env, check=True, timeout=360, stdin=subprocess.DEVNULL
+            run_stage_command(
+                args,
+                checkpoint=checkpoint,
+                lease_fd=lease_fd,
+                cwd=source,
+                env=env,
+                check=True,
+                timeout=360,
+                stdin=subprocess.DEVNULL,
             )
-            result = subprocess.run(
+            result = run_stage_command(
                 [str(python), "-I", "-c", "import xsgent; print(xsgent.__version__)"],
+                checkpoint=checkpoint,
+                lease_fd=lease_fd,
                 cwd=scratch,
                 env=env,
                 check=True,
@@ -551,8 +808,10 @@ def stage_dev_commit(root: Path, tx: dict[str, Any]) -> tuple[dict, Path]:
             )
             if result.stdout.strip() != version:
                 raise upd.UpdaterError("候选解释器版本不匹配", code="verify_failed")
-            subprocess.run(
+            run_stage_command(
                 [str(python), "-I", "-m", "xsgent", "--help"],
+                checkpoint=checkpoint,
+                lease_fd=lease_fd,
                 cwd=scratch,
                 env=env,
                 check=True,
@@ -561,6 +820,7 @@ def stage_dev_commit(root: Path, tx: dict[str, Any]) -> tuple[dict, Path]:
             )
             # Source has no signed compatibility declaration. Startup health rollback is
             # safe before writes are enabled; later data rollback requires explicit consent.
+            checkpoint()
             upd.atomic_write_json(
                 target / "install-receipt.json",
                 {
@@ -620,6 +880,7 @@ class Supervisor:
             "XSGENT_MANAGED_ROOT": str(self.root),
             "XSGENT_UPDATE_SUPERVISOR": self.nonce,
             "XSGENT_UPDATE_FEATURES": "channels-v2",
+            "XSGENT_UPDATE_CANCEL_PROTOCOL": "intent-v1",
         }
         if not first:
             environment["XSGENT_WEB_NO_OPEN"] = "1"
@@ -635,7 +896,10 @@ class Supervisor:
     def healthy(self, version):
         deadline = time.monotonic() + HEALTH_TIMEOUT
         consecutive = 0
-        while time.monotonic() < deadline and not self.stopping:
+        # The switch has already committed to its journal. A stop signal
+        # must not turn a viable old-version rollback into recovery_required
+        # merely by bypassing the health check.
+        while time.monotonic() < deadline:
             if not self.child or self.child.poll() is not None:
                 return False
             marker = self.marker("ready")
@@ -666,6 +930,7 @@ class Supervisor:
         upd.write_maintenance(self.root, operation_id=tx["operation_id"], reason="draining")
         deadline = time.monotonic() + DRAIN_TIMEOUT
         while time.monotonic() < deadline and not self.stopping:
+            check_cancel(self.root, tx, lambda: self.stopping)
             if self.child and self.child.poll() is not None:
                 ack = self.marker("drained")
                 return (
@@ -675,7 +940,25 @@ class Supervisor:
             time.sleep(0.25)
         return False
 
+    def _has_drained_ack(self, tx):
+        marker = self.marker("drained")
+        return bool(
+            self.child
+            and marker.get("pid") == self.child.pid
+            and marker.get("operation_id") == tx.get("operation_id")
+        )
+
+    def _resume_old_after_drain(self, tx):
+        # If the old Web already acknowledged the drain it may be just
+        # about to exit. Settle its shutdown and restart the same old
+        # version, rather than letting a cancelled drain kill the service.
+        if self.child and (self.child.poll() is not None or self._has_drained_ack(tx)):
+            self.terminate()
+            if not self.stopping:
+                self.start()
+
     def switch(self, tx, target):
+        check_cancel(self.root, tx, lambda: self.stopping)
         old = get_version_dir(self.root)
         old_receipt = install_receipt(old)
         tx = save(
@@ -685,10 +968,16 @@ class Supervisor:
             old_target=f"versions/{old.name}",
             new_target=f"versions/{target.name}",
         )
-        if not self.drain(tx):
+        try:
+            drained = self.drain(tx)
+        except upd.UpdaterError:
             upd.clear_maintenance(self.root)
-            if self.child and self.child.poll() is not None:
-                self.start()
+            self._resume_old_after_drain(tx)
+            raise
+        if not drained:
+            upd.clear_maintenance(self.root)
+            self._resume_old_after_drain(tx)
+            check_cancel(self.root, tx, lambda: self.stopping)
             return save(
                 self.root,
                 tx,
@@ -701,7 +990,9 @@ class Supervisor:
             upd.clear_maintenance(self.root)
             self.release_writer()
             self.acquire_writer()
-            self.start()
+            if not self.stopping:
+                self.start()
+            check_cancel(self.root, tx, lambda: self.stopping)
             return save(
                 self.root,
                 tx,
@@ -712,7 +1003,21 @@ class Supervisor:
         prior_previous = (
             os.readlink(self.root / "previous") if (self.root / "previous").is_symlink() else None
         )
-        tx = save(self.root, tx, "switching", prior_previous=prior_previous)
+        try:
+            # Linearize the final cancellable decision against the RPC's
+            # short cancel.lock. No caller can acknowledge cancellation after
+            # the durable switching journal entry, even if the pointer hasn't
+            # changed yet.
+            with cancel_gate(self.root):
+                check_cancel(self.root, tx, lambda: self.stopping)
+                tx = save(self.root, tx, "switching", prior_previous=prior_previous)
+        except (OSError, upd.UpdaterError):
+            upd.clear_maintenance(self.root)
+            self.release_writer()
+            self.acquire_writer()
+            if not self.stopping:
+                self.start()
+            raise
         try:
             upd.atomic_symlink_replace(self.root / "previous", f"versions/{old.name}")
             upd.atomic_symlink_replace(self.root / "current", f"versions/{target.name}")
@@ -782,6 +1087,7 @@ class Supervisor:
             return tx
 
     def recover(self):
+        recover_stage_workspaces(self.root)
         raw = self.root / "update/transaction.json"
         existing = upd.read_json_file(raw)
         if raw.exists() and (not existing or existing.get("state") not in upd.VALID_STATES):
@@ -847,8 +1153,20 @@ class Supervisor:
                 raise upd.UpdaterError("更新维护中，无法启动")
             self.start(first=True)
             try:
-                while self.child and self.child.poll() is None and not self.stopping:
+                while self.child and not self.stopping:
                     tx = upd.load_transaction(self.root)
+                    if self.child.poll() is not None:
+                        error = tx.get("last_error") or {}
+                        if (
+                            not tx.get("pending_action")
+                            and error.get("code") in ("cancelled", "writer_busy")
+                            and self._has_drained_ack(tx)
+                        ):
+                            # The old Web may acknowledge after maintenance
+                            # clears. Restart only the matching drained child.
+                            self.start()
+                            continue
+                        break
                     if tx.get("pending_action") in (
                         "install",
                         "install_preview",
@@ -860,16 +1178,31 @@ class Supervisor:
                             with upd.exclusive_updater_lock(self.root):
                                 tx = upd.load_transaction(self.root)
                                 action = tx.get("pending_action")
+
+                                def checkpoint(tx=tx):
+                                    check_cancel(self.root, tx, lambda: self.stopping)
+
+                                checkpoint()
                                 if action == "install":
                                     tx, target = stage(
-                                        self.root, tx, fetch=self.fetch, channel="stable"
+                                        self.root,
+                                        tx,
+                                        fetch=self.fetch,
+                                        channel="stable",
+                                        checkpoint=checkpoint,
                                     )
                                 elif action == "install_preview":
                                     tx, target = stage(
-                                        self.root, tx, fetch=self.fetch, channel="preview"
+                                        self.root,
+                                        tx,
+                                        fetch=self.fetch,
+                                        channel="preview",
+                                        checkpoint=checkpoint,
                                     )
                                 elif action == "install_dev":
-                                    tx, target = stage_dev_commit(self.root, tx)
+                                    tx, target = stage_dev_commit(
+                                        self.root, tx, checkpoint=checkpoint
+                                    )
                                 elif action == "rollback":
                                     target = get_version_dir(self.root, "previous")
                                     current = install_receipt(get_version_dir(self.root))
@@ -938,6 +1271,7 @@ class Supervisor:
                                         )
                                 else:
                                     continue
+                                checkpoint()
                                 self.switch(tx, target)
                         except (
                             OSError,
@@ -954,7 +1288,11 @@ class Supervisor:
                                 pending_action="",
                                 last_error={
                                     "code": getattr(exc, "code", "update_failed"),
-                                    "message": "升级准备失败，当前版本未被替换",
+                                    "message": (
+                                        str(exc)
+                                        if getattr(exc, "code", "") in ("cancelled", "interrupted")
+                                        else "升级准备失败，当前版本未被替换"
+                                    ),
                                 },
                             )
                     time.sleep(0.4)

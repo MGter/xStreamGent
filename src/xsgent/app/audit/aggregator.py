@@ -12,13 +12,16 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from xsgent.agent.session import SessionError, SessionStore
+from xsgent.agent.storage.types import StorageError
 from xsgent.agent.telemetry import (
     ACTIVITY_BUCKETS,
     HARNESS_BUCKETS,
@@ -808,9 +811,7 @@ def build_session_audit(
             "mcp_external_calls": sum(tc_meta["mcp_server_calls"].values()),
             "rewinds": rewinds,
         },
-        "review": load_review(store, session_id)
-        if read_sidecars
-        else {"status": "unknown"},
+        "review": load_review(store, session_id) if read_sidecars else {"status": "unknown"},
         "harness_metrics": aggregate_harness_metrics(events),
         "timeline": timeline,
         "model_behavior": behavior,
@@ -864,6 +865,89 @@ def parse_since_days(spec: str | None) -> float | None:
     return float(s)
 
 
+@dataclass
+class _WindowScan:
+    events: list[dict[str, Any]]
+    exclusion: str | None = None
+    invalid_lines: int = 0
+    unknown_time: int = 0
+
+
+def _scan_multi_window(
+    store: SessionStore,
+    session_id: str,
+    window: tuple[float, float] | None,
+    cwd_key: str | None,
+) -> _WindowScan:
+    """流式保留窗口内事件；不为获取列表摘要先全量读取一次日志。
+
+    去重仍按整个逻辑流第一次出现的 event_id，与 SessionStore.read_events 一致。
+    """
+    scan = _WindowScan([])
+    seen: set[str] = set()
+    has_meta = False
+    for raw in store.iter_lines(session_id):
+        if not raw.strip():
+            continue
+        try:
+            event = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+            scan.invalid_lines += 1
+            continue
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            scan.invalid_lines += 1
+            continue
+        eid = event.get("event_id")
+        if isinstance(eid, str) and eid:
+            if eid in seen:
+                continue
+            seen.add(eid)
+
+        if event["type"] == "meta":
+            if not has_meta:
+                has_meta = True
+                raw_cwd = event.get("cwd")
+                if not isinstance(raw_cwd, str) or not isinstance(event.get("created_at"), str):
+                    raise SessionError("会话 meta 缺少统计范围所需字段")
+                parent = event.get("parent_id")
+                if parent is not None:
+                    # 与 list_sessions 一致，根会话聚合负责子会话。
+                    if not isinstance(parent, str) or not parent:
+                        raise SessionError("会话 meta 的 parent_id 不合法")
+                    scan.exclusion = "child_session"
+                    return scan
+                remote = event.get("remote")
+                if remote is not None and not isinstance(remote, str):
+                    raise SessionError("会话 meta 的 remote 不合法")
+                if (
+                    cwd_key is not None
+                    and remote is None
+                    and str(Path(raw_cwd).resolve()) != cwd_key
+                ):
+                    scan.exclusion = "workspace_filter"
+                    return scan
+            scan.events.append(event)
+            continue
+
+        if window is not None:
+            dt = parse_iso(event.get("at"))
+            if dt is None:
+                scan.unknown_time += 1
+                continue
+            if not window[0] <= dt.timestamp() < window[1]:
+                continue
+        scan.events.append(event)
+
+    if not has_meta:
+        raise SessionError("会话缺少 meta")
+    if window is not None and not any(
+        ev["type"] != "meta" and not ev["type"].startswith(("identity/", "session/"))
+        for ev in scan.events
+    ):
+        scan.exclusion = "outside_window"
+    return scan
+
+
 def build_multi_session_audit(
     store: SessionStore,
     *,
@@ -874,8 +958,9 @@ def build_multi_session_audit(
     archetype: str | None = None,
     prices: Mapping[str, ModelPrice] | None = None,
 ) -> dict[str, Any]:
-    """跨会话聚合统计（包含 overall、切片、趋势、RSI、``task_metrics`` 与损耗排行榜）。"""
-    end = datetime.now().timestamp()
+    """跨会话统计：明确快照边界、跳过原因与不完整的覆盖范围。"""
+    as_of = datetime.now().astimezone()
+    end = as_of.timestamp()
     window = (
         (end - timedelta(days=since_days).total_seconds(), end) if since_days is not None else None
     )
@@ -886,34 +971,72 @@ def build_multi_session_audit(
     prices = effective_model_prices() if prices is None else dict(prices)
     logical_requests: list[dict[str, Any]] = []
     audits: list[dict[str, Any]] = []
-    for summary in store.list_sessions(include_archived=True, include_temp=True):
-        if (
-            cwd_key is not None
-            and summary.remote is None
-            and str(Path(summary.cwd).resolve()) != cwd_key
-        ):
-            continue
+    excluded: Counter[str] = Counter()
+    skipped: Counter[str] = Counter()
+    invalid_lines = unknown_time_events = 0
+    # 固定本轮日志身份与指纹。不解析索引来获取列表，避免冷索引
+    # 全量扫描后又重复读所有事件。每个根会话的逻辑流只扫一次。
+    discovered = dict(store.list_log_files())
+    for sid, expected in sorted(
+        discovered.items(), key=lambda item: (item[1].mtime, item[0]), reverse=True
+    ):
         try:
-            source_events = store.read_events(summary.id)
+            current = store.fingerprint(sid)
+            if current is None or not expected.matches(current):
+                skipped["source_changed"] += 1
+                continue
+            scan = _scan_multi_window(store, sid, window, cwd_key)
+            invalid_lines += scan.invalid_lines
+            unknown_time_events += scan.unknown_time
+            if scan.exclusion:
+                excluded[scan.exclusion] += 1
+                continue
+            current = store.fingerprint(sid)
+            if current is None or not expected.matches(current):
+                skipped["source_changed"] += 1
+                continue
             doc = build_session_audit(
                 store,
-                summary.id,
-                source_events=source_events,
+                sid,
+                source_events=scan.events,
                 include_sidecars=True,
                 correlate_runtime_log=correlate_runtime_log,
                 window=window,
                 prices=prices,
             )
-        except (SessionError, OSError):
+            current = store.fingerprint(sid)
+            if current is None or not expected.matches(current):
+                skipped["source_changed"] += 1
+                continue
+        except (SessionError, StorageError, OSError):
+            skipped["unreadable_log"] += 1
+            continue
+        except (TypeError, ValueError, KeyError, RecursionError):
+            # JSON 可以合法但内部事件形状损坏；仍要将这次缺失
+            # 计入覆盖率，而不是把只统计成功的会话当成全量。
+            skipped["invalid_event_shape"] += 1
             continue
         if archetype and archetype != "all" and doc["session"].get("task_archetype") != archetype:
+            excluded["archetype_filter"] += 1
+            continue
+        try:
+            requests = extract_logical_requests(sid, scan.events)
+        except (TypeError, ValueError, KeyError):
+            skipped["invalid_event_shape"] += 1
             continue
         audits.append(doc)
-        logical_requests.extend(
-            extract_logical_requests(summary.id, window_events(source_events, window))
-        )
+        logical_requests.extend(requests)
 
-    return aggregate_multi_audits(
+    # 检测跨会话聚合过程中的其他写者（包括 child log）。对已读且
+    # 已核验的根会话保留统计，但明确这不是全目录的原子事务快照。
+    final_sources = dict(store.list_log_files())
+    added = len(final_sources.keys() - discovered.keys())
+    removed = len(discovered.keys() - final_sources.keys())
+    changed = sum(
+        not fp.matches(final_sources[sid]) for sid, fp in discovered.items() if sid in final_sources
+    )
+    partial = bool(skipped or invalid_lines or unknown_time_events or added or removed or changed)
+    report = aggregate_multi_audits(
         audits,
         since_days=since_days,
         cwd_key=cwd_key,
@@ -922,3 +1045,20 @@ def build_multi_session_audit(
         prices=prices,
         logical_requests=logical_requests,
     )
+    report["scope"]["coverage"] = {
+        "status": "partial" if partial else "complete",
+        "as_of": as_of.isoformat(),
+        "consistency": "best_effort_per_session",
+        "child_and_sidecar_snapshot": "best_effort",
+        "discovered_logs": len(discovered),
+        "included_sessions": len(audits),
+        "excluded_by_reason": dict(excluded),
+        "skipped_sessions": sum(skipped.values()),
+        "skipped_by_reason": dict(skipped),
+        "invalid_lines": invalid_lines,
+        "unknown_timestamp_events": unknown_time_events,
+        "sources_added": added,
+        "sources_removed": removed,
+        "sources_changed": changed,
+    }
+    return report

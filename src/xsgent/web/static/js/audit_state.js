@@ -477,3 +477,27 @@ export function behMetrics(r) {
     avgFinalChars: finals > 0 ? Math.round(Number(src.final_chars || 0) / finals) : null,
   };
 }
+
+// 部分统计仍可浏览，但不能被当成全量结论。
+/**
+ * @param {{status?: string, skipped_sessions?: number, invalid_lines?: number,
+ *   unknown_timestamp_events?: number, sources_changed?: number,
+ *   sources_added?: number, sources_removed?: number, omitted_by_limit?: number,
+ *   incomplete_tail?: boolean, read_error?: boolean} | null | undefined} coverage
+ * @returns {string|null}
+ */
+export function auditCoverageWarning(coverage) {
+  if (!coverage || coverage.status === "complete") return null;
+  if (coverage.status === "unknown") return "日志覆盖范围未知；当前统计不能作为完整结论。";
+  if (coverage.status !== "partial") return null;
+  const reasons = [];
+  if (coverage.skipped_sessions) reasons.push(`跳过 ${coverage.skipped_sessions} 个会话`);
+  if (coverage.invalid_lines) reasons.push(`${coverage.invalid_lines} 条损坏记录`);
+  if (coverage.unknown_timestamp_events) reasons.push(`${coverage.unknown_timestamp_events} 条时间未知记录`);
+  if (coverage.omitted_by_limit) reasons.push(`超过统计数量上限 ${coverage.omitted_by_limit} 条`);
+  const changed = (coverage.sources_added || 0) + (coverage.sources_removed || 0) + (coverage.sources_changed || 0);
+  if (changed) reasons.push(`${changed} 个日志在扫描期间变化`);
+  if (coverage.incomplete_tail) reasons.push("末尾记录尚不完整");
+  if (coverage.read_error) reasons.push("日志读取失败");
+  return `仅部分统计${reasons.length ? "（" + reasons.join("；") + "）" : ""}。可刷新或缩小统计范围后再比较。`;
+}

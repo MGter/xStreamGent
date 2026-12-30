@@ -891,3 +891,22 @@ def test_42_0_eval_config_cannot_expand_worker_workspace(
     )
     with pytest.raises(ValueError, match="禁止额外工作目录"):
         pb._capture_eval_config_files()
+
+
+def test_lro_ambiguous_result_remains_pending(tmp_path: Path) -> None:
+    pb = _load_paired_benchmark()
+    tasks = _make_fake_tasks(pb)
+    checkpoint = tmp_path / "unknown.json"
+    calls = []
+
+    def ambiguous(task, spec, attempt):
+        calls.append((task.id, attempt))
+        return {**_sample_record(task, spec, attempt, passed=False), "outcome_unknown": True}
+
+    options = dict(strategies=["single"], fake=True, checkpoint_path=checkpoint)
+    report = pb.run_benchmark(tasks, **options, task_runner=ambiguous)
+    assert report["budget_guard"]["stop_reason"] == "unverified_attempt_outcome"
+    assert report["budget_guard"]["in_flight"] is not None
+    with pytest.raises(ValueError, match="未结算尝试"):
+        pb.run_benchmark(tasks, **options, resume_path=checkpoint, task_runner=ambiguous)
+    assert len(calls) == 1

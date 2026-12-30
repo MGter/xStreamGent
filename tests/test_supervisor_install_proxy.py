@@ -350,7 +350,7 @@ def test_source_stage_master_advance_never_changes_current(
         commands.append(args)
         return subprocess.CompletedProcess(args, 0, stdout="b" * 40 + "\n")
 
-    monkeypatch.setattr(supervisor.subprocess, "run", run)
+    monkeypatch.setattr(supervisor, "run_stage_command", run)
     with pytest.raises(supervisor.upd.UpdaterError) as exc:
         supervisor.stage_dev_commit(
             root,
@@ -406,3 +406,305 @@ def test_supervisor_interrupted_switch_restores_both_pointers(supervisor, tmp_pa
     assert (root / "current").resolve() == root / "versions/0.30.0-before"
     assert (root / "previous").resolve() == root / "versions/0.29.0-prior"
     assert supervisor.upd.load_transaction(root)["state"] == "rolled_back"
+
+
+def _cancel_fixture(supervisor, monkeypatch, tmp_path: Path):
+    """Actual production UpdateService feature gate (not verified_lifecycle bypass)."""
+    import json
+
+    from xsgent.app.update import UpdateService
+
+    root = tmp_path / "managed"
+    old = root / "versions/0.30.0-fixture"
+    exe = old / ".venv/bin/python"
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    receipt = {
+        "install_mode": "managed",
+        "version": "0.30.0",
+        "channel": "stable",
+        "uv_path": sys.executable,
+        "extras": [],
+        "commit": "a" * 40,
+    }
+    (old / "install-receipt.json").write_text(json.dumps(receipt))
+    (root / "current").symlink_to(f"versions/{old.name}")
+    (root / "update").mkdir()
+    (root / "bootstrap").mkdir()
+    (root / "bootstrap/updater.py").touch()
+    (root / "bootstrap/supervisor.py").touch()
+    (root / "bootstrap/trusted_keys.json").write_text(json.dumps({"keys": [{"status": "active"}]}))
+    monkeypatch.setenv("XSGENT_UPDATE_SUPERVISOR", "1" * 32)
+    monkeypatch.setenv("XSGENT_UPDATE_FEATURES", "channels-v2")
+    monkeypatch.setenv("XSGENT_UPDATE_CANCEL_PROTOCOL", "intent-v1")
+    monkeypatch.setattr(
+        supervisor.shutil, "disk_usage", lambda _: type("Disk", (), {"free": 10**10})()
+    )
+    tx = supervisor.upd.save_transaction(
+        root,
+        {
+            **supervisor.upd.default_transaction_state(),
+            "operation_id": "fixture-upgrade",
+            "cancel_generation": "a" * 32,
+            "pending_action": "install",
+        },
+        new_state="checking",
+    )
+    service = UpdateService(managed_root=root, executable=exe)
+    assert service.install_info().update_supported
+    return root, old, receipt, tx, service
+
+
+def test_cancel_during_download_does_not_need_stage_lock(supervisor, monkeypatch, tmp_path):
+    root, old, receipt, tx, service = _cancel_fixture(supervisor, monkeypatch, tmp_path)
+
+    def verified(*args, **kwargs):
+        return (
+            {"version": "0.31.0", "tag": "v0.31.0"},
+            {"size_bytes": 100, "sha256": "a" * 64, "name": "fixture.tar.gz"},
+            old,
+            receipt,
+        )
+
+    monkeypatch.setattr(supervisor, "verified_candidate", verified)
+
+    def fetch(url, dest, **kwargs):
+        dest.write_bytes(b"synthetic partial download")
+        rev = supervisor.upd.load_transaction(root)["state_revision"]
+        # The caller really cannot grab the main lock: cancellation must go
+        # through its own bounded intent, not overwrite the transaction.
+        status = service.request_cancel(expected_revision=rev, operation_id="fixture-upgrade")
+        assert status["cancelRequested"] is True
+        assert status["pendingAction"] == "install"
+        assert status["state"] == "downloading"
+
+    with supervisor.upd.exclusive_updater_lock(root):
+        with pytest.raises(supervisor.upd.UpdaterError) as exc:
+            supervisor.stage(
+                root,
+                tx,
+                fetch=fetch,
+                checkpoint=lambda: supervisor.check_cancel(root, tx),
+            )
+        assert exc.value.code == "cancelled"
+
+    assert (root / "current").resolve() == old
+    assert list((root / "versions").iterdir()) == [old]
+    assert list((root / "update/staging-v1").iterdir()) == []
+    # New operation generation cannot be cancelled by a stale accepted intent.
+    next_tx = supervisor.upd.save_transaction(
+        root, {**tx, "cancel_generation": "b" * 32}, new_state="checking"
+    )
+    supervisor.check_cancel(root, next_tx)
+
+
+def test_cancel_after_drain_prevents_pointer_switch(supervisor, monkeypatch, tmp_path):
+    root, old, _receipt, tx, service = _cancel_fixture(supervisor, monkeypatch, tmp_path)
+    target = root / "versions/0.31.0-next"
+    target.mkdir()
+    instance = supervisor.Supervisor(root, [])
+    restarted = []
+
+    def drain(_tx):
+        current = supervisor.upd.load_transaction(root)
+        assert current["state"] == "waiting_idle"
+        status = service.request_cancel(
+            expected_revision=current["state_revision"],
+            operation_id=current["operation_id"],
+        )
+        assert status["cancelRequested"]
+        return True
+
+    monkeypatch.setattr(instance, "drain", drain)
+    monkeypatch.setattr(instance, "start", lambda **kwargs: restarted.append(True))
+    assert instance.acquire_writer()
+    try:
+        with supervisor.upd.exclusive_updater_lock(root):
+            with pytest.raises(supervisor.upd.UpdaterError) as exc:
+                instance.switch(tx, target)
+            assert exc.value.code == "cancelled"
+        assert restarted == [True]
+        assert (root / "current").resolve() == old
+        assert not (root / "previous").exists()
+        assert not (root / "update/maintenance.json").exists()
+    finally:
+        instance.release_writer()
+
+
+def test_cancel_after_switch_journal_is_refused(supervisor, monkeypatch, tmp_path):
+    from xsgent.app.update import UpdateError
+
+    root, _old, _receipt, tx, service = _cancel_fixture(supervisor, monkeypatch, tmp_path)
+    tx = supervisor.upd.save_transaction(root, tx, new_state="switching")
+    with supervisor.upd.exclusive_updater_lock(root), pytest.raises(UpdateError) as exc:
+        service.request_cancel(
+            expected_revision=tx["state_revision"], operation_id=tx["operation_id"]
+        )
+    assert getattr(exc.value, "code", None) == "cannot_cancel"
+    assert not (root / "update/cancel-intent.json").exists()
+
+
+def test_recover_verified_stage_workspace_after_process_exit(supervisor, tmp_path):
+    root = tmp_path / "managed"
+    (root / "update").mkdir(parents=True)
+    # Actual abruptly exited process, so no finally handler runs.
+    script = """
+import os, sys
+from pathlib import Path
+from supervisor import stage_workspace
+context = stage_workspace(Path(sys.argv[1]))
+scratch, fd = context.__enter__()
+(scratch / 'bundle.tar.gz').write_bytes(b'synthetic partial')
+print(scratch, flush=True)
+os._exit(0)
+"""
+    dead = Path(
+        subprocess.check_output(
+            [sys.executable, "-c", script, str(root)], cwd=BOOTSTRAP, text=True
+        ).strip()
+    )
+    retained = root / "update/stage-unknown-old"
+    retained.mkdir()
+    unknown = dead.parent / "unknown"
+    unknown.mkdir()
+    assert dead.exists()
+    with supervisor.upd.exclusive_updater_lock(root):
+        supervisor.Supervisor(root, []).recover()
+    assert not dead.exists()
+    assert retained.is_dir() and unknown.is_dir()
+
+
+def test_recovery_refuses_live_stage_lease(supervisor, tmp_path):
+    root = tmp_path / "managed"
+    (root / "update").mkdir(parents=True)
+    with supervisor.stage_workspace(root) as (scratch, _):
+        (scratch / "active").touch()
+        with pytest.raises(supervisor.upd.UpdaterError) as exc:
+            supervisor.Supervisor(root, []).recover()
+        assert exc.value.code == "stage_busy"
+        assert (scratch / "active").is_file()
+    assert not scratch.exists()
+
+
+def test_stage_command_cancels_and_reaps_child(supervisor, tmp_path):
+    import time
+
+    root = tmp_path / "managed"
+    (root / "update").mkdir(parents=True)
+    with supervisor.stage_workspace(root) as (scratch, fd):
+        marker = scratch / "ready"
+        code = """
+import os, subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+Path(sys.argv[1]).write_text(f'{os.getpid()} {child.pid}')
+time.sleep(30)
+"""
+
+        def check():
+            if marker.exists() and marker.read_text().strip():
+                raise supervisor.upd.UpdaterError("fixture cancellation", code="cancelled")
+
+        started = time.monotonic()
+        with pytest.raises(supervisor.upd.UpdaterError) as exc:
+            supervisor.run_stage_command(
+                [sys.executable, "-c", code, str(marker)],
+                checkpoint=check,
+                lease_fd=fd,
+                cwd=scratch,
+                env={},
+                timeout=30,
+                capture_output=True,
+            )
+        assert exc.value.code == "cancelled"
+        assert time.monotonic() - started < 6
+        leader, child = marker.read_text().split()
+        assert not Path(f"/proc/{leader}").exists()
+        # The grandchild may be briefly a reparented zombie, but must not be running.
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            try:
+                state = Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                break
+            if state == "Z":
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("installer grandchild still running")
+    assert not scratch.exists()
+
+
+def test_cancel_while_waiting_for_busy_web_drain_is_prompt(supervisor, monkeypatch, tmp_path):
+    import time
+
+    root, old, _receipt, tx, service = _cancel_fixture(supervisor, monkeypatch, tmp_path)
+    instance = supervisor.Supervisor(root, [])
+    real_write = supervisor.upd.write_maintenance
+
+    def write(root, **kwargs):
+        real_write(root, **kwargs)
+        current = supervisor.upd.load_transaction(root)
+        service.request_cancel(
+            expected_revision=current["state_revision"], operation_id=current["operation_id"]
+        )
+
+    monkeypatch.setattr(supervisor.upd, "write_maintenance", write)
+    start = time.monotonic()
+    with (
+        supervisor.upd.exclusive_updater_lock(root),
+        pytest.raises(supervisor.upd.UpdaterError) as exc,
+    ):
+        instance.switch(tx, root / "versions/unreached")
+    assert exc.value.code == "cancelled"
+    assert time.monotonic() - start < 3
+    assert not (root / "update/maintenance.json").exists()
+    assert (root / "current").resolve() == old
+
+
+def test_crash_stage_recovery_waits_for_inherited_live_child_lease(supervisor, tmp_path):
+    import time
+
+    root = tmp_path / "managed"
+    (root / "update").mkdir(parents=True)
+    # Parent exits abruptly with a live installer child holding the same
+    # lease; startup must not delete the stage until that child exits.
+    script = """
+import os, subprocess, sys
+from pathlib import Path
+from supervisor import stage_workspace
+context = stage_workspace(Path(sys.argv[1]))
+scratch, fd = context.__enter__()
+(scratch / 'partial').touch()
+subprocess.Popen(
+    [sys.executable, '-c', 'import time; time.sleep(1.5)'],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(fd,),
+)
+print(scratch, flush=True)
+os._exit(0)
+"""
+    scratch = Path(
+        subprocess.check_output(
+            [sys.executable, "-c", script, str(root)], cwd=BOOTSTRAP, text=True
+        ).strip()
+    )
+    with (
+        supervisor.upd.exclusive_updater_lock(root),
+        pytest.raises(supervisor.upd.UpdaterError) as exc,
+    ):
+        supervisor.Supervisor(root, []).recover()
+    assert exc.value.code == "stage_busy"
+    assert (scratch / "partial").exists()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            with supervisor.upd.exclusive_updater_lock(root):
+                supervisor.Supervisor(root, []).recover()
+        except supervisor.upd.UpdaterError as err:
+            assert err.code == "stage_busy"
+            time.sleep(0.05)
+        else:
+            break
+    else:
+        pytest.fail("installer lease never released")
+    assert not scratch.exists()

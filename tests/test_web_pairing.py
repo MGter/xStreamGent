@@ -25,6 +25,7 @@ TOKEN = "t" * 40
 @pytest.fixture
 def client() -> Iterator[TestClient]:
     hub = create_autospec(Hub, instance=True)
+    hub.closing = False
     hub.read_cache = SingleflightCache()
     with TestClient(create_app(hub, TOKEN), follow_redirects=False) as browser:
         yield browser

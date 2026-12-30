@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import threading
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -78,41 +80,112 @@ def record_trace_event(
     return payload
 
 
-def load_global_trace(
-    *, since_days: float | None = None, limit: int = 2000
-) -> list[dict[str, Any]]:
-    """读取全局轨迹事件（按时间窗口可选过滤，返回最多 ``limit`` 条最新事件）。"""
+MAX_TRACE_LINE_BYTES = 8 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class GlobalTraceSnapshot:
+    events: list[dict[str, Any]]
+    coverage: dict[str, Any]
+
+
+def read_global_trace_snapshot(
+    *,
+    since_days: float | None = None,
+    limit: int = 2000,
+    session_id: str | None = None,
+) -> GlobalTraceSnapshot:
+    """按打开文件时的字节边界流式读取，先过滤再保留最近 N 条。
+
+    正常追加发生在快照字节边界之外，不影响本次统计；不完整尾行、
+    坏记录、读取错误以及数量截断都显式反映在覆盖率字段中。
+    """
     path = trace_audit_path()
-    if not path.is_file():
-        return []
+    as_of = datetime.now(UTC)
     cutoff = (
-        datetime.now(UTC) - timedelta(days=since_days)
-        if since_days is not None and since_days > 0
-        else None
+        as_of - timedelta(days=since_days) if since_days is not None and since_days > 0 else None
     )
-    items: list[dict[str, Any]] = []
+    items: deque[dict[str, Any]] = deque(maxlen=limit if limit > 0 else None)
+    matched = invalid = unknown_time = 0
+    tail_incomplete = read_error = False
+    source = "observed"
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with path.open("rb") as handle:
+            remaining = os.fstat(handle.fileno()).st_size
+            while remaining:
+                raw = handle.readline(min(remaining, MAX_TRACE_LINE_BYTES + 1))
+                if not raw:
+                    read_error = True
+                    break
+                remaining -= len(raw)
+                if len(raw) > MAX_TRACE_LINE_BYTES:
+                    invalid += 1
+                    # 跳过过大的单行；不要把行的后半截误当独立 JSON。
+                    while remaining and not raw.endswith(b"\n"):
+                        raw = handle.readline(min(remaining, MAX_TRACE_LINE_BYTES))
+                        if not raw:
+                            read_error = True
+                            break
+                        remaining -= len(raw)
+                    if not raw.endswith(b"\n"):
+                        tail_incomplete = True
+                    continue
+                if not raw.endswith(b"\n"):
+                    tail_incomplete = True
+                    break
+                if not raw.strip():
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+                    invalid += 1
+                    continue
+                if not isinstance(obj, dict) or not isinstance(obj.get("type"), str):
+                    invalid += 1
+                    continue
+                if session_id is not None and str(obj.get("session_id") or "") != session_id:
+                    continue
+                if cutoff is not None:
+                    dt = _parse_iso(obj.get("at"))
+                    if dt is None:
+                        unknown_time += 1
+                        continue
+                    if dt < cutoff:
+                        continue
+                matched += 1
+                items.append(obj)
+    except FileNotFoundError:
+        source = "missing"
     except OSError:
-        return []
-    for raw in lines:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict) or "type" not in obj:
-            continue
-        if cutoff is not None:
-            dt = _parse_iso(obj.get("at"))
-            if dt is None or dt < cutoff:
-                continue
-        items.append(obj)
-    if limit > 0 and len(items) > limit:
-        return items[-limit:]
-    return items
+        source = "unavailable"
+        read_error = True
+    omitted = matched - len(items)
+    partial = bool(invalid or unknown_time or tail_incomplete or read_error or omitted)
+    return GlobalTraceSnapshot(
+        events=list(items),
+        coverage={
+            "source": source,
+            "status": "partial" if partial else ("complete" if source == "observed" else "unknown"),
+            "as_of": as_of.isoformat(),
+            "matched_events": matched,
+            "included_events": len(items),
+            "omitted_by_limit": omitted,
+            "invalid_lines": invalid,
+            "unknown_timestamp_events": unknown_time,
+            "incomplete_tail": tail_incomplete,
+            "read_error": read_error,
+            "limit": limit if limit > 0 else None,
+        },
+    )
+
+
+def load_global_trace(
+    *, since_days: float | None = None, limit: int = 2000, session_id: str | None = None
+) -> list[dict[str, Any]]:
+    """兼容已有只需要事件列表的调用方；报告使用带覆盖信息的快照入口。"""
+    return read_global_trace_snapshot(
+        since_days=since_days, limit=limit, session_id=session_id
+    ).events
 
 
 def suggestion_similarity(text: str, options: list[dict[str, Any]]) -> tuple[int | None, float]:
@@ -151,15 +224,22 @@ def build_lifecycle_traces_audit(
     session_events: list[dict[str, Any]] | None = None,
     choice_events: list[dict[str, Any]] | None = None,
     global_events: list[dict[str, Any]] | None = None,
+    global_coverage: dict[str, Any] | None = None,
     since_days: float | None = 30.0,
 ) -> dict[str, Any]:
     """聚合 8 个全链路运行轨迹维度（兼容已有 telemetry 与新增结构化事件）。"""
     choices = list(choice_events or ())
-    traces = (
-        list(global_events)
-        if global_events is not None
-        else load_global_trace(since_days=since_days)
-    )
+    if global_events is None:
+        snapshot = read_global_trace_snapshot(since_days=since_days)
+        traces = snapshot.events
+        trace_coverage = snapshot.coverage
+    else:
+        traces = list(global_events)
+        trace_coverage = global_coverage or {
+            "source": "provided",
+            "status": "unknown",
+            "included_events": len(traces),
+        }
     sess = list(session_events or ())
 
     # 1) 建议曝光 / 采纳 / 改写 / 忽略
@@ -468,6 +548,7 @@ def build_lifecycle_traces_audit(
         chars_saved_observed += 1
 
     return {
+        "global_trace_coverage": trace_coverage,
         "suggestions": {
             "shown": sug_shown,
             "picked": sug_picked,

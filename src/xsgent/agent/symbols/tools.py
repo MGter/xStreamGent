@@ -7,17 +7,24 @@ read_symbol 返回带行号的源码，并像 read_file 一样记入读写状态
 from __future__ import annotations
 
 import asyncio
+import json
 import os
-from pathlib import Path
+import stat
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, Field
 
 from xsgent.agent.result_tools import spill_output
 from xsgent.agent.symbols.languages import (
+    MAX_PARSE_BYTES,
     SymbolError,
     describe_support,
     language_for,
     parse_file,
+    parse_source,
     supported_extensions,
 )
 from xsgent.agent.symbols.model import (
@@ -38,6 +45,9 @@ from xsgent.agent.tools import (
 MAX_OUTLINE_LINES = 400
 MAX_FIND_FILES = 300
 MAX_FIND_RESULTS = 100
+MAX_FIND_VISITED = 5000
+MAX_FIND_READ_BYTES = 64 * 1024 * 1024
+MAX_FIND_SECONDS = 15.0
 MAX_CANDIDATES = 20
 MAX_OUTLINE_SIGNATURE = 70  # 大纲里签名再截短一些，省 token
 
@@ -68,6 +78,9 @@ class FindSymbolArgs(BaseModel):
 
     name: str = Field(description="符号名（可带限定，规则同 read_symbol）")
     path: str = Field(default=".", description="搜索的目录，相对工作目录；默认整个工作区")
+    cursor: str | None = Field(
+        default=None, description="部分结果的 next_cursor 原样传入，继续相同 name/path 的搜索"
+    )
 
 
 def _shown(path: Path, context: ToolContext) -> str:
@@ -158,27 +171,59 @@ async def _read_symbol(args: ReadSymbolArgs, context: ToolContext) -> str:
     return f"{shown}:{_range(symbol)} {symbol.label()}\n{body}"
 
 
-def _candidate_files(base: Path, context: ToolContext, needle: str) -> list[Path]:
-    """列出可能定义该符号的文件：后缀可解析，且文件内容包含名字的最后一段。"""
-    extensions = set(supported_extensions(available_only=True))
-    from xsgent.agent.search_tools import SKIP_DIRS  # 复用搜索工具的跳过目录
+def _walk_find_entries(
+    base: Path,
+    after: tuple[str, ...],
+    skip: Callable[[Path], None],
+) -> Iterator[tuple[tuple[str, ...], Path, bool]]:
+    """按路径分量排序遍历；续页直接略过之前子树，而不是重新读文件。"""
+    from xsgent.agent.search_tools import SKIP_DIRS
 
-    files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
-        for name in sorted(filenames):
-            file = Path(dirpath) / name
-            if file.suffix.lower() not in extensions:
-                continue
-            try:
-                if needle.encode() not in file.read_bytes():
-                    continue
-            except OSError:
-                continue
-            files.append(file)
-            if len(files) >= MAX_FIND_FILES:
-                return files
-    return files
+    def entries(directory: Path) -> Iterator[os.DirEntry[str]]:
+        try:
+            with os.scandir(directory) as it:
+                return iter(sorted(it, key=lambda entry: entry.name))
+        except OSError:
+            skip(directory)
+            return iter(())
+
+    stack: list[tuple[tuple[str, ...], Iterator[os.DirEntry[str]]]] = [((), entries(base))]
+    while stack:
+        prefix, iterator = stack[-1]
+        entry = next(iterator, None)
+        if entry is None:
+            stack.pop()
+            continue
+        parts = (*prefix, entry.name)
+        path = Path(entry.path)
+        try:
+            linked = entry.is_symlink() or path.is_junction()
+            directory = not linked and entry.is_dir(follow_symlinks=False)
+        except OSError:
+            skip(path)
+            continue
+        descend = directory and entry.name not in SKIP_DIRS and not entry.name.startswith(".")
+        if parts <= after:
+            # 只有游标祖先所在子树中还可能包含游标之后的成员。
+            if descend and after[: len(parts)] == parts:
+                stack.append((parts, entries(path)))
+            continue
+        yield parts, path, linked
+        if descend:
+            stack.append((parts, entries(path)))
+
+
+def _find_cursor(raw: str | None) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    cursor = PurePosixPath(raw)
+    if (
+        cursor.is_absolute()
+        or not cursor.parts
+        or any(part in (".", "..") for part in cursor.parts)
+    ):
+        raise ToolError("无效的 find_symbol cursor，请原样使用 next_cursor")
+    return cursor.parts
 
 
 def _needle(name: str) -> str:
@@ -187,34 +232,128 @@ def _needle(name: str) -> str:
     return last.lstrip("#.@").strip() or name
 
 
-def _find(args: FindSymbolArgs, base: Path, context: ToolContext) -> str:
-    needle = _needle(args.name)
+def _find(
+    args: FindSymbolArgs, base: Path, context: ToolContext, stop: threading.Event | None = None
+) -> str:
+    needle = _needle(args.name).encode()
+    extensions = set(supported_extensions(available_only=True))
     hits: list[tuple[int, str, Symbol]] = []
-    skipped: list[str] = []
-    for file in _candidate_files(base, context, needle):
-        try:
-            result = parse_file(file)
-        except SymbolError:
-            skipped.append(_shown(file, context))
+    skipped = 0
+    skipped_example = ""
+    parsed_with_errors = 0
+    visited = candidates = bytes_read = 0
+    started = time.monotonic()
+    after = _find_cursor(args.cursor)
+    last = after
+    exhausted_reason: str | None = None
+
+    def skip(file: Path) -> None:
+        nonlocal skipped, skipped_example
+        skipped += 1
+        if not skipped_example:
+            skipped_example = _shown(file, context)
+
+    for parts, file, linked in _walk_find_entries(base, after, skip):
+        # 在真正读取下一项以前检查工作单元预算。若达到限制，
+        # 游标停留在最后已处理路径，下一页不会漏掉当前路径。
+        if stop is not None and stop.is_set():
+            exhausted_reason = "取消"
+            break
+        if visited >= MAX_FIND_VISITED:
+            exhausted_reason = "访问项数"
+            break
+        if candidates >= MAX_FIND_FILES:
+            exhausted_reason = "候选文件数"
+            break
+        if time.monotonic() - started >= MAX_FIND_SECONDS:
+            exhausted_reason = "处理时间"
+            break
+        visited += 1
+        previous = last
+        last = parts
+        if file.suffix.lower() not in extensions:
             continue
+        if linked:
+            skip(file)
+            continue
+        try:
+            info = file.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if info.st_size > MAX_PARSE_BYTES:
+                skip(file)
+                continue
+            remaining = MAX_FIND_READ_BYTES - bytes_read
+            if info.st_size > remaining:
+                # 文件预算小于一个文件且本页未读任何内容时明确跳过，
+                # 避免反复返回相同游标造成无限重试。
+                if bytes_read == 0:
+                    skip(file)
+                    continue
+                exhausted_reason = "读取字节数"
+                # 当前文件未读取，不能将其标记为已扫描。
+                last = previous
+                break
+            # 单次受限读取后直接解析相同字节，避免候选粗筛与解析
+            # 各读一次文件，也避免文件在两次读取之间变化。
+            with file.open("rb") as handle:
+                data = handle.read(min(MAX_PARSE_BYTES, remaining) + 1)
+            bytes_read += len(data)
+            if len(data) > MAX_PARSE_BYTES or bytes_read > MAX_FIND_READ_BYTES:
+                skip(file)
+                continue
+        except OSError:
+            skip(file)
+            continue
+        if needle not in data:
+            continue
+        candidates += 1
+        language = language_for(file)
+        if language is None:
+            continue
+        try:
+            result = parse_source(language, data)
+        except SymbolError:
+            skip(file)
+            continue
+        if result.has_errors:
+            parsed_with_errors += 1
         for symbol, _depth in result.walk():
             tier = match_tier(symbol, args.name)
             if tier is not None:
                 hits.append((tier, _shown(file, context), symbol))
     lines: list[str] = []
+    partial = bool(exhausted_reason or skipped or parsed_with_errors or args.cursor)
     if hits:
-        # 搜索要全：所有匹配都列出，按匹配程度 → 定义优先于声明 → 路径 → 行号排序
+        # 本页所有匹配按匹配程度 → 定义优先于声明 → 路径 → 行号排序。
         hits.sort(
             key=lambda item: (item[0], item[2].decl, item[2].secondary, item[1], item[2].start)
         )
         chosen = [(shown, s) for _, shown, s in hits]
         lines = [f"{shown}:{_range(s)}  {s.label()}" for shown, s in chosen[:MAX_FIND_RESULTS]]
         if len(chosen) > MAX_FIND_RESULTS:
-            lines.append(f"...[共 {len(chosen)} 处，只显示前 {MAX_FIND_RESULTS} 处]")
+            lines.append(f"...[本页共 {len(chosen)} 处，只显示前 {MAX_FIND_RESULTS} 处]")
+            partial = True
+    elif partial:
+        lines = [f"本页已扫描范围内未找到符号 {args.name!r}；不能据此断言整个工作区没有定义。"]
     else:
         lines = [f"没有找到符号 {args.name!r} 的定义（{describe_support()}）。"]
     if skipped:
-        lines.append(f"（{len(skipped)} 个文件无法解析，已跳过，例如 {skipped[0]}）")
+        lines.append(f"（{skipped} 个文件或目录无法完整扫描，已跳过，例如 {skipped_example}）")
+    if parsed_with_errors:
+        lines.append(f"（{parsed_with_errors} 个文件有语法错误，结果可能不完整）")
+    if partial:
+        lines.append(
+            f"部分结果：访问 {visited} 项、解析 {candidates} 个候选、读取 {bytes_read} 字节。"
+        )
+    if exhausted_reason:
+        lines.append(f"达到{exhausted_reason}预算。")
+        if last and last != after:
+            cursor = PurePosixPath(*last).as_posix()
+            lines.append(
+                f"next_cursor={json.dumps(cursor, ensure_ascii=False)}；"
+                "传回相同 name/path 继续扫描（工作区发生变化时建议从头搜索）。"
+            )
     return "\n".join(lines)
 
 
@@ -226,7 +365,24 @@ async def _find_symbol(args: FindSymbolArgs, context: ToolContext) -> str:
         if context.telemetry is not None:
             context.telemetry.add_target_path(_shown(base, context))
         base = base.parent
-    return spill_output(await asyncio.to_thread(_find, args, base, context), context)
+    stop = threading.Event()
+    worker = asyncio.create_task(asyncio.to_thread(_find, args, base, context, stop))
+    try:
+        return spill_output(await asyncio.shield(worker), context)
+    except asyncio.CancelledError:
+        stop.set()
+        # 普通线程 cancellation 只取消等待者；明确请求停止并等待
+        # 当前只读工作单元结束，防止已取消的扫描继续消费资源。
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if worker.done() and not worker.cancelled():
+            worker.exception()
+        raise
 
 
 def register_symbol_tools(registry: ToolRegistry) -> None:
@@ -267,6 +423,7 @@ def register_symbol_tools(registry: ToolRegistry) -> None:
             description=(
                 "在工作区里按名字查找符号的定义位置（不会匹配注释和字符串），"
                 "返回 '路径:行号范围 种类 全名签名'，定义排在声明前面。"
+                "部分结果带 next_cursor，可续查。"
                 f"不知道函数/类在哪个文件时用它。{support}。只读，不需要审批。"
             ),
             args_model=FindSymbolArgs,

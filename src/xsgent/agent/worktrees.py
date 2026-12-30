@@ -56,6 +56,7 @@ from xsgent.agent.storage.writer_lease import (
 from xsgent.agent.telemetry import detect_masked_verify_failure
 from xsgent.agent.toolchain.baseline import compute_snapshot
 from xsgent.agent.toolchain.runner import ExecSpec, RawExecution, SandboxedRunner
+from xsgent.agent.toolchain.worker import await_settled_worker, run_thread_settled
 from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry
 from xsgent.agent.verification.models import VerificationStatus
 from xsgent.agent.verification.protocol import new_report_id
@@ -2014,9 +2015,9 @@ async def apply_worktree_with_policy(
             cancelled = True
             if pending is not None:
                 pending.cancel()
-        # 后台 Git 不会被取消，等状态结算、锁释放后才结束调用。
+        # 后台 Git 不会被取消，重复取消也须等状态结算、锁释放。
         with contextlib.suppress(Exception):
-            await asyncio.shield(worker)
+            await await_settled_worker(worker)
         raise
 
 
@@ -2077,7 +2078,7 @@ def register_worktree_tools(registry: ToolRegistry, *, include_mutating: bool = 
         if context.effective_policy.mode is SandboxMode.READ_ONLY:
             raise ToolError("只读模式不能删除 worktree")
         try:
-            data = await asyncio.to_thread(
+            data = await run_thread_settled(
                 store.rm,
                 args.worktree_id,
                 force=args.force,

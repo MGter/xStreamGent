@@ -21,7 +21,7 @@ import re
 import shutil
 from collections.abc import Generator, Iterator
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, BinaryIO, Protocol
 
 from xsgent.agent.storage import codec as codec_mod
 from xsgent.agent.storage.config import load_storage_settings
@@ -31,6 +31,7 @@ from xsgent.agent.storage.manifest import (
     LogManifest,
     SegmentEntry,
     archive_dir,
+    fsync_directory,
     load_manifest,
     manifest_path,
     now_iso,
@@ -50,6 +51,10 @@ from xsgent.agent.storage.types import (
 
 # 会话 id 只允许字母、数字、下划线和连字符，防止被当作路径拼进文件路径
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+# Segments preserve complete JSONL records. Ordinary input is capped at 8 MiB
+# per segment; a single oversized complete record is kept intact in one segment.
+SEAL_SEGMENT_TARGET_BYTES = 8 * 1024 * 1024
+SEAL_SCAN_CHUNK_BYTES = 1024 * 1024
 
 
 class SessionLog(Protocol):
@@ -178,10 +183,103 @@ class LocalSessionLog:
         # A zero-content marker is permanent; even a dangling symlink fails closed.
         return os.path.lexists(self._deleted_path(session_id))
 
+    @contextlib.contextmanager
+    def _decompress_read_guard(self, session_id: str) -> Iterator[None]:
+        # Only authority-changing maintenance takes this lock exclusively.
+        # Long history readers do not block ordinary appenders (especially on Windows).
+        with hold_io_lock(
+            self._decompress_lock_path(session_id), exclusive=False, blocking=True
+        ) as locked:
+            if not locked:
+                raise StorageError("无法获取会话解封存读锁")
+            yield
+
+    def _decompress_lock_path(self, session_id: str) -> Path:
+        return self.directory / f"{session_id}.decompress.lock"
+
+    def _seal_trim_path(self, session_id: str) -> Path:
+        return self.directory / f"{session_id}.seal-trim"
+
+    def _decompress_paths(self, session_id: str) -> tuple[Path, Path]:
+        return (
+            self.directory / f"{session_id}.decompress.json",
+            self.directory / f"{session_id}.decompress-stage",
+        )
+
+    def _decompress_state(self, session_id: str) -> str:
+        """The durable intent precedes the atomic stage→active rename.
+
+        A remaining stage is uncommitted. After the rename, the active file is
+        authoritative even if archive cleanup fails or is only partially done.
+        Verify the staged file identity rather than treating an arbitrary absent
+        stage as proof of a successful commit.
+        """
+        journal, stage = self._decompress_paths(session_id)
+        try:
+            record = json.loads(journal.read_bytes())
+        except FileNotFoundError:
+            return "none"
+        except (OSError, ValueError) as exc:
+            raise StorageError("无法读取会话解封存事务") from exc
+        if (
+            not isinstance(record, dict)
+            or record.get("v") != 1
+            or any(type(record.get(key)) is not int for key in ("device", "inode", "size"))
+        ):
+            raise StorageError("会话解封存事务损坏")
+        try:
+            st = stage.stat()
+            state = "prepared"
+        except FileNotFoundError:
+            try:
+                st = self.active_path(session_id).stat()
+            except OSError as exc:
+                raise StorageError("解封存后缺少权威明文文件") from exc
+            state = "committed"
+        except OSError as exc:
+            raise StorageError("无法核查解封存候选文件") from exc
+        if (
+            st.st_dev != record["device"]
+            or st.st_ino != record["inode"]
+            or st.st_size < record["size"]
+            or (state == "prepared" and st.st_size != record["size"])
+        ):
+            raise StorageError("解封存事务文件身份或大小不一致")
+        return state
+
     def _manifest(self, session_id: str) -> LogManifest | None:
-        if self.is_deleted(session_id):
+        if self.is_deleted(session_id) or self._decompress_state(session_id) == "committed":
             return None
         return load_manifest(self.directory, session_id)
+
+    def _finish_decompress(self, session_id: str) -> None:
+        """Retry cleanup after the plaintext commit, or abandon an uncommitted stage.
+
+        Caller owns the exclusive log lock. Never remove the transaction marker
+        while an old archive could still be interpreted as authoritative.
+        """
+        journal, stage = self._decompress_paths(session_id)
+        state = self._decompress_state(session_id)
+        if state == "committed":
+            archive = self._archive_dir(session_id)
+            try:
+                if os.path.lexists(archive):
+                    shutil.rmtree(archive)
+                if os.path.lexists(archive):
+                    raise OSError("archive remains")
+                fsync_directory(archive.parent)
+            except OSError as exc:
+                raise StorageError("明文已提交，但旧封存清理失败；请重试解封存") from exc
+        if state != "none":
+            try:
+                journal.unlink(missing_ok=True)
+                fsync_directory(journal.parent)
+            except OSError as exc:
+                raise StorageError("无法清理解封存事务；请重试") from exc
+        try:
+            stage.unlink(missing_ok=True)
+        except OSError as exc:
+            raise StorageError("无法清理解封存候选文件；请重试") from exc
 
     def _manifest_stat(self, session_id: str) -> tuple[int, int, int]:
         try:
@@ -354,6 +452,8 @@ class LocalSessionLog:
         arch = self._archive_dir(session_id)
         if arch.is_dir():
             shutil.rmtree(arch, ignore_errors=True)
+        for path in (*self._decompress_paths(session_id), self._seal_trim_path(session_id)):
+            path.unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             self._io_lock_path(session_id).unlink(missing_ok=True)
 
@@ -392,10 +492,16 @@ class LocalSessionLog:
             active.unlink(missing_ok=True)
             if archive.is_dir():
                 shutil.rmtree(archive)
+            for path in (*self._decompress_paths(session_id), self._seal_trim_path(session_id)):
+                path.unlink(missing_ok=True)
 
     # ---- 逻辑流读取 -----------------------------------------------------------
 
     def logical_size(self, session_id: str) -> int:
+        with self._decompress_read_guard(session_id):
+            return self._logical_size(session_id)
+
+    def _logical_size(self, session_id: str) -> int:
         if self.is_deleted(session_id):
             return 0
         manifest = self._manifest(session_id)
@@ -490,23 +596,31 @@ class LocalSessionLog:
 
     def read_from(self, session_id: str, offset: int) -> tuple[bytes, int]:
         """从逻辑偏移读到最后一个完整行的原始字节；返回 (字节块, 读到的字节位置)。"""
-        size = self.logical_size(session_id)
-        data = self._read_logical_range(session_id, offset, size)
-        cut = data.rfind(b"\n") + 1
-        return data[:cut], offset + cut
+        with self._decompress_read_guard(session_id):
+            size = self._logical_size(session_id)
+            data = self._read_logical_range(session_id, offset, size)
+            cut = data.rfind(b"\n") + 1
+            return data[:cut], offset + cut
 
     def read_all(self, session_id: str) -> tuple[bytes, int]:
         return self.read_from(session_id, 0)
 
     def read_range(self, session_id: str, start: int, end: int) -> bytes:
-        return self._read_logical_range(session_id, start, end)
+        with self._decompress_read_guard(session_id):
+            return self._read_logical_range(session_id, start, end)
 
     def read_incremental(
         self, session_id: str, offset: int, tail_sig: bytes
     ) -> IncrementalRead | None:
+        with self._decompress_read_guard(session_id):
+            return self._read_incremental(session_id, offset, tail_sig)
+
+    def _read_incremental(
+        self, session_id: str, offset: int, tail_sig: bytes
+    ) -> IncrementalRead | None:
         if offset <= 0:
             return None
-        size = self.logical_size(session_id)
+        size = self._logical_size(session_id)
         if size < offset:
             return None
         if tail_sig:
@@ -541,6 +655,10 @@ class LocalSessionLog:
 
     def iter_lines_from(self, session_id: str, offset: int) -> Iterator[bytes]:
         """从逻辑偏移起逐行产出完整行；offset 必须落在行边界（摘要 covered_bytes）。"""
+        with self._decompress_read_guard(session_id):
+            yield from self._iter_lines_from(session_id, offset)
+
+    def _iter_lines_from(self, session_id: str, offset: int) -> Iterator[bytes]:
         if self.is_deleted(session_id):
             return
         if offset < 0:
@@ -619,23 +737,46 @@ class LocalSessionLog:
         if not self.exists(session_id):
             return SealResult("empty")
         use_blocking = force if blocking is None else blocking
+        # Match decompression's lock order. In particular, clearing a prepared
+        # journal or committing a new archive must not race an active iterator.
+        # Ordinary appenders remain independent while waiting for readers.
         with hold_io_lock(
-            self._io_lock_path(session_id), exclusive=True, blocking=use_blocking
-        ) as locked:
-            if not locked:
+            self._decompress_lock_path(session_id), exclusive=True, blocking=use_blocking
+        ) as readers_locked:
+            if not readers_locked:
                 return SealResult("busy")
-            if self.is_deleted(session_id):
-                return SealResult("empty")
-            return self._seal_locked(session_id, effective, force=force, summaries=summaries)
+            with hold_io_lock(
+                self._io_lock_path(session_id), exclusive=True, blocking=use_blocking
+            ) as locked:
+                if not locked:
+                    return SealResult("busy")
+                if self.is_deleted(session_id):
+                    return SealResult("empty")
+                self._finish_decompress(session_id)
+                return self._seal_locked(session_id, effective, force=force, summaries=summaries)
+
+    @staticmethod
+    def _last_line_end(source: BinaryIO, start: int, end: int) -> int:
+        """Find the last complete-line boundary without loading the entire tail."""
+        while end > start:
+            lo = max(start, end - SEAL_SCAN_CHUNK_BYTES)
+            source.seek(lo)
+            chunk = source.read(end - lo)
+            index = chunk.rfind(b"\n")
+            if index >= 0:
+                return lo + index + 1
+            end = lo
+        return start
 
     def _apply_summaries(
         self,
         manifest: LogManifest,
         updates: dict[str, dict[str, Any]],
         old_sealed: int,
-        prefix: bytes,
+        source: BinaryIO,
+        skip: int,
     ) -> None:
-        """把调用方提供的摘要快照写入清单，并把覆盖偏移对齐到行边界。"""
+        """Align summary coverage against the source without a whole-prefix allocation."""
         new_sealed = manifest.sealed_bytes
         for key, item in updates.items():
             if not isinstance(key, str) or not isinstance(item, dict):
@@ -649,69 +790,22 @@ class LocalSessionLog:
                 continue
             if not isinstance(data, dict):
                 continue
-            if covered < 0:
-                covered = 0
-            if covered > new_sealed:
-                covered = new_sealed
+            covered = max(0, min(new_sealed, covered))
             if old_sealed < covered < new_sealed:
-                delta = covered - old_sealed
-                if prefix and delta < len(prefix) and prefix[delta - 1] != 0x0A:
-                    cut = prefix.rfind(b"\n", 0, delta) + 1
-                    covered = old_sealed + cut
+                covered = (
+                    old_sealed
+                    + self._last_line_end(source, skip, skip + covered - old_sealed)
+                    - skip
+                )
             manifest.put_summary(key, version, covered, data)
 
-    def _seal_locked(
-        self,
-        session_id: str,
-        codec: str,
-        *,
-        force: bool,
-        summaries: dict[str, dict[str, Any]] | None = None,
-    ) -> SealResult:
-        manifest = self._manifest(session_id) or LogManifest(session_id=session_id)
-        active_path = self.active_path(session_id)
-        try:
-            active_raw = active_path.read_bytes()
-        except FileNotFoundError:
-            active_raw = b""
-        except OSError as exc:
-            raise StorageError(f"无法读取活跃会话文件 {active_path}：{exc}") from exc
-
-        old_sealed = manifest.sealed_bytes
-        prefix_len = self._pending_prefix_len(manifest)
-        skip = 0
-        if prefix_len > 0:
-            n = min(PENDING_HEAD_BYTES, prefix_len)
-            digest = hashlib.sha256(active_raw[:n]).hexdigest() if len(active_raw) >= n else ""
-            skip = prefix_len if digest and digest == manifest.pending_head_sha256 else 0
-        effective_base = old_sealed
-        if manifest.has_pending_trim and skip > 0:
-            effective_base = manifest.active_base
-        unsealed = active_raw[skip:] if skip else active_raw
-        cut = unsealed.rfind(b"\n") + 1
-        prefix = unsealed[:cut]
-        remain = unsealed[cut:]
-
-        meets_threshold = force or len(prefix) >= self.seal_bytes
-        if not meets_threshold:
-            if manifest.has_pending_trim:
-                self._finalize_active(session_id, manifest, unsealed)
-                return SealResult("trimmed", active_bytes=len(unsealed))
-            return SealResult("skipped", active_bytes=len(unsealed))
-        if not prefix:
-            if manifest.has_pending_trim:
-                self._finalize_active(session_id, manifest, unsealed)
-                return SealResult("trimmed", active_bytes=len(unsealed))
-            return SealResult("empty", active_bytes=len(unsealed))
-
+    def _write_seal_segment(
+        self, manifest: LogManifest, archive: Path, codec: str, prefix: bytes, created_at: str
+    ) -> str:
         compressed = codec_mod.compress_bytes(prefix, codec)
-        arch = self._archive_dir(session_id)
-        arch.mkdir(parents=True, exist_ok=True)
         seq = len(manifest.segments) + 1
         seg_name = f"seg-{seq:06d}{codec_mod.segment_suffix(codec)}"
-        created_at = now_iso()
-        write_file_durable(arch / seg_name, compressed)
-
+        write_file_durable(archive / seg_name, compressed)
         manifest.segments.append(
             SegmentEntry(
                 file=seg_name,
@@ -723,24 +817,104 @@ class LocalSessionLog:
                 created_at=created_at,
             )
         )
-        manifest.sealed_bytes = old_sealed + len(prefix)
-        manifest.active_base = effective_base
-        pending_len = manifest.sealed_bytes - manifest.active_base
-        head_n = min(PENDING_HEAD_BYTES, pending_len)
-        manifest.pending_head_sha256 = hashlib.sha256(active_raw[:head_n]).hexdigest()
-        if summaries:
-            self._apply_summaries(manifest, summaries, old_sealed, prefix)
-        manifest.updated_at = created_at
-        save_manifest(self.directory, session_id, manifest)
+        manifest.sealed_bytes += len(prefix)
+        return seg_name
 
-        # 原子截掉活跃文件里的已封存前缀；崩溃在两步之间时由 pending 签名兜底
-        self._finalize_active(session_id, manifest, remain)
-        return SealResult(
-            status="sealed",
-            sealed_bytes=len(prefix),
-            active_bytes=len(remain),
-            segment=seg_name,
-        )
+    def _seal_locked(
+        self,
+        session_id: str,
+        codec: str,
+        *,
+        force: bool,
+        summaries: dict[str, dict[str, Any]] | None = None,
+    ) -> SealResult:
+        manifest = self._manifest(session_id) or LogManifest(session_id=session_id)
+        active_path = self.active_path(session_id)
+        # Cleanup abandoned, uncommitted segment files from a prior failed batch.
+        # Only generated names not referenced by the durable manifest are eligible.
+        archive = self._archive_dir(session_id)
+        referenced = {seg.file for seg in manifest.segments}
+        if archive.is_dir():
+            for orphan in archive.glob("seg-*"):
+                if orphan.name not in referenced and re.fullmatch(
+                    r"seg-[0-9]{6,}\.jsonl(?:\.(?:gz|zst))?", orphan.name
+                ):
+                    orphan.unlink(missing_ok=True)
+        self._seal_trim_path(session_id).unlink(missing_ok=True)
+        old_sealed = manifest.sealed_bytes
+        try:
+            source = active_path.open("rb")
+        except FileNotFoundError:
+            if manifest.has_pending_trim:
+                self._finalize_active(session_id, manifest, 0)
+                return SealResult("trimmed")
+            return SealResult("empty" if force else "skipped")
+        except OSError as exc:
+            raise StorageError(f"无法读取活跃会话文件 {active_path}：{exc}") from exc
+        # Keep the source handle open only until before active replacement (Windows).
+        with source:
+            size = os.fstat(source.fileno()).st_size
+            head = source.read(PENDING_HEAD_BYTES)
+            skip = self._pending_skip_from_bytes(manifest, head)
+            cut = self._last_line_end(source, skip, size)
+            prefix_size = cut - skip
+            if not prefix_size or (not force and prefix_size < self.seal_bytes):
+                trim_pending = manifest.has_pending_trim
+                result = SealResult(
+                    "trimmed" if trim_pending else ("empty" if force else "skipped"),
+                    active_bytes=size - skip,
+                )
+                trim_offset = skip
+            else:
+                arch = self._archive_dir(session_id)
+                arch.mkdir(parents=True, exist_ok=True)
+                created_at = now_iso()
+                source.seek(skip)
+                remaining = prefix_size
+                chunk = bytearray()
+                first_segment: str | None = None
+
+                def flush(prefix: bytes) -> None:
+                    nonlocal first_segment
+                    name = self._write_seal_segment(manifest, arch, codec, prefix, created_at)
+                    if first_segment is None:
+                        first_segment = name
+
+                while remaining:
+                    line = source.readline(remaining)
+                    if not line or not line.endswith(b"\n"):
+                        raise StorageError("封存前缀发生变化或缺少完整行")
+                    remaining -= len(line)
+                    if chunk and len(chunk) + len(line) > SEAL_SEGMENT_TARGET_BYTES:
+                        flush(bytes(chunk))
+                        chunk.clear()
+                    if len(line) > SEAL_SEGMENT_TARGET_BYTES:
+                        flush(line)
+                    else:
+                        chunk.extend(line)
+                if chunk:
+                    flush(bytes(chunk))
+                manifest.active_base = manifest.active_base if skip else old_sealed
+                pending_len = manifest.sealed_bytes - manifest.active_base
+                head_n = min(PENDING_HEAD_BYTES, pending_len)
+                manifest.pending_head_sha256 = hashlib.sha256(head[:head_n]).hexdigest()
+                if summaries:
+                    self._apply_summaries(manifest, summaries, old_sealed, source, skip)
+                manifest.updated_at = created_at
+                # Commit all new segments at once. Until then the original active
+                # bytes remain authoritative, and a retry reuses the segment names.
+                save_manifest(self.directory, session_id, manifest)
+                trim_pending = True
+                trim_offset = cut
+                result = SealResult(
+                    status="sealed",
+                    sealed_bytes=prefix_size,
+                    active_bytes=size - cut,
+                    segment=first_segment,
+                )
+        if trim_pending:
+            self._finalize_active(session_id, manifest, trim_offset)
+        return result
 
     def seal_if_massive(
         self, session_id: str, *, summaries: dict[str, dict[str, Any]] | None = None
@@ -756,25 +930,96 @@ class LocalSessionLog:
 
     def decompress(self, session_id: str) -> int:
         """把整个会话日志回写为单一明文 ``<id>.jsonl`` 并删除封存段（回退旧版用）。"""
-        with hold_io_lock(self._io_lock_path(session_id), exclusive=True, blocking=True) as locked:
-            if not locked or self.is_deleted(session_id):
+        # Acquire reader exclusion before writer exclusion: existing iterators
+        # can complete while ordinary appenders are still able to run.
+        with (
+            hold_io_lock(
+                self._decompress_lock_path(session_id), exclusive=True, blocking=True
+            ) as readers_locked,
+            hold_io_lock(self._io_lock_path(session_id), exclusive=True, blocking=True) as locked,
+        ):
+            if not readers_locked or not locked or self.is_deleted(session_id):
                 raise StorageError("会话已删除或无法获取日志写锁")
+            self._finish_decompress(session_id)
+            self._seal_trim_path(session_id).unlink(missing_ok=True)
             manifest = self._manifest(session_id)
+            active = self.active_path(session_id)
             if manifest is None:
                 try:
-                    return self.active_path(session_id).stat().st_size
-                except OSError:
+                    return active.stat().st_size
+                except FileNotFoundError:
                     return 0
-            chunk, _ = self.read_from(session_id, 0)
-            write_file_durable(self.active_path(session_id), chunk)
+                except OSError as exc:
+                    raise StorageError("无法检查权威明文文件") from exc
+            journal, stage = self._decompress_paths(session_id)
             arch = self._archive_dir(session_id)
-            if arch.is_dir():
-                shutil.rmtree(arch, ignore_errors=True)
-            return len(chunk)
+            try:
+                # Write raw logical bytes one segment at a time (including any
+                # unfinished active tail). Avoid a full history join in memory.
+                fd = os.open(
+                    stage,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                    0o600,
+                )
+                with os.fdopen(fd, "wb") as output:
+                    for seg in manifest.segments:
+                        output.write(self._segment_plain(session_id, arch, seg))
+                    try:
+                        source = active.open("rb")
+                    except FileNotFoundError:
+                        source = None
+                    if source is not None:
+                        with source:
+                            head = source.read(PENDING_HEAD_BYTES)
+                            source.seek(self._pending_skip_from_bytes(manifest, head))
+                            shutil.copyfileobj(source, output, length=1024 * 1024)
+                    output.flush()
+                    os.fsync(output.fileno())
+                # Use path stat on both sides of the rename: Windows fstat may
+                # report a different or zero file index from path stat.
+                st = stage.stat()
+                write_file_durable(
+                    journal,
+                    json.dumps(
+                        {"v": 1, "device": st.st_dev, "inode": st.st_ino, "size": st.st_size}
+                    ).encode(),
+                )
+                # Commit point: the atomic rename consumes the candidate inode.
+                # If interrupted before it, restart still reads the old archive.
+                # If interrupted after it, restart reads only the new plaintext.
+                os.replace(stage, active)
+                fsync_directory(active.parent)
+                self._finish_decompress(session_id)
+                return st.st_size
+            except OSError as exc:
+                raise StorageError(f"解封存处理失败：{exc}") from exc
 
-    def _finalize_active(self, session_id: str, manifest: LogManifest, content: bytes) -> None:
-        """把活跃文件替换为未封存内容，并把清单归一化为无待截前缀。"""
-        write_file_durable(self.active_path(session_id), content)
+    def _finalize_active(self, session_id: str, manifest: LogManifest, offset: int) -> None:
+        """Atomically copy the unsealed tail in bounded chunks, then normalize the manifest."""
+        active = self.active_path(session_id)
+        temporary = self._seal_trim_path(session_id)
+        temporary.unlink(missing_ok=True)
+        fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
+        try:
+            with os.fdopen(fd, "wb") as output:
+                try:
+                    source = active.open("rb")
+                except FileNotFoundError:
+                    source = None
+                if source is not None:
+                    with source:
+                        source.seek(offset)
+                        shutil.copyfileobj(source, output, length=SEAL_SCAN_CHUNK_BYTES)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, active)
+            fsync_directory(active.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
         manifest.active_base = manifest.sealed_bytes
         manifest.pending_head_sha256 = ""
         manifest.updated_at = now_iso()
@@ -782,6 +1027,10 @@ class LocalSessionLog:
 
     def verify(self, session_id: str) -> list[str]:
         """校验封存段完整性与活跃段可读性，返回问题列表（空列表表示通过）。"""
+        with self._decompress_read_guard(session_id):
+            return self._verify(session_id)
+
+    def _verify(self, session_id: str) -> list[str]:
         problems: list[str] = []
         try:
             manifest = self._manifest(session_id)

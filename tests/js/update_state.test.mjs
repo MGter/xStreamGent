@@ -146,3 +146,15 @@ test("formatInstallModeSummary and formatProxySummary produce readable drawer la
   assert.equal(formatProxySummary("http://127.0.0.1:7890"), "127.0.0.1:7890");
   assert.equal(formatProxySummary("http://[::1]:10808/"), "[::1]:10808");
 });
+
+test("cancel only with supported current operation before switching", () => {
+  const payload = { state: "downloading", stateRevision: 7, operationId: "op", pendingAction: "install", canMutate: true };
+  const init = createInitialUpdateState();
+  assert.equal(deriveUpdateButtons(applyUpdateStatusPayload(init, payload)).canCancel, false);
+  const active = applyUpdateStatusPayload(init, { ...payload, supportsCancelIntent: true });
+  assert.equal(deriveUpdateButtons(active).canCancel, true);
+  assert.equal(deriveUpdateButtons({ ...active, cancelRequested: true }).canCancel, false);
+  assert.equal(deriveUpdateButtons({ ...active, state: "draining" }).canCancel, true);
+  assert.equal(deriveUpdateButtons({ ...active, state: "switching" }).canCancel, false);
+  assert.equal(deriveUpdateButtons({ ...active, operationId: "" }).canCancel, false);
+});

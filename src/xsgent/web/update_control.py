@@ -46,6 +46,7 @@ class UpdateControl:
             return op == "update.status"
         return op in (
             "update.status",
+            "update.cancel",
             "approve",
             "ask.respond",
             "interrupt",
@@ -79,7 +80,12 @@ class UpdateControl:
             and not any(
                 not task.done()
                 and task.get_name().startswith(
-                    ("xsgent-web-schedule-", "xsgent-web-turn-", "xsgent-web-suggest-")
+                    (
+                        "xsgent-web-schedule-",
+                        "xsgent-web-turn-",
+                        "xsgent-web-suggest-",
+                        "xsgent-web-audit-export",
+                    )
                 )
                 for task in self.hub._tasks
             )
@@ -153,7 +159,16 @@ class UpdateAdmission:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         kind = scope["type"]
-        if kind not in ("http", "websocket") or not self.control.enabled:
+        if kind not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        if getattr(self.control.hub, "closing", False):
+            if kind == "http":
+                await JSONResponse({"error": "服务正在停止"}, status_code=503)(scope, receive, send)
+            else:
+                await send({"type": "websocket.close", "code": 1013})
+            return
+        if not self.control.enabled:
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")

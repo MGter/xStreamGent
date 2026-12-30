@@ -151,10 +151,11 @@ def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, *, checkpoint=lambda: None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
         while chunk := fh.read(1024 * 1024):
+            checkpoint()
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -368,6 +369,7 @@ def safe_extract_bundle(
     *,
     max_members: int = MAX_TAR_MEMBERS,
     max_total_bytes: int = MAX_EXTRACT_BYTES,
+    checkpoint=lambda: None,
 ) -> Path:
     """安全解压 release tarball：拦截路径穿越、软硬链接、设备节点、setuid、大小写冲突与超限。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -378,6 +380,7 @@ def safe_extract_bundle(
 
     with tarfile.open(archive_path, "r:gz") as tf:
         for idx, member in enumerate(tf, 1):
+            checkpoint()
             if idx > max_members:
                 raise UpdaterError("归档成员数超过上限", code="unsafe_archive", exit_code=21)
             raw_name = member.name
@@ -446,7 +449,9 @@ def safe_extract_bundle(
                     f"无法读取归档成员：{raw_name}", code="unsafe_archive", exit_code=21
                 )
             with src_fh, target.open("wb") as out_fh:
-                shutil.copyfileobj(src_fh, out_fh)
+                while chunk := src_fh.read(1024 * 1024):
+                    checkpoint()
+                    out_fh.write(chunk)
             safe_mode = 0o755 if (member.mode & 0o111) else 0o644
             os.chmod(target, safe_mode)
 

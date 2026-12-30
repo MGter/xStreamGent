@@ -8,6 +8,7 @@ const src = fs.readFileSync(
   "utf8"
 );
 const {
+  auditCoverageWarning,
   createInflightFetchRegistry,
   createAuditQueryTracker,
   beginAuditQuery,
@@ -187,4 +188,17 @@ test("radar extraction, cohort packing, behMetrics, and fmtBypassList handle zer
 
   // Stable tie-breaker sort on equal counts
   assert.equal(fmtBypassList({ zebra: 2, alpha: 2, top: 5 }), "top 5 次、alpha 2 次、zebra 2 次");
+});
+
+
+test("audit coverage warning distinguishes partial, unknown and complete", () => {
+  assert.equal(auditCoverageWarning({ status: "complete" }), null);
+  assert.equal(auditCoverageWarning(undefined), null);
+  assert.match(auditCoverageWarning({ status: "unknown" }), /覆盖范围未知/);
+  const partial = auditCoverageWarning({ status: "partial", skipped_sessions: 2, omitted_by_limit: 7, sources_changed: 1, incomplete_tail: true });
+  assert.match(partial, /跳过 2 个会话/);
+  assert.match(partial, /数量上限 7 条/);
+  assert.match(partial, /1 个日志在扫描期间变化/);
+  assert.match(partial, /末尾记录尚不完整/);
+  assert.match(partial, /刷新或缩小统计范围/);
 });

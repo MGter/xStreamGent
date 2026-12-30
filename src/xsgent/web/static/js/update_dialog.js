@@ -111,7 +111,9 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
       .join(" · ");
 
     const phaseLabel = formatUpdatePhaseLabel(state.state);
-    const phaseSub = state.maintenanceActive
+    const phaseSub = state.cancelRequested
+      ? "已请求取消，等待安全停止"
+      : state.maintenanceActive
       ? "维护只读模式"
       : state.updateAvailable && state.candidate?.version
         ? `可升至 v${state.candidate.version}`
@@ -759,6 +761,13 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
         h("span", {}, state.loading ? "刷新中…" : "刷新状态"),
       ),
     ];
+    if (deriveUpdateButtons(state).canCancel || state.cancelRequested) {
+      actions.unshift(h("button.upd-btn.is-compact", {
+        type: "button",
+        disabled: !deriveUpdateButtons(state).canCancel,
+        onclick: () => void runCancel(),
+      }, state.cancelRequested ? "取消处理中…" : "取消更新"));
+    }
     if (onClose) {
       actions.push(
         h(
@@ -821,6 +830,21 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
         proxyInput = state.proxyUrl;
         proxyExpanded = true;
       }
+    } catch (err) {
+      state = reduceUpdateAction(state, { type: "error", message: err?.message || String(err) });
+    }
+    render();
+  }
+
+  async function runCancel() {
+    if (!deriveUpdateButtons(state).canCancel) return;
+    const args = { expectedRevision: state.stateRevision, operationId: state.operationId };
+    state = reduceUpdateAction(state, { type: "begin_busy" });
+    render();
+    try {
+      const data = await rpc("update.cancel", args);
+      state = reduceUpdateAction(state, { type: "status", payload: data });
+      toast?.("已提交取消请求，请等待安全停止", "info");
     } catch (err) {
       state = reduceUpdateAction(state, { type: "error", message: err?.message || String(err) });
     }

@@ -219,7 +219,7 @@ def load_manifest(directory: Path, session_id: str) -> LogManifest | None:
     return LogManifest.from_dict(session_id, payload)
 
 
-def _fsync_dir(path: Path) -> None:
+def fsync_directory(path: Path) -> None:
     """尽力 fsync 目录项（Windows 不支持打开目录，忽略失败）。"""
     if os.name == "nt":
         return
@@ -248,7 +248,7 @@ def write_file_durable(path: Path, data: bytes, *, mode: int = 0o600) -> None:
         finally:
             os.close(fd)
         os.replace(tmp_path, path)
-        _fsync_dir(path.parent)
+        fsync_directory(path.parent)
     finally:
         with contextlib.suppress(OSError):
             tmp_path.unlink()

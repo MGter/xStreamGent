@@ -102,10 +102,19 @@ def test_reuse_mode_binds_dedicated_session_and_enqueues_when_busy(
         busy_task: asyncio.Task[None] = asyncio.create_task(asyncio.sleep(10))
         view.task = busy_task
         try:
-            await hub._run_schedule(task.id, manual=True)
+            scheduled = asyncio.create_task(hub._run_schedule(task.id, manual=True))
+            for _ in range(100):
+                if view.queue:
+                    break
+                await asyncio.sleep(0.01)
             assert list(view.queue) == ["生成今日状态"]
             saved_after_3 = sched.load_schedules()[0]
-            assert saved_after_3.last_status == "ok"
+            assert saved_after_3.last_status == "queued"
+            assert not scheduled.done()
+            # Clearing a queued input does not count as a successful turn.
+            hub._clear_queue(view)
+            await asyncio.wait_for(scheduled, 2)
+            assert sched.load_schedules()[0].last_status == "skipped"
         finally:
             busy_task.cancel()
             with pytest.raises(asyncio.CancelledError):

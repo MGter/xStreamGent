@@ -327,9 +327,7 @@ def test_unbiased_pass_at_k_and_pass_pow_k() -> None:
     assert runner.estimate_pass_pow_k(3, 3, 2) == pytest.approx(1.0)
 
 
-def test_budget_stop_and_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_budget_stop_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """--max-tokens 超限提前停止，--resume 跳过已完成样本并补跑剩余。"""
     fake_script = tmp_path / "fake_budget.py"
     fake_script.write_text(
@@ -517,3 +515,91 @@ def test_hardened_cpp_refactor_rejects_tampered_main(tmp_path: Path) -> None:
     res = runner.run_check(task, ws, "")
     assert res.passed is False
     assert "不应被修改" in res.output
+
+
+def test_lro_eval_resume_fences_model_seed_and_unknown_attempt(tmp_path, monkeypatch):
+    report = tmp_path / "eval.json"
+    calls = []
+
+    def fake_task(task, *, attempt, **kwargs):
+        ledger = json.loads(report.read_text())
+        assert ledger["in_flight"] == {"task": task.id, "attempt": attempt, "state": "admitted"}
+        calls.append(attempt)
+        if attempt == 2:
+            raise KeyboardInterrupt
+        return {
+            "task": task.id,
+            "attempt": attempt,
+            "passed": True,
+            "duration_s": 0,
+            "tokens": {"total_tokens": 10},
+            "turns": 1,
+            "tool_calls": 1,
+        }
+
+    monkeypatch.setattr(runner, "run_task", fake_task)
+    args = ["--filter", "c-explain-only", "--repeat", "2", "--model", "synthetic", "--seed", "3"]
+    assert runner.main([*args, "--output", str(report), "--max-tokens", "10"]) == 1
+    assert calls == [1]
+    resume = ["--resume", str(report), "--max-tokens", "100"]
+    assert runner.main(args + resume + ["--model", "other"]) == 2
+    assert runner.main(args + resume + ["--seed", "4"]) == 2
+    assert calls == [1]
+    assert runner.main(args + resume) == 1
+    assert calls == [1, 2]
+    ledger = json.loads(report.read_text())
+    assert ledger["in_flight"]["state"] == "unknown"
+    assert ledger["budget"]["stopped_early"] is True
+    assert runner.main(args + resume) == 2
+    assert calls == [1, 2]
+
+
+def test_lro_eval_fingerprint_covers_checker_files(tmp_path):
+    task_dir = tmp_path / "fixture"
+    task_dir.mkdir()
+    (task_dir / "files").mkdir()
+    (task_dir / "solution").mkdir()
+    (task_dir / "task.toml").write_text('prompt = "x"\ncheck = "python check.py"\n')
+    checker = task_dir / "check.py"
+    checker.write_text("assert True\n")
+    task = runner.load_task(task_dir)
+    before = runner.compute_task_set_hash([task])
+    checker.write_text("assert False\n")
+    assert runner.compute_task_set_hash([task]) != before
+
+
+def test_lro_eval_prepare_error_cleans_workspace(tmp_path, monkeypatch):
+    workspace = tmp_path / "attempt"
+    workspace.mkdir()
+    task = runner.load_task(EVALS_DIR / "tasks" / "c-explain-only")
+    monkeypatch.setattr(runner.tempfile, "mkdtemp", lambda *a, **kw: str(workspace))
+
+    def fail(*args, **kwargs):
+        (workspace / "partial").write_text("interrupted")
+        raise RuntimeError("injected prepare failure")
+
+    monkeypatch.setattr(runner, "prepare_workspace", fail)
+    with pytest.raises(RuntimeError, match="injected prepare failure"):
+        runner.run_task(task, attempt=1, model="synthetic", permission="read-only", keep=False)
+    assert not workspace.exists()
+
+
+def test_lro_eval_timeout_stops_descendant(tmp_path):
+    import os
+    import subprocess
+    import time
+
+    if sys.platform != "linux":
+        pytest.skip("POSIX process group assertion")
+    marker = tmp_path / "unexpected"
+    child = "import time, pathlib; time.sleep(1.5); pathlib.Path('unexpected').touch()"
+    parent = (
+        "import subprocess,sys,time; "
+        f"subprocess.Popen([sys.executable,'-c',{child!r}]); time.sleep(30)"
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        runner.run_eval_process(
+            [sys.executable, "-c", parent], cwd=tmp_path, env=dict(os.environ), timeout=0.25
+        )
+    time.sleep(2)
+    assert not marker.exists()

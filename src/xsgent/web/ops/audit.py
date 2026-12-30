@@ -20,7 +20,7 @@ from xsgent.web.protocol import (
     UsageOverviewRequest,
     wire_args,
 )
-from xsgent.web.read_cache import SingleflightCache, sessions_dir_fingerprint
+from xsgent.web.read_cache import ReadCacheBusy, SingleflightCache, sessions_dir_fingerprint
 
 _log = get_logger(__name__)
 
@@ -94,12 +94,15 @@ async def handle_usage_overview(hub: Any, client: Client, req: UsageOverviewRequ
         result["userName"] = hub.settings.user_name
         return result
 
-    return await cache.get_or_compute(
-        cache_key,
-        fp,
-        _compute_overview,
-        force_refresh=force_refresh,
-    )
+    try:
+        return await cache.get_or_compute(
+            cache_key,
+            fp,
+            _compute_overview,
+            force_refresh=force_refresh,
+        )
+    except ReadCacheBusy as exc:
+        raise HubError(str(exc)) from exc
 
 
 def register(router: OpRouter) -> None:

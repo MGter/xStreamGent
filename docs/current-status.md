@@ -1,10 +1,12 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-30（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.32.0：分阶段导出、后台重连与持久档案，手动三渠道更新中心，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
+> 复核日期：2026-12-30（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.32.1：分阶段导出、后台重连与持久档案，手动三渠道更新中心，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
 
 ## 最新验证基准
 
-v0.32.0：默认取消全局导出额度，逐会话过滤/脱敏暂存、汇总、流式压缩、档案原子保存；浏览器重连、取消清理、重复下载及手动确认删除通过本地合成与 Chromium 验证。已完成档案可跨服务重启恢复；未提交任务需要重新导出，Linux 可识别并回收死租约，Windows/macOS 原生崩溃恢复尚未验证。参见 [长任务可靠性审查](research/audit-cases/1230-long-running-operation-reliability.md)，另有两处实测待修复问题，strict xfail 不计为通过。
+v0.32.1：按 LRO-01–18 补充审查落实 A–D；解封存权威切换及封存分段、工具/更新取消、调度真实结算、IPC 请求回执、评测入场检查点、缓存代际与统计覆盖率、跨线程取消均有合成/目标环境验证记录。未执行 E1 实际付费评测，原生 Windows、macOS、真实远端与新 bootstrap 签名 Release 仍待独立验收。整仓本地 Python 首轮 3402 passed、18 skipped、14 failed；9 项在基线原样复现为环境问题，5 项经定向修订/复验通过；Chromium 24/24、JS 108/108、Pyright 0 errors，未宣称全仓 CI 已绿。详见 [专项实施记录](research/audit-cases/1230-long-running-operation-reliability.md#六v0321-实施记录本地)。
+
+v0.32.0：默认取消全局导出额度，逐会话过滤/脱敏暂存、汇总、流式压缩、档案原子保存；浏览器重连、取消清理、重复下载及手动确认删除通过本地合成与 Chromium 验证。已完成档案可跨服务重启恢复；未提交任务需要重新导出，Linux 可识别并回收死租约，Windows/macOS 原生崩溃恢复尚未验证。参见 [长任务可靠性审查](research/audit-cases/1230-long-running-operation-reliability.md)，首轮两处实测缺陷在 v0.32.1 已修复并转为严格回归。
 
 v0.31.1：联合审计案例 AC-027–045 的已登记待修断言转为普通回归，补充实时 TERM 路径、严格导出、下载并发及统计计量护栏。配置模型与实测主/辅助线路分离；成本身份缺失与会话级观察标签明确区分，未知原因仍保留。仅为本地代码修订，真实模型 E1、各平台原生及正式 Release 仍需独立验收。
 

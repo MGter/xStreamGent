@@ -33,6 +33,7 @@ from xsgent.agent.tools import (
     terminate_process_tree,
 )
 from xsgent.remote.protocol import (
+    CANCELLABLE_METHODS,
     MAX_LINE_BYTES,
     PROTOCOL_POLICY_VERSION,
     PROTOCOL_VERSION,
@@ -131,6 +132,7 @@ class Host:
         return {
             "protocol": PROTOCOL_VERSION,
             "policy_version": PROTOCOL_POLICY_VERSION,
+            "request_cancel": True,
             "root": str(self.root),
             "os": os_key,
             "sep": os.sep,
@@ -358,6 +360,11 @@ class Host:
         return {"ref": checkpoint.ref, "commit": checkpoint.commit}
 
 
+# Bound simultaneous remote work, not total requests; control frames remain
+# admissible even when the work queue is saturated.
+MAX_REMOTE_IN_FLIGHT = 64
+
+
 async def serve(host: Host, reader: asyncio.StreamReader, write: Any) -> None:
     """读请求 → 并发处理 → 写响应；stdin 关闭或收到 shutdown 时结束。
 
@@ -365,6 +372,7 @@ async def serve(host: Host, reader: asyncio.StreamReader, write: Any) -> None:
     """
     lock = asyncio.Lock()
     tasks: set[asyncio.Task[None]] = set()
+    active: dict[int, tuple[str, asyncio.Task[None]]] = {}
 
     async def respond(message: dict[str, Any]) -> None:
         async with lock:
@@ -376,6 +384,19 @@ async def serve(host: Host, reader: asyncio.StreamReader, write: Any) -> None:
         params = request.get("params") or {}
         try:
             result = await host.handle(method, params if isinstance(params, dict) else {})
+        except asyncio.CancelledError:
+            # Do not claim that an external side effect has been undone.
+            with contextlib.suppress(ConnectionError, OSError):
+                await respond(
+                    {
+                        "id": request_id,
+                        "error": {
+                            "type": "Cancelled",
+                            "message": "已请求取消；外部操作结果可能未知",
+                        },
+                    }
+                )
+            raise
         except ToolError as exc:
             await respond({"id": request_id, "error": {"type": "ToolError", "message": str(exc)}})
         except Exception as exc:  # 远端任何异常都回给本地，宿主本身不退出
@@ -402,13 +423,77 @@ async def serve(host: Host, reader: asyncio.StreamReader, write: Any) -> None:
             except ValueError as exc:
                 await respond({"id": None, "error": {"type": "ProtocolError", "message": str(exc)}})
                 continue
+            request_id = request.get("id")
+            method = str(request.get("method", ""))
+            if method == "cancel":
+                params = request.get("params")
+                target = params.get("request_id") if isinstance(params, dict) else None
+                entry = active.get(target) if type(target) is int else None
+                accepted = bool(
+                    entry is not None and entry[0] in CANCELLABLE_METHODS and not entry[1].done()
+                )
+                if accepted and entry is not None:
+                    entry[1].cancel()
+                await respond(
+                    {
+                        "id": request_id,
+                        "result": {
+                            "cancel_requested": accepted,
+                            "outcome": "unknown",
+                        },
+                    }
+                )
+                continue
+            if len(tasks) >= MAX_REMOTE_IN_FLIGHT and method not in {"shutdown", "ping"}:
+                await respond(
+                    {
+                        "id": request_id,
+                        "error": {
+                            "type": "RemoteBusy",
+                            "message": "远端正在处理过多并发任务，请等待结算",
+                        },
+                    }
+                )
+                continue
+            if type(request_id) is int and request_id in active:
+                await respond(
+                    {
+                        "id": request_id,
+                        "error": {
+                            "type": "ProtocolError",
+                            "message": "请求 ID 正在使用",
+                        },
+                    }
+                )
+                continue
             task = asyncio.create_task(run_one(request))
             tasks.add(task)
-            task.add_done_callback(tasks.discard)
+            if type(request_id) is int:
+                active[request_id] = (method, task)
+
+            def settled(done: asyncio.Task[None], rid=request_id) -> None:
+                tasks.discard(done)
+                if type(rid) is int and active.get(rid, ("", None))[1] is done:
+                    active.pop(rid, None)
+                # Retrieve any transport failure rather than leaking an
+                # unobserved task exception after a disconnected peer.
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(settled)
         if tasks:
-            await asyncio.wait(tasks, timeout=5)
+            _, pending = await asyncio.wait(tasks, timeout=5)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=5)
     finally:
         stop_wait.cancel()
+        remaining = list(tasks)
+        for task in remaining:
+            task.cancel()
+        if remaining:
+            await asyncio.wait(remaining, timeout=5)
         from xsgent.agent.background import JOBS
 
         with contextlib.suppress(Exception):

@@ -524,3 +524,296 @@ def test_cli_compact_writes_usage_summary_and_cold_scan_resumes(
     resumed = build_usage_overview(SessionStore(sessions_dir), include_temp=True)["totals"]
     assert resumed["totalTokens"] == expected_tokens + 120
     assert resumed["messages"] == expected_messages + 1
+
+
+@pytest.mark.parametrize(
+    "phase", ["before_intent", "after_intent", "before_commit", "after_commit"]
+)
+def test_decompress_interruption_preserves_log_and_can_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    """Inject stops on both sides of the durable intent and rename commit point."""
+    directory = tmp_path / "sessions"
+    store = SessionStore(directory, compression="gzip", seal_bytes=1024)
+    session = _fill_session(store, tmp_path)
+    assert store.seal_if_needed(session.id, force=True).status == "sealed"
+    session.append_message({"role": "user", "content": "tail after first segment"})
+    assert store.seal_if_needed(session.id, force=True).status == "sealed"
+    session.append_message({"role": "user", "content": "活跃段"})
+    before = store.export_plaintext(session.id)
+    durable = log_mod.write_file_durable
+    replace = log_mod.os.replace
+
+    def interrupted_write(path: Path, data: bytes, **kwargs: Any) -> None:
+        if path.name.endswith(".decompress.json"):
+            if phase == "before_intent":
+                raise RuntimeError("injected interruption")
+            durable(path, data, **kwargs)
+            if phase == "after_intent":
+                raise RuntimeError("injected interruption")
+        else:
+            durable(path, data, **kwargs)
+
+    def interrupted_replace(source: Path, target: Path, **kwargs: Any) -> None:
+        if Path(source).name.endswith(".decompress-stage"):
+            if phase == "before_commit":
+                raise RuntimeError("injected interruption")
+            replace(source, target, **kwargs)
+            if phase == "after_commit":
+                raise RuntimeError("injected interruption")
+        else:
+            replace(source, target, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(log_mod, "write_file_durable", interrupted_write)
+        patch.setattr(log_mod.os, "replace", interrupted_replace)
+        with pytest.raises(RuntimeError, match="injected interruption"):
+            store.decompress_session(session.id)
+
+    fresh = SessionStore(directory, compression="gzip", seal_bytes=1024)
+    assert fresh.export_plaintext(session.id) == before
+    # A restart may append before retry; uncommitted staging must not overwrite it.
+    fresh.load(session.id).append_message({"role": "user", "content": "after restart"})
+    expected = fresh.export_plaintext(session.id)
+    assert expected.startswith(before)
+    assert fresh.decompress_session(session.id) == len(expected.encode())
+    assert fresh.decompress_session(session.id) == len(expected.encode())
+    assert fresh.export_plaintext(session.id) == expected
+    assert fresh.verify_session(session.id) == []
+    assert not (directory / session.id / "archive").exists()
+    assert not list(directory.glob("*.decompress.json"))
+    assert not list(directory.glob("*.decompress-stage"))
+
+
+@pytest.mark.parametrize("failure", ["occupied", "partially_removed", "no_op"])
+def test_decompress_cleanup_failure_is_not_success_and_never_duplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    directory = tmp_path / "sessions"
+    store = SessionStore(directory, compression="gzip", seal_bytes=1024)
+    session = _fill_session(store, tmp_path)
+    assert store.seal_if_needed(session.id, force=True).status == "sealed"
+    expected = store.export_plaintext(session.id)
+    archive = directory / session.id / "archive"
+
+    def blocked_cleanup(path: Path, **kwargs: Any) -> None:
+        assert Path(path) == archive
+        if failure == "partially_removed":
+            first = next(archive.glob("seg-*"), None)
+            if first is not None:
+                first.unlink()
+        if failure != "no_op":
+            raise PermissionError("synthetic occupied file")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(log_mod.shutil, "rmtree", blocked_cleanup)
+        with pytest.raises(SessionError, match="旧封存清理失败"):
+            store.decompress_session(session.id)
+        fresh = SessionStore(directory, compression="gzip", seal_bytes=1024)
+        assert fresh.export_plaintext(session.id) == expected
+        # Resealing must not reuse old archive while cleanup is blocked.
+        with pytest.raises(SessionError, match="旧封存清理失败"):
+            fresh.seal_if_needed(session.id, force=True)
+    assert fresh.decompress_session(session.id) == len(expected.encode())
+    assert fresh.export_plaintext(session.id) == expected
+    assert not archive.exists()
+    assert not list(directory.glob("*.decompress.json"))
+    assert not list(directory.glob("*.decompress-stage"))
+    assert fresh.seal_if_needed(session.id, force=True).status == "sealed"
+    assert fresh.export_plaintext(session.id) == expected
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_decompress_reader_never_observes_mixed_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    directory = tmp_path / "sessions"
+    store = SessionStore(directory, compression="gzip", seal_bytes=1024)
+    session = _fill_session(store, tmp_path)
+    assert store.seal_if_needed(session.id, force=True).status == "sealed"
+    session.append_message({"role": "user", "content": "active after seal"})
+    before = store.export_plaintext(session.id)
+    reader_started, release_reader, commit_entered = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    reader_result: list[str] = []
+    errors: list[BaseException] = []
+    reader_store = SessionStore(directory)
+    real_read = log_mod.LocalSessionLog._segment_plain
+    real_replace = log_mod.os.replace
+
+    def blocked_read(self, *args, **kwargs):
+        if self is reader_store._log:
+            reader_started.set()
+            if not release_reader.wait(5):
+                raise TimeoutError("test reader barrier")
+        return real_read(self, *args, **kwargs)
+
+    def record_commit(source: Path, target: Path, **kwargs: Any) -> None:
+        if Path(source).name.endswith(".decompress-stage"):
+            commit_entered.set()
+        real_replace(source, target, **kwargs)
+
+    def read() -> None:
+        try:
+            if streaming:
+                reader_result.append(
+                    b"\n".join(reader_store.iter_lines(session.id)).decode("utf-8") + "\n"
+                )
+            else:
+                reader_result.append(reader_store.export_plaintext(session.id))
+        except BaseException as exc:
+            errors.append(exc)
+
+    def decompress() -> None:
+        try:
+            store.decompress_session(session.id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(log_mod.LocalSessionLog, "_segment_plain", blocked_read)
+    monkeypatch.setattr(log_mod.os, "replace", record_commit)
+    worker = threading.Thread(target=read)
+    writer = threading.Thread(target=decompress)
+    worker.start()
+    try:
+        assert reader_started.wait(5)
+        writer.start()
+        assert not commit_entered.wait(0.1)
+    finally:
+        release_reader.set()
+        worker.join(timeout=5)
+        if writer.ident is not None:
+            writer.join(timeout=5)
+    assert not worker.is_alive() and not writer.is_alive()
+    assert errors == []
+    assert reader_result == [before]
+    assert commit_entered.is_set()
+    assert SessionStore(directory).export_plaintext(session.id) == before
+
+
+def test_seal_multiple_bounded_segments_preserves_tail_and_summaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(log_mod, "SEAL_SEGMENT_TARGET_BYTES", 2048)
+    directory = tmp_path / "sessions"
+    store = SessionStore(directory, compression="gzip", seal_bytes=1)
+    session = _fill_session(store, tmp_path, turns=24, size=80)
+    session.append_message({"role": "user", "content": "oversized " + "x" * 5000})
+    plaintext = store.export_plaintext(session.id).encode()
+    tail = b'{"partial":"' + b"p" * 4000
+    active = store.path_for(session.id)
+    with active.open("ab") as handle:
+        handle.write(tail)
+    active_read_bytes = Path.read_bytes
+
+    def prohibit_full_active_read(path: Path) -> bytes:
+        if path == active:
+            raise AssertionError("seal must not read the full active file")
+        return active_read_bytes(path)
+
+    first_line_end = plaintext.index(b"\n") + 1
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", prohibit_full_active_read)
+        result = store.seal_if_needed(
+            session.id,
+            force=True,
+            extra_summaries={
+                "synthetic": {"v": 1, "covered_bytes": first_line_end + 1, "data": {"x": 1}}
+            },
+        )
+    assert result.status == "sealed"
+    assert result.sealed_bytes == len(plaintext)
+    assert result.active_bytes == len(tail)
+    fresh = SessionStore(directory)
+    assert fresh.export_plaintext(session.id).encode() == plaintext
+    assert active.read_bytes() == tail
+    assert fresh.logical_size(session.id) == len(plaintext) + len(tail)
+    manifest = json.loads(manifest_path(directory, session.id).read_bytes())
+    segments = manifest["segments"]
+    assert len(segments) >= 5
+    oversized = [item for item in segments if item["plain_bytes"] > 2048]
+    assert len(oversized) == 1 and oversized[0]["events"] == 1
+    assert manifest["summaries"]["synthetic"]["covered_bytes"] == first_line_end
+    assert manifest["sealed_bytes"] == manifest["active_base"] == len(plaintext)
+
+
+@pytest.mark.parametrize("phase", ["segment_write", "manifest_commit"])
+def test_multi_segment_seal_interruption_retries_without_duplicate_or_orphan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    monkeypatch.setattr(log_mod, "SEAL_SEGMENT_TARGET_BYTES", 2048)
+    directory = tmp_path / "sessions"
+    store = SessionStore(directory, compression="gzip", seal_bytes=1)
+    session = _fill_session(store, tmp_path, turns=16)
+    before = store.export_plaintext(session.id)
+    original_write = log_mod.write_file_durable
+    original_save = log_mod.save_manifest
+
+    def interrupt_segment(path: Path, data: bytes, **kwargs: Any) -> None:
+        if phase == "segment_write" and path.name.startswith("seg-000002"):
+            raise RuntimeError("synthetic interrupted write")
+        original_write(path, data, **kwargs)
+
+    def interrupt_manifest(directory: Path, sid: str, manifest: Any) -> None:
+        if phase == "manifest_commit" and manifest.has_pending_trim:
+            original_save(directory, sid, manifest)
+            raise RuntimeError("synthetic interrupted write")
+        original_save(directory, sid, manifest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(log_mod, "write_file_durable", interrupt_segment)
+        patch.setattr(log_mod, "save_manifest", interrupt_manifest)
+        with pytest.raises(RuntimeError, match="synthetic interrupted write"):
+            store.seal_if_needed(session.id, force=True)
+    fresh = SessionStore(directory, compression="gzip", seal_bytes=1)
+    assert fresh.export_plaintext(session.id) == before
+    fresh.load(session.id).append_message({"role": "user", "content": "after failure"})
+    expected = fresh.export_plaintext(session.id)
+    assert fresh.seal_if_needed(session.id, force=True).status == "sealed"
+    assert fresh.export_plaintext(session.id) == expected
+    manifest = json.loads(manifest_path(directory, session.id).read_bytes())
+    archive = directory / session.id / "archive"
+    assert {path.name for path in archive.glob("seg-*")} == {
+        item["file"] for item in manifest["segments"]
+    }
+    assert fresh.verify_session(session.id) == []
+
+
+def test_prepared_decompression_seal_waits_for_stream_without_blocking_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "sessions"
+    store = SessionStore(directory, compression="gzip", seal_bytes=1)
+    session = _fill_session(store, tmp_path)
+    assert store.seal_if_needed(session.id, force=True).status == "sealed"
+    replace = log_mod.os.replace
+
+    def fail_commit(source: Path, target: Path, **kwargs: Any) -> None:
+        if Path(source).name.endswith(".decompress-stage"):
+            raise RuntimeError("before commit")
+        replace(source, target, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(log_mod.os, "replace", fail_commit)
+        with pytest.raises(RuntimeError, match="before commit"):
+            store.decompress_session(session.id)
+    fresh = SessionStore(directory, compression="gzip", seal_bytes=1)
+    loaded = fresh.load(session.id)
+    lines = fresh.iter_lines(session.id)
+    try:
+        first = next(lines)
+        assert store.seal_if_needed(session.id, force=True, blocking=False).status == "busy"
+        assert (directory / f"{session.id}.decompress.json").exists()
+        # Append does not need the reader-guard lock, even on Windows.
+        loaded.append_message({"role": "user", "content": "append during reader"})
+        data = b"\n".join([first, *lines]).decode() + "\n"
+    finally:
+        lines.close()  # type: ignore[attr-defined]
+    assert "append during reader" in data
+    assert fresh.seal_if_needed(session.id, force=True).status == "sealed"
+    assert fresh.export_plaintext(session.id) == data
+    assert not (directory / f"{session.id}.decompress.json").exists()
+    assert not (directory / f"{session.id}.decompress-stage").exists()

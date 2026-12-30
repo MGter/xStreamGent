@@ -207,6 +207,7 @@ async def test_web_update_ops_router_and_health_endpoint(
         views={},
         store=SimpleNamespace(exists=lambda _: False),
         start=lambda: None,
+        begin_shutdown=lambda: None,
         aclose=lambda: None,
     )
 

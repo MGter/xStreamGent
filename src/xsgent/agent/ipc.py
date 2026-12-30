@@ -19,6 +19,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
 import tempfile
 import threading
@@ -28,6 +29,9 @@ from typing import Any
 
 from xsgent.agent.branch.models import (
     HOST_NOT_RUNNING,
+    IPC_OPERATION_CONFLICT,
+    IPC_OUTCOME_UNKNOWN,
+    IPC_RESPONSE_UNAVAILABLE,
     BranchControlError,
 )
 from xsgent.logs import get_logger
@@ -46,6 +50,29 @@ _PIPE_NAME_PREFIX = "\\\\.\\pipe\\"
 _MIN_AUTHKEY_BYTES = 16
 _PIPE_MAX_WORKERS = 16
 _PIPE_MAX_ACCEPT_ERRORS = 10
+_MUTATING_IPC_OPS = frozenset({"branch.send", "branch.stop", "agent.send", "agent.stop"})
+# A receipt is scoped to one live host generation. Do not evict it while the
+# host is alive: expiry or LRU eviction would turn a replay into a new mutation.
+_MAX_OPERATION_RECEIPTS = 4096
+_MAX_OPERATION_RESULT_BYTES = 256 * 1024
+_OPERATION_ID = re.compile(r"^[0-9a-f]{32}\.[0-9a-f]{32}$")
+
+
+def _unknown_outcome(operation_id: str, message: str) -> BranchControlError:
+    return BranchControlError(
+        IPC_OUTCOME_UNKNOWN,
+        message,
+        data={"operation_id": operation_id, "state": "unknown"},
+        next_action=(
+            f"先核对分支状态；仅原宿主仍运行时可携带 --operation-id {operation_id} 重试原请求。"
+        ),
+    )
+
+
+def _response_unavailable(operation_id: str | None, message: str) -> BranchControlError:
+    if operation_id:
+        return _unknown_outcome(operation_id, message)
+    return BranchControlError(IPC_RESPONSE_UNAVAILABLE, message, next_action="可重试只读查询。")
 
 
 def ipc_transport() -> str:
@@ -161,7 +188,7 @@ def _encode_response_safe(
         return _encode_json(_error_response(f"响应序列化失败：{type(exc).__name__}"))
 
 
-def _parse_request(raw: bytes) -> tuple[str, dict[str, Any]] | dict[str, Any]:
+def _parse_request(raw: bytes) -> tuple[str, dict[str, Any], str | None] | dict[str, Any]:
     """解析 JSON 请求体；格式不合规时直接返回 ``INTERNAL_ERROR`` 信封。"""
     try:
         req = json.loads(raw.decode("utf-8"))
@@ -174,7 +201,12 @@ def _parse_request(raw: bytes) -> tuple[str, dict[str, Any]] | dict[str, Any]:
         return _error_response("请求参数 args 必须是 JSON 对象")
     op = str(req.get("op") or "")
     args = dict(raw_args) if raw_args is not None else {}
-    return op, args
+    operation_id = req.get("operation_id")
+    if operation_id is not None and (
+        not isinstance(operation_id, str) or not _OPERATION_ID.fullmatch(operation_id)
+    ):
+        return _error_response("非法 operation_id")
+    return op, args, operation_id
 
 
 class SessionIpcServer:
@@ -193,8 +225,111 @@ class SessionIpcServer:
         self._pipe_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._pipe_lock = threading.Lock()
         self._pipe_futures: set[concurrent.futures.Future[dict[str, Any]]] = set()
+        self._generation = secrets.token_hex(16)
+        self._operations: dict[str, tuple[str, asyncio.Task[dict[str, Any]]]] = {}
+        self._closing = False
 
     async def _invoke(
+        self,
+        op: str,
+        args: dict[str, Any],
+        *,
+        req_id: str = "",
+        transport: str = "",
+        operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        if op == "ipc.identity":
+            return {
+                "ok": True,
+                "data": {"generation": self._generation},
+                "error": None,
+                "next_action": None,
+            }
+        if op == "ipc.operation_status":
+            query_id = args.get("operation_id")
+            if not isinstance(query_id, str) or not _OPERATION_ID.fullmatch(query_id):
+                return _error_response("非法 operation_id")
+            receipt = self._operations.get(query_id)
+            if receipt is None:
+                return _unknown_outcome(query_id, "宿主没有可核实的操作回执").to_envelope()
+            task = receipt[1]
+            if not task.done():
+                return {
+                    "ok": True,
+                    "data": {"operation_id": query_id, "state": "running"},
+                    "error": None,
+                    "next_action": None,
+                }
+            return await asyncio.shield(task)
+        if op in _MUTATING_IPC_OPS and operation_id is not None:
+            if not operation_id.startswith(self._generation + "."):
+                return _unknown_outcome(
+                    operation_id, "原 IPC 宿主已退出或更换，不自动重放"
+                ).to_envelope()
+            # Preserve the caller's semantic identity as well as the receipt ID.
+            fingerprint = hashlib.sha256(
+                json.dumps(
+                    [op, args], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+            ).hexdigest()
+            existing = self._operations.get(operation_id)
+            if existing is not None:
+                if existing[0] != fingerprint:
+                    return BranchControlError(
+                        IPC_OPERATION_CONFLICT,
+                        "operation_id 已用于不同请求",
+                        data={"operation_id": operation_id},
+                    ).to_envelope()
+                return await asyncio.shield(existing[1])
+            if self._closing or len(self._operations) >= _MAX_OPERATION_RECEIPTS:
+                return BranchControlError(
+                    IPC_OPERATION_CONFLICT,
+                    "宿主正在关闭或操作回执容量已满，未接受新操作",
+                    data={"operation_id": operation_id, "state": "rejected"},
+                ).to_envelope()
+            # No await between begin and ownership publication. Shield the task
+            # from a disconnected caller; commit even failed/unknown receipts,
+            # never abort and replay a possibly partially executed mutation.
+            task = asyncio.create_task(
+                self._settle_operation(
+                    op,
+                    args,
+                    operation_id,
+                    req_id=req_id,
+                    transport=transport,
+                )
+            )
+            self._operations[operation_id] = (fingerprint, task)
+            return await asyncio.shield(task)
+        return await self._invoke_handler(op, args, req_id=req_id, transport=transport)
+
+    async def _settle_operation(
+        self,
+        op: str,
+        args: dict[str, Any],
+        operation_id: str,
+        *,
+        req_id: str,
+        transport: str,
+    ) -> dict[str, Any]:
+        try:
+            result = await self._invoke_handler(op, args, req_id=req_id, transport=transport)
+            error = result.get("error")
+            state = (
+                "unknown"
+                if isinstance(error, dict) and error.get("code") == "INTERNAL_ERROR"
+                else "settled"
+            )
+            result = {**result, "operation_id": operation_id, "state": state}
+            wire = _encode_json(result)
+            if len(wire) > _MAX_OPERATION_RESULT_BYTES:
+                raise ValueError("operation receipt too large")
+            # Freeze the response, not a mutable projection owned by the engine.
+            return json.loads(wire)
+        except (asyncio.CancelledError, TypeError, ValueError):
+            return _unknown_outcome(operation_id, "操作已受理，但无法核实最终结果").to_envelope()
+
+    async def _invoke_handler(
         self,
         op: str,
         args: dict[str, Any],
@@ -217,6 +352,11 @@ class SessionIpcServer:
             return _error_response(str(exc))
 
     async def start(self) -> None:
+        if self._server is not None or self._pipe_listener is not None:
+            raise RuntimeError("IPC 宿主已经启动")
+        self._closing = False
+        self._generation = secrets.token_hex(16)
+        self._operations.clear()
         if self._transport == "none":
             raise OSError("当前平台不支持会话 IPC")
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -359,9 +499,10 @@ class SessionIpcServer:
                     response_started = True
                     conn.send_bytes(wire)
                 return
-            op, args = parsed
+            op, args, operation_id = parsed
             future = asyncio.run_coroutine_threadsafe(
-                self._invoke(op, args, req_id=req_id, transport="pipe"), loop
+                self._invoke(op, args, req_id=req_id, transport="pipe", operation_id=operation_id),
+                loop,
             )
             with self._pipe_lock:
                 if stop.is_set():
@@ -414,8 +555,10 @@ class SessionIpcServer:
                 resp = parsed
                 op = "<parse>"
             else:
-                op, args = parsed
-                resp = await self._invoke(op, args, req_id=req_id, transport="unix")
+                op, args, operation_id = parsed
+                resp = await self._invoke(
+                    op, args, req_id=req_id, transport="unix", operation_id=operation_id
+                )
             wire = _encode_response_safe(resp, op=op, transport="unix", req_id=req_id)
             response_started = True
             writer.write(wire + b"\n")
@@ -446,14 +589,21 @@ class SessionIpcServer:
                 await writer.wait_closed()
 
     async def aclose(self) -> None:
+        self._closing = True
         if self._pipe_thread is not None or self._pipe_listener is not None:
             await asyncio.to_thread(self._close_pipe)
-            return
         if self._server is not None:
             self._server.close()
             with contextlib.suppress(Exception):
                 await self._server.wait_closed()
             self._server = None
+        # The branch engine may be closed next. Cancel operation owners and
+        # wait for their actual settlement before allowing engine teardown.
+        tasks = [task for _, task in self._operations.values() if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         with contextlib.suppress(OSError):
             self.path.unlink(missing_ok=True)
 
@@ -559,93 +709,156 @@ def _read_pipe_meta(path: Path) -> tuple[str, bytes]:
     return pipe_name, authkey
 
 
-def _call_pipe(path: Path, op: str, args: dict[str, Any], timeout: float) -> dict[str, Any]:
-    """阻塞版客户端：连接 Windows 命名管道并用 UTF-8 JSON 字节帧收发一次请求。"""
+def _connect_failure(operation_id: str | None, message: str) -> BranchControlError:
+    if operation_id:
+        return _unknown_outcome(operation_id, message)
+    return BranchControlError(HOST_NOT_RUNNING, message, next_action=_OFFLINE_ACTION)
+
+
+def _request_payload(op: str, args: dict[str, Any], operation_id: str | None) -> bytes:
+    request: dict[str, Any] = {"op": op, "args": args}
+    if operation_id is not None:
+        request["operation_id"] = operation_id
+    return _encode_json(request)
+
+
+def _call_pipe(
+    path: Path,
+    op: str,
+    args: dict[str, Any],
+    timeout: float,
+    operation_id: str | None = None,
+) -> dict[str, Any]:
+    """阻塞版客户端：Windows 命名管道；写入后通信失败不等同于宿主未运行。"""
     from multiprocessing.connection import Client
 
-    pipe_name, authkey = _read_pipe_meta(path)
     try:
+        pipe_name, authkey = _read_pipe_meta(path)
         conn = Client(pipe_name, family="AF_PIPE", authkey=authkey)
     except Exception as exc:
-        raise BranchControlError(
-            HOST_NOT_RUNNING,
-            f"无法连接活跃会话 IPC（{exc}）",
-            next_action=_OFFLINE_ACTION,
-        ) from exc
+        raise _connect_failure(operation_id, "无法连接活跃会话 IPC") from exc
     try:
-        conn.send_bytes(_encode_json({"op": op, "args": args}))
+        wire = _request_payload(op, args, operation_id)
+        conn.send_bytes(wire)
         if not conn.poll(timeout):
-            raise BranchControlError(
-                HOST_NOT_RUNNING,
-                f"等待会话 IPC 响应超时（{timeout:g} 秒）",
-                next_action=_OFFLINE_ACTION,
-            )
+            raise _response_unavailable(operation_id, f"等待会话 IPC 响应超时（{timeout:g} 秒）")
         raw = conn.recv_bytes(_MAX_IPC_BYTES)
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
-            raise BranchControlError(HOST_NOT_RUNNING, "会话 IPC 返回格式非法")
+            raise _response_unavailable(operation_id, "会话 IPC 返回格式非法")
         return data
     except BranchControlError:
         raise
     except Exception as exc:
-        raise BranchControlError(
-            HOST_NOT_RUNNING,
-            f"会话 IPC 通信失败（{exc}）",
-            next_action=_OFFLINE_ACTION,
-        ) from exc
+        raise _response_unavailable(operation_id, "会话 IPC 响应无法核实") from exc
     finally:
         with contextlib.suppress(Exception):
             conn.close()
 
 
-async def call_session_ipc(
-    path: Path, op: str, args: dict[str, Any], *, timeout: float = 310.0
+async def _call_session_ipc_once(
+    path: Path,
+    op: str,
+    args: dict[str, Any],
+    *,
+    timeout: float,
+    operation_id: str | None,
 ) -> dict[str, Any]:
-    """向活跃会话的会话 IPC 端点发送一次 RPC 请求。"""
     transport = ipc_transport()
     if transport == "pipe":
-        return await asyncio.to_thread(_call_pipe, path, op, args, timeout)
+        return await asyncio.to_thread(_call_pipe, path, op, args, timeout, operation_id)
     if transport == "none":
-        raise _unsupported_error()
+        raise _connect_failure(operation_id, "当前平台不支持会话 IPC")
     if not path.exists():
-        raise BranchControlError(
-            HOST_NOT_RUNNING,
-            f"活跃会话 socket 不存在：{path}",
-            next_action=_OFFLINE_ACTION,
-        )
+        raise _connect_failure(operation_id, "活跃会话 socket 不存在")
     try:
         open_connection = getattr(asyncio, "open_unix_connection", None)
         if open_connection is None:
             raise _unsupported_error()
-        reader, writer = await asyncio.wait_for(open_connection(str(path)), timeout=5.0)
+        reader, writer = await asyncio.wait_for(
+            open_connection(str(path), limit=_MAX_IPC_BYTES), timeout=5.0
+        )
     except (OSError, TimeoutError) as exc:
-        raise BranchControlError(
-            HOST_NOT_RUNNING,
-            f"无法连接活跃会话 socket（{exc}）",
-            next_action=_OFFLINE_ACTION,
-        ) from exc
+        raise _connect_failure(operation_id, "无法连接活跃会话 socket") from exc
     try:
-        writer.write(_encode_json({"op": op, "args": args}) + b"\n")
+        writer.write(_request_payload(op, args, operation_id) + b"\n")
         await writer.drain()
         raw = await asyncio.wait_for(reader.readline(), timeout=timeout)
         if not raw:
-            raise BranchControlError(HOST_NOT_RUNNING, "会话 socket 返回空响应")
+            raise _response_unavailable(operation_id, "会话 socket 返回空响应")
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
-            raise BranchControlError(HOST_NOT_RUNNING, "会话 socket 返回格式非法")
+            raise _response_unavailable(operation_id, "会话 socket 返回格式非法")
         return data
     except BranchControlError:
         raise
     except Exception as exc:
-        raise BranchControlError(
-            HOST_NOT_RUNNING,
-            f"会话 IPC 通信失败（{exc}）",
-            next_action=_OFFLINE_ACTION,
-        ) from exc
+        raise _response_unavailable(operation_id, "会话 IPC 响应无法核实") from exc
     finally:
         writer.close()
         with contextlib.suppress(Exception):
             await writer.wait_closed()
+
+
+async def call_session_ipc(
+    path: Path,
+    op: str,
+    args: dict[str, Any],
+    *,
+    timeout: float = 310.0,
+    operation_id: str | None = None,
+    on_operation_id: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """调用活跃会话；变更请求生成宿主代际绑定的回执 ID，支持同 ID 重试。"""
+    if operation_id is not None and (
+        op not in _MUTATING_IPC_OPS
+        or not isinstance(operation_id, str)
+        or not _OPERATION_ID.fullmatch(operation_id)
+    ):
+        raise BranchControlError(IPC_OPERATION_CONFLICT, "非法 operation_id 或只读操作")
+    if op in _MUTATING_IPC_OPS and operation_id is None:
+        identity = await _call_session_ipc_once(
+            path,
+            "ipc.identity",
+            {},
+            timeout=min(timeout, 5.0),
+            operation_id=None,
+        )
+        generation = identity.get("data", {})
+        generation = generation.get("generation") if isinstance(generation, dict) else None
+        if (
+            not identity.get("ok")
+            or not isinstance(generation, str)
+            or not re.fullmatch(
+                r"[0-9a-f]{32}",
+                generation,
+            )
+        ):
+            raise BranchControlError(
+                IPC_RESPONSE_UNAVAILABLE,
+                "宿主不支持变更操作回执协议，未发送变更请求；请升级宿主",
+            )
+        operation_id = generation + "." + secrets.token_hex(16)
+    if operation_id is not None and on_operation_id is not None:
+        # Publish before sending the mutation so a caller can retain the ID
+        # even if its own task or process is interrupted during transmission.
+        on_operation_id(operation_id)
+    result = await _call_session_ipc_once(
+        path,
+        op,
+        args,
+        timeout=timeout,
+        operation_id=operation_id,
+    )
+    if operation_id is not None:
+        data = result.get("data")
+        reported_id = result.get("operation_id") or (
+            data.get("operation_id") if isinstance(data, dict) else None
+        )
+        if reported_id != operation_id:
+            raise _unknown_outcome(operation_id, "宿主未返回匹配的操作回执")
+        result.setdefault("operation_id", operation_id)
+    return result
 
 
 def find_active_session_socket(root: Path, session_id: str | None = None) -> Path:

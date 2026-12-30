@@ -721,3 +721,90 @@ def test_parse_cache_invalidates_on_change(tmp_path: Path) -> None:
     with pytest.raises(SymbolError, match="不存在"):
         parse_file(tmp_path / "missing.py")
     assert languages.language_for(Path("x.HPP")) is not None  # 后缀不区分大小写
+
+
+async def test_find_symbol_candidate_budget_is_partial_and_resume_finds_definition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xsgent.agent.symbols import tools
+
+    _write(tmp_path, "a.py", "# interesting_symbol only appears in a comment")
+    _write(tmp_path, "b/defn.py", "def interesting_symbol():\n    return 42")
+    monkeypatch.setattr(tools, "MAX_FIND_FILES", 1)
+    first = await _call(tmp_path, "find_symbol", name="interesting_symbol")
+    assert "部分结果" in first
+    assert "不能据此断言" in first
+    cursor_line = next(line for line in first.splitlines() if line.startswith("next_cursor="))
+    cursor = json.loads(cursor_line.split("=", 1)[1].split("；", 1)[0])
+    assert cursor == "a.py"
+    second = await _call(tmp_path, "find_symbol", name="interesting_symbol", cursor=cursor)
+    assert "b/defn.py:1-2" in second
+
+
+async def test_find_symbol_visit_and_byte_budget_continuation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xsgent.agent.symbols import tools
+
+    _write(tmp_path, "a.py", "# " + "x" * 35)
+    _write(tmp_path, "b.py", "def wanted():\n    return 2")
+    monkeypatch.setattr(tools, "MAX_FIND_READ_BYTES", 45)
+    first = await _call(tmp_path, "find_symbol", name="wanted")
+    assert "读取字节数" in first
+    assert 'next_cursor="a.py"' in first
+    second = await _call(tmp_path, "find_symbol", name="wanted", cursor="a.py")
+    assert "b.py:1-2" in second
+
+    monkeypatch.setattr(tools, "MAX_FIND_READ_BYTES", 1024)
+    monkeypatch.setattr(tools, "MAX_FIND_VISITED", 1)
+    first = await _call(tmp_path, "find_symbol", name="wanted")
+    assert "访问项数" in first
+    assert 'next_cursor="a.py"' in first
+
+
+async def test_find_symbol_oversized_files_mark_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xsgent.agent.symbols import tools
+
+    _write(tmp_path, "large.py", "# " + "x" * 100)
+    monkeypatch.setattr(tools, "MAX_PARSE_BYTES", 25)
+    output = await _call(tmp_path, "find_symbol", name="wanted")
+    assert "部分结果" in output
+    assert "无法完整扫描" in output
+    assert "不能据此断言" in output
+
+
+async def test_find_symbol_cancel_drains_current_parser_without_starting_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import threading
+
+    from xsgent.agent.symbols import tools
+
+    _write(tmp_path, "a.py", "def wanted():\n    return 1")
+    _write(tmp_path, "b.py", "def wanted():\n    return 2")
+    entered, release = threading.Event(), threading.Event()
+    original = tools.parse_source
+    parsed: list[bytes] = []
+
+    def blocked(language, data):
+        parsed.append(data)
+        entered.set()
+        if not release.wait(5):
+            raise AssertionError("parser test barrier not released")
+        return original(language, data)
+
+    monkeypatch.setattr(tools, "parse_source", blocked)
+    task = asyncio.create_task(_call(tmp_path, "find_symbol", name="wanted"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(parsed) == 1

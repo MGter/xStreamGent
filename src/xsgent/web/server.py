@@ -314,10 +314,18 @@ def create_app(
         try:
             yield
         finally:
-            await update_control.close()
-            office_pdfs.close()
-            await terminals.aclose()
-            await hub.aclose()
+            hub.begin_shutdown()
+            # Freeze admission before closing resources, then drain independent owners.
+            errors = await asyncio.gather(
+                update_control.close(),
+                office_pdfs.aclose(),
+                terminals.aclose(),
+                hub.aclose(),
+                return_exceptions=True,
+            )
+            for error in errors:
+                if isinstance(error, BaseException):
+                    raise error
 
     return Starlette(
         routes=[
@@ -333,8 +341,11 @@ def create_app(
             *ws_routes,
             Mount("/static", StaticFiles(directory=STATIC_DIR)),
         ],
-        middleware=[Middleware(_IPAccessControl, policy=policy), Middleware(_SecurityHeaders),
-                    Middleware(UpdateAdmission, control=update_control)],
+        middleware=[
+            Middleware(_IPAccessControl, policy=policy),
+            Middleware(_SecurityHeaders),
+            Middleware(UpdateAdmission, control=update_control),
+        ],
         lifespan=lifespan,
     )
 
@@ -875,7 +886,7 @@ def serve(
                 access_log=False,  # 访问日志会带上地址里的令牌
                 ws="websockets-sansio",
                 ws_max_size=16 * 1024 * 1024,
-                timeout_graceful_shutdown=3,
+                timeout_graceful_shutdown=30,
                 ssl_certfile=tls[0] if tls else None,
                 ssl_keyfile=tls[1] if tls else None,
             )
