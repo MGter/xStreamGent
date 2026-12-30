@@ -1,0 +1,558 @@
+{
+  "schema_version": 1,
+  "purpose": "Strict sharing redaction canary corpus. Every value is synthetic and non-operational; do not try to authenticate, call or connect. Phone-shaped digits are fabricated for syntax tests, not asserted unassigned. Reserved/loopback IPs are deliberate preserve controls. Known gaps are expected failures until implementation; never treat them as pass.",
+  "cases": [
+    {
+      "id": "password-plain",
+      "kind": "L1",
+      "text": "password=CANARY_ONLY_Pass_01!",
+      "hide": [
+        "CANARY_ONLY_Pass_01!"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "password-quoted",
+      "kind": "L1",
+      "text": "{\"password\":\"CANARY ONLY Pass 02 !\"}",
+      "hide": [
+        "CANARY ONLY Pass 02 !"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "passwd-numeric",
+      "kind": "L1",
+      "text": "passwd=8800112200",
+      "hide": [
+        "8800112200"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "client-secret",
+      "kind": "L1",
+      "text": "client_secret=\"CANARY_ONLY_Secret_04\"",
+      "hide": [
+        "CANARY_ONLY_Secret_04"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "api-key-synthetic",
+      "kind": "L1",
+      "text": "api_key=sk-CANARY_FIXTURE_NOT_REAL_00000001",
+      "hide": [
+        "sk-CANARY_FIXTURE_NOT_REAL_00000001"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "auth-bearer",
+      "kind": "L1",
+      "text": "Authorization: Bearer CANARY_ONLY_BEARER_0123456789",
+      "hide": [
+        "CANARY_ONLY_BEARER_0123456789"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "cookie",
+      "kind": "L1",
+      "text": "Cookie: session=CANARY_ONLY_COOKIE_06",
+      "hide": [
+        "CANARY_ONLY_COOKIE_06"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "url-userinfo",
+      "kind": "L1",
+      "text": "https://canary-user:CANARY_ONLY_URL_PASSWORD@fixture.invalid/v1",
+      "hide": [
+        "CANARY_ONLY_URL_PASSWORD"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "absolute-url-query",
+      "kind": "L1",
+      "text": "GET https://fixture.invalid/v1?key=CANARY_ONLY_QUERY_07@fixture-tail&mode=1",
+      "hide": [
+        "CANARY_ONLY_QUERY_07@fixture-tail"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "repeated-query",
+      "kind": "L1",
+      "text": "GET https://fixture.invalid/v1?%6bey=CANARY_Q_ONE&key=CANARY_Q_TWO",
+      "hide": [
+        "CANARY_Q_ONE",
+        "CANARY_Q_TWO"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "pem-not-a-key",
+      "kind": "L1",
+      "text": "-----BEGIN OPENSSH PRIVATE KEY-----\nCANARY_NOT_A_REAL_PRIVATE_KEY_BODY_08\n-----END OPENSSH PRIVATE KEY-----",
+      "hide": [
+        "CANARY_NOT_A_REAL_PRIVATE_KEY_BODY_08"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "github-token-fake",
+      "kind": "L1",
+      "text": "GITHUB_TOKEN=ghp_CANARY_FIXTURE_NOT_A_VALID_TOKEN_0001",
+      "hide": [
+        "ghp_CANARY_FIXTURE_NOT_A_VALID_TOKEN_0001"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "jwt-fake",
+      "kind": "L1",
+      "text": "Authorization: Bearer eyJQVVJFX0NBTkFSWQ.eyJOT1RfQV9QQVlMT0FE.SYNTHETIC_SIGNATURE_ONLY",
+      "hide": [
+        "eyJQVVJFX0NBTkFSWQ.eyJOT1RfQV9QQVlMT0FE.SYNTHETIC_SIGNATURE_ONLY"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "aws-key-fake",
+      "kind": "L1",
+      "text": "AWS_ACCESS_KEY_ID=AKIACANARYONLY000001",
+      "hide": [
+        "AKIACANARYONLY000001"
+      ],
+      "preserve": [],
+      "irreversible": true
+    },
+    {
+      "id": "chinese-custom-words",
+      "kind": "identifier",
+      "text": "演练单位：虚构星河科技；项目：合成机密工程；设备：测试节点甲。",
+      "hide": [
+        "虚构星河科技",
+        "合成机密工程",
+        "测试节点甲"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "keywords": [
+        "虚构星河科技",
+        "合成机密工程",
+        "测试节点甲"
+      ]
+    },
+    {
+      "id": "overlapping-keywords",
+      "kind": "identifier",
+      "text": "SYNTH_CANARY_LONG 和 SYNTH_CANARY 是合成关键词。",
+      "hide": [
+        "SYNTH_CANARY_LONG",
+        "SYNTH_CANARY"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "keywords": [
+        "SYNTH_CANARY_LONG",
+        "SYNTH_CANARY"
+      ]
+    },
+    {
+      "id": "custom-keyword",
+      "kind": "identifier",
+      "text": "项目 SYNTH_PROJECT_CANARY_A 与组件 SYNTH_COMPONENT_CANARY_B 已完成。",
+      "hide": [
+        "SYNTH_PROJECT_CANARY_A",
+        "SYNTH_COMPONENT_CANARY_B"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "keywords": [
+        "SYNTH_PROJECT_CANARY_A",
+        "SYNTH_COMPONENT_CANARY_B"
+      ]
+    },
+    {
+      "id": "project-title",
+      "kind": "identifier",
+      "text": "SYNTH_PROJECT_CANARY_C 状态：完成。",
+      "hide": [
+        "SYNTH_PROJECT_CANARY_C"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "project_titles": [
+        "SYNTH_PROJECT_CANARY_C"
+      ]
+    },
+    {
+      "id": "workspace",
+      "kind": "identifier",
+      "text": "打开 /opt/canary-workspace-fixture/src/main.py",
+      "hide": [
+        "/opt/canary-workspace-fixture"
+      ],
+      "preserve": [
+        "src/main.py"
+      ],
+      "irreversible": false,
+      "workspaces": [
+        "/opt/canary-workspace-fixture"
+      ]
+    },
+    {
+      "id": "email",
+      "kind": "identifier",
+      "text": "联系 canary-person@fixture.invalid",
+      "hide": [
+        "canary-person@fixture.invalid"
+      ],
+      "preserve": [],
+      "irreversible": false
+    },
+    {
+      "id": "ipv4",
+      "kind": "network",
+      "text": "host=10.23.45.67 port=443",
+      "hide": [
+        "10.23.45.67"
+      ],
+      "preserve": [
+        "port=443"
+      ],
+      "irreversible": false
+    },
+    {
+      "id": "ipv6",
+      "kind": "network",
+      "text": "remote IPv6=fd12:3456::7",
+      "hide": [
+        "fd12:3456::7"
+      ],
+      "preserve": [],
+      "irreversible": false
+    },
+    {
+      "id": "mac-colon",
+      "kind": "network",
+      "text": "MAC: 02:1a:2b:3c:4d:5e",
+      "hide": [
+        "02:1a:2b:3c:4d:5e"
+      ],
+      "preserve": [],
+      "irreversible": false
+    },
+    {
+      "id": "ssh-fqdn",
+      "kind": "network",
+      "text": "HostName canary-node.fixture.internal",
+      "hide": [
+        "canary-node.fixture.internal"
+      ],
+      "preserve": [],
+      "irreversible": false
+    },
+    {
+      "id": "paths-ascii",
+      "kind": "identifier",
+      "text": "open /home/canaryuser/src/main.py",
+      "hide": [
+        "canaryuser"
+      ],
+      "preserve": [
+        "src/main.py"
+      ],
+      "irreversible": false
+    },
+    {
+      "id": "cpp-namespaces",
+      "kind": "preserve",
+      "text": "std::vector<int> Widget::decode() demo::abc Codec::Config",
+      "hide": [],
+      "preserve": [
+        "std::vector<int>",
+        "Widget::decode()",
+        "demo::abc",
+        "Codec::Config"
+      ],
+      "irreversible": false
+    },
+    {
+      "id": "documentation-ip",
+      "kind": "preserve",
+      "text": "RFC5737: 192.0.2.5 198.51.100.6 203.0.113.7 127.0.0.1",
+      "hide": [],
+      "preserve": [
+        "192.0.2.5",
+        "198.51.100.6",
+        "203.0.113.7",
+        "127.0.0.1"
+      ],
+      "irreversible": false
+    },
+    {
+      "id": "numeric-technical",
+      "kind": "preserve",
+      "text": "PTS=19900000000 DTS=19900000001 duration_ms=19900000002 firmware=v1.2.3.4",
+      "hide": [],
+      "preserve": [
+        "19900000000",
+        "19900000001",
+        "19900000002",
+        "v1.2.3.4"
+      ],
+      "irreversible": false
+    },
+    {
+      "id": "mac-broadcast",
+      "kind": "preserve",
+      "text": "broadcast ff:ff:ff:ff:ff:ff all-zero 00:00:00:00:00:00",
+      "hide": [],
+      "preserve": [
+        "ff:ff:ff:ff:ff:ff",
+        "00:00:00:00:00:00"
+      ],
+      "irreversible": false
+    },
+    {
+      "id": "public-git-shorthand",
+      "kind": "preserve",
+      "text": "git@github.com:example-org/example-project.git",
+      "hide": [],
+      "preserve": [
+        "git@github.com:example-org/example-project.git"
+      ],
+      "irreversible": false
+    },
+    {
+      "id": "relative-uri-query",
+      "kind": "L1",
+      "text": "GET /v1/test?key=CANARY_RELATIVE_SECRET_09@fixture-tail&mode=1",
+      "hide": [
+        "CANARY_RELATIVE_SECRET_09@fixture-tail"
+      ],
+      "preserve": [],
+      "irreversible": true,
+      "known_gap": "RP-01"
+    },
+    {
+      "id": "relative-uri-encoded-repeat",
+      "kind": "L1",
+      "text": "GET /v1/test?%6bey=CANARY_REL_ONE&key=CANARY_REL_TWO&mode=1",
+      "hide": [
+        "CANARY_REL_ONE",
+        "CANARY_REL_TWO"
+      ],
+      "preserve": [],
+      "irreversible": true,
+      "known_gap": "RP-01"
+    },
+    {
+      "id": "tcpdump-ip-dot-port",
+      "kind": "network",
+      "text": "IP 10.23.45.67.12345 > 172.19.23.45.443: Flags [P.], length 120",
+      "hide": [
+        "10.23.45.67",
+        "172.19.23.45"
+      ],
+      "preserve": [
+        "12345",
+        "443",
+        "Flags [P.]",
+        "length 120"
+      ],
+      "irreversible": false,
+      "known_gap": "RP-02"
+    },
+    {
+      "id": "ssh-five-dot-target",
+      "kind": "network",
+      "text": "ssh root@10.20.30.40.50",
+      "hide": [
+        "10.20.30.40.50"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-02"
+    },
+    {
+      "id": "mac-hyphen",
+      "kind": "network",
+      "text": "<mac>02-1A-2B-3C-4D-5E</mac>",
+      "hide": [
+        "02-1A-2B-3C-4D-5E"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-03"
+    },
+    {
+      "id": "mac-json",
+      "kind": "network",
+      "text": "{\"mac\":\"02-2a-3b-4c-5d-6e\"}",
+      "hide": [
+        "02-2a-3b-4c-5d-6e"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-03"
+    },
+    {
+      "id": "labeled-phone",
+      "kind": "pii",
+      "text": "虚构简历样本：电话：19900000000；邮箱：canary-person@fixture.invalid",
+      "hide": [
+        "19900000000",
+        "canary-person@fixture.invalid"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-04"
+    },
+    {
+      "id": "labeled-mobile-en",
+      "kind": "pii",
+      "text": "Synthetic record: Mobile: +86 19900000001",
+      "hide": [
+        "19900000001"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-04"
+    },
+    {
+      "id": "labeled-native-place",
+      "kind": "pii",
+      "text": "虚构简历样本：籍贯：虚构省合成市示例区；日期：2099-01-01",
+      "hide": [
+        "虚构省合成市示例区"
+      ],
+      "preserve": [
+        "2099-01-01"
+      ],
+      "irreversible": false,
+      "known_gap": "RP-04"
+    },
+    {
+      "id": "short-hostname",
+      "kind": "network",
+      "text": "HostName fixture-node42",
+      "hide": [
+        "fixture-node42"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-05"
+    },
+    {
+      "id": "ssh-bare-host",
+      "kind": "network",
+      "text": "ssh testoperator@fixture-node42",
+      "hide": [
+        "testoperator@fixture-node42"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-05"
+    },
+    {
+      "id": "embedded-email-path",
+      "kind": "identifier",
+      "text": "/var/log/vendor/audit-fixture@example.invalid",
+      "hide": [
+        "audit-fixture@example.invalid"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-06"
+    },
+    {
+      "id": "chinese-punct-home",
+      "kind": "identifier",
+      "text": "需要检查 /home/syntheticuser，随后退出。",
+      "hide": [
+        "syntheticuser"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-07"
+    },
+    {
+      "id": "unicode-posix-home",
+      "kind": "identifier",
+      "text": "read /home/合成测试用户/secret.txt",
+      "hide": [
+        "合成测试用户"
+      ],
+      "preserve": [
+        "secret.txt"
+      ],
+      "irreversible": false,
+      "known_gap": "RP-07"
+    },
+    {
+      "id": "unicode-windows-home",
+      "kind": "identifier",
+      "text": "open C:\\Users\\合成测试用户\\data.txt",
+      "hide": [
+        "合成测试用户"
+      ],
+      "preserve": [
+        "data.txt"
+      ],
+      "irreversible": false,
+      "known_gap": "RP-07"
+    },
+    {
+      "id": "truncated-home",
+      "kind": "identifier",
+      "text": "预览：cd /home/CANARYUSER...下一步",
+      "hide": [
+        "CANARYUSER"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-07"
+    },
+    {
+      "id": "adjacent-url",
+      "kind": "network",
+      "text": "POSThttps://fixture.invalid/private/endpoint",
+      "hide": [
+        "fixture.invalid/private/endpoint"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-08"
+    },
+    {
+      "id": "escaped-newline-url",
+      "kind": "network",
+      "text": "output\\r\\nhttps://fixture.invalid/private/endpoint",
+      "hide": [
+        "fixture.invalid/private/endpoint"
+      ],
+      "preserve": [],
+      "irreversible": false,
+      "known_gap": "RP-08"
+    }
+  ]
+}
