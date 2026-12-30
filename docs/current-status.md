@@ -1,6 +1,6 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[557a216](https://github.com/MGter/xStreamGent/commit/557a216e41a30e95204b3a1e6cab3e0689f21264)（v0.28.0，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52701892736)）。当前代码版本为 v0.28.1（0047 复审修订，官方新版本 CI 另行核验）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
+> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[1dcca3a](https://github.com/MGter/xStreamGent/commit/1dcca3a2a79395f6bad205e34b298da222067ffa)（v0.28.1，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52705419301)）。当前代码版本为 v0.28.2（0047 展示及契约修订，官方新版本 CI 另行核验）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
 
 ## 最新验证基准
 
@@ -173,9 +173,10 @@ token 与 comic 迁移、41-D/E/F 导入导出删除、分发与安全事务仍�
 
 维护约定：功能与权限改变须同时更新使用手册和本页；新报告使用可复核 SHA、测试范围和能力证据，尚未实现的工作放 PLAN，不混入当前能力说明。不得为了清理历史而改写原审核事实、删除决策背景或擅自指定许可证。
 
-### 0047 隐私代理（v0.28.1）
+### 0047 隐私代理（v0.28.2）
 
 - 总开关默认关闭，Web/TUI 设置可启用，Project 标题类别独立设置。同标题在同作用域共享短码，不改变实际工作区身份。
 - 模型出站使用规则快照和接收域隔离；执行前仅恢复真实响应已签发的别名。L1 凭据不可逆。结构化参数、协议控制字段及真实 wire 请求均须验证。
+- 普通 Markdown 代码块及后续正文与最终历史使用同一展示还原规则；显式结构化输出、以 JSON 对象/数组或 JSON/JSONC fence 开头的保守兼容路径仍保持原文语法。不可逆占位符与预览白名单有跨语言契约守卫。
 - 普通 run_command 支持 command 与 argv 严格二选一。启用代理后，含别名的静态命令可编译为 argv；未验证断网时只自动恢复经可信本地程序和路径验证的受支持命令，其他调用拒绝。未验证 Windows 复杂 shell、远端和插件目的地不得自动恢复。隐私代理不是通用外发防火墙。
 - 无原文映射公开，工具面板提供近期安全统计；自动 hooks 在启用模式下不运行。非文本未覆盖输入拒绝，真实付费模型评测、原生平台复杂脚本及长期统计仍需独立验收。详见 [0047 设计](designs/0047-unified-redaction-engine-and-llm-privacy-proxy-PLAN.md)。

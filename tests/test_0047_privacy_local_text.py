@@ -79,9 +79,20 @@ class EchoClient:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Local: {alias}/proof.txt",
+        "```bash\ncd {alias}/proof.txt\n```\nLocal: {alias}",
+        "```python\npath = '{alias}/proof.txt'\n```\nLocal: {alias}",
+        "```yaml\npath: {alias}/proof.txt\n```\nLocal: {alias}",
+        "```\n{alias}/proof.txt\n```\nLocal: {alias}",
+    ],
+)
 async def test_sdk_stream_final_and_reloaded_history(
     tmp_path: Path,
     local_settings: Settings,
+    answer: str,
 ) -> None:
     workspace = tmp_path / _PROJECT
     workspace.mkdir()
@@ -89,7 +100,7 @@ async def test_sdk_stream_final_and_reloaded_history(
     session = store.create(workspace)
     session.append_message({"role": "user", "content": f"Inspect {workspace}"})
     policy = PrivacyPolicySnapshot(enabled=True, workspaces=(str(workspace),))
-    client = EchoClient(str(workspace), answer="Local: {alias}/proof.txt", tool=True)
+    client = EchoClient(str(workspace), answer=answer, tool=True)
     llm = LLM(local_settings, client=cast(Any, client))
     tools = [
         {
@@ -116,7 +127,9 @@ async def test_sdk_stream_final_and_reloaded_history(
                 turn = event.turn
         assert turn is not None and active is not None
         alias = client.aliases[0]
-        assert turn.content == "".join(text) == f"Local: {workspace}/proof.txt"
+        expected = answer.replace("{alias}", str(workspace))
+        assert turn.content == "".join(text) == expected
+        assert turn.parser_content == answer.replace("{alias}", alias)
         assert turn.reasoning == "".join(reasoning) == str(workspace)
         assert json.loads(turn.tool_calls[0].arguments)["path"] == alias + "/proof.txt"
         assert active.binding_for("fixture_call") is not None
@@ -134,7 +147,7 @@ async def test_sdk_stream_final_and_reloaded_history(
     # Reopen from disk and deliberately use a fresh scope.
     reopened = store.load(session.id)
     assert reopened._privacy_scope is None
-    assert f"Local: {workspace}/proof.txt" in str(reopened.messages)
+    assert any(message.get("content") == expected for message in reopened.messages)
     second = EchoClient(str(workspace), answer="Reopened {alias}")
     with bind_session_privacy(reopened, policy):
         reopened.append_message({"role": "user", "content": "Continue inspection"})
@@ -222,10 +235,14 @@ async def test_structured_response_keeps_controls_and_escapes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer", ["Final only {alias}", "```bash\ncd {alias}\n```\nPath: {alias}"]
+)
 async def test_final_only_wire_response_and_blocked_ids(
     tmp_path: Path,
     local_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
+    answer: str,
 ) -> None:
     session = SessionStore(tmp_path / "sessions").create(tmp_path)
     policy = PrivacyPolicySnapshot(enabled=True, project_titles=(_PROJECT,))
@@ -235,13 +252,13 @@ async def test_final_only_wire_response_and_blocked_ids(
         body = {"messages": messages}
         kwargs["on_sent"](body, True)
         alias = _ALIAS.search(json.dumps(body)).group()  # type: ignore[union-attr]
-        yield TurnComplete(AssistantTurn(f"Final only {alias}", reasoning=alias))
+        yield TurnComplete(AssistantTurn(answer.replace("{alias}", alias), reasoning=alias))
 
     monkeypatch.setattr(llm, "_stream_once_wire", final_only)
     with bind_session_privacy(session, policy):
         events = [e async for e in llm.stream_turn([{"role": "user", "content": _PROJECT}])]
     last = cast(TurnComplete, events[-1])
-    assert last.turn.content == f"Final only {_PROJECT}"
+    assert last.turn.content == answer.replace("{alias}", _PROJECT)
     assert last.turn.reasoning == _PROJECT
     assert "".join(e.text for e in events if isinstance(e, TextDelta)) == last.turn.content
 
@@ -257,6 +274,74 @@ async def test_final_only_wire_response_and_blocked_ids(
                     pass
     event_ids = [e["request_id"] for e in blocked if e["type"] == "privacy/request_blocked"]
     assert len(event_ids) == 2 and len(set(event_ids)) == 2 and all(event_ids)
+
+
+@pytest.mark.parametrize(
+    "head,tail,opaque",
+    [
+        ("```bash\n", "\n```\nDetails: ", False),
+        ("```python\n", "\n```\nDetails: ", False),
+        ("```yaml\n", "\n```\nDetails: ", False),
+        ("```\n", "\n```\nDetails: ", False),
+        ("```jsonnet\n", "\n```\nDetails: ", False),
+        ("  ````bash\n", "\n````\nDetails: ", False),
+        ("~~~yaml\n", "\n~~~\nDetails: ", False),
+        ("```json\n", "\n```\nDetails: ", True),
+        ("``` JSONC\r\n", "\r\n```\nDetails: ", True),
+        ("~~~json\n", "\n~~~\nDetails: ", True),
+        ("```" + " " * 65 + "json\n", "\n```\nDetails: ", True),
+        ('{"path":"', '","other":"', True),
+    ],
+)
+def test_fence_initial_classification_is_chunk_independent(
+    head: str,
+    tail: str,
+    opaque: bool,
+) -> None:
+    from xsgent.privacy_proxy import StreamRehydrator
+
+    scope = PrivacyScope()
+    value = 'fixture"\\LocalPath'
+    alias = scope.engine_scope.alias_for("WS", value, free_text=True)
+    project = scope.engine_scope.alias_for("PROJECT", _PROJECT, free_text=False)
+    host = scope.engine_scope.alias_for("HOST", "demo.internal", free_text=True)
+    unissued = scope.engine_scope.alias_for("HOST", "never-sent.internal", free_text=True)
+    issued = {alias, project, host}
+    scope.confirm_issued(issued, scope.generation)
+    # Unknown aliases and irreversible credentials must stay unchanged.
+    suffix = f" {unissued} Project_aaaaaaaaaaaa <REDACTED:secret>"
+    body = head + alias + tail + project + " " + host + suffix
+    expected = body if opaque else head + value + tail + _PROJECT + " demo.internal" + suffix
+    for chunks in ([body], list(body), *([body[:i], body[i:]] for i in range(len(body) + 1))):
+        rehydrator = StreamRehydrator(
+            scope,
+            issued_aliases=issued,
+            expected_generation=scope.generation,
+            protect_structured=True,
+        )
+        assert "".join(rehydrator.feed(c) for c in chunks) + rehydrator.flush() == expected
+
+
+@pytest.mark.asyncio
+async def test_explicit_preserve_model_text_overrides_ordinary_fence(
+    tmp_path: Path,
+    local_settings: Settings,
+) -> None:
+    session = SessionStore(tmp_path / "sessions").create(tmp_path)
+    policy = PrivacyPolicySnapshot(enabled=True, project_titles=(_PROJECT,))
+    answer = "```bash\ncd {alias}\n```\nDetails: {alias}"
+    client = EchoClient(_PROJECT, answer=answer)
+    with bind_session_privacy(session, policy):
+        events = [
+            e
+            async for e in LLM(local_settings, client=cast(Any, client)).stream_turn(
+                [{"role": "user", "content": _PROJECT}],
+                preserve_model_text=True,
+            )
+        ]
+    last = cast(TurnComplete, events[-1]).turn
+    assert last.content == last.parser_content == answer.replace("{alias}", client.aliases[0])
+    assert "".join(e.text for e in events if isinstance(e, TextDelta)) == last.content
 
 
 def test_unknown_or_malformed_alias_does_not_expand() -> None:

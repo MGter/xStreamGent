@@ -931,19 +931,22 @@ class StreamRehydrator:
         return result
 
     def _classify_initial_text(self, chunk: str) -> str:
-        """Keep initial JSON/fenced responses opaque even without response_format.
+        """Keep implicit JSON objects/arrays and named JSON fences opaque.
 
-        The small bounded lookahead distinguishes braced aliases from JSON objects.
-        Do not guess which arbitrary JSON fields are free text or control values.
+        Ordinary Markdown code fences are display text, not an output protocol.
+        Wait only for a bounded initial fence info string to distinguish JSON.
+        Explicit structured output is handled by the caller, not this heuristic.
         """
         self._prefix += chunk
-        prefix = self._prefix.lstrip()
+        # Classify using the same bounded window whether a provider sends one
+        # large delta or several smaller ones.
+        prefix = self._prefix[:65].lstrip()
         if not prefix:
             if len(self._prefix) <= 64:
                 return ""
             self._structured_mode = True
         elif prefix.startswith("{"):
-            if len(prefix) == 1:
+            if len(prefix) == 1 and len(self._prefix) <= 64:
                 return ""
             self._structured_mode = not prefix.startswith("{{")
         elif prefix.startswith("["):
@@ -951,10 +954,21 @@ class StreamRehydrator:
             if not tail and len(self._prefix) <= 64:
                 return ""
             self._structured_mode = not tail or tail[0] in '{["]-0123456789tfn'
-        elif prefix.startswith("`"):
-            if len(prefix) < 3 and "```".startswith(prefix):
+        elif prefix.startswith(("`", "~")):
+            # CommonMark fences may use more than three matching markers. The
+            # info string must name JSON/JSONC exactly, not e.g. jsonnet.
+            marker = prefix[0]
+            rest = prefix.lstrip(marker)
+            fence_len = len(prefix) - len(rest)
+            info = rest.lstrip(" \t")
+            pending = not rest or (
+                fence_len >= 3 and any(lang.startswith(info.lower()) for lang in ("json", "jsonc"))
+            )
+            if pending and len(self._prefix) <= 64:
                 return ""
-            self._structured_mode = prefix.startswith("```")
+            self._structured_mode = fence_len >= 3 and (
+                pending or bool(re.match(r"(?i)jsonc?(?=\s)", info))
+            )
         else:
             self._structured_mode = False
         ready, self._prefix = self._prefix, ""

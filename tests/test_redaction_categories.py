@@ -26,6 +26,25 @@ from xsgent.redaction_categories import (
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "xsgent"
 
 
+def _engine_irreversible_placeholders() -> set[str]:
+    engine = ast.parse((SRC_ROOT / "redact_engine.py").read_text(encoding="utf-8"))
+    return {
+        marker
+        for node in ast.walk(engine)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        for marker in re.findall(r"<REDACTED:[a-z_]+>", node.value)
+    }
+
+
+def test_browser_irreversible_placeholder_contract_matches_engine() -> None:
+    """Compare the closed preview grammar with all engine literal placeholders."""
+    js = (SRC_ROOT / "web/static/js/redact_preview_state.js").read_text(encoding="utf-8")
+    match = re.search(r"const IRREVERSIBLE_PATTERN = /\^<REDACTED:\(\?:([a-z_|]+)\)>\$/;", js)
+    assert match is not None, "preview marker grammar changed; review the contract"
+    accepted = {f"<REDACTED:{kind}>" for kind in match.group(1).split("|")}
+    assert accepted == _engine_irreversible_placeholders()
+
+
 def test_browser_redaction_category_contract_matches_python() -> None:
     """Strict JSON literals in the ES module are easy to compare without Node."""
     js = (SRC_ROOT / "web/static/js/redaction_categories.js").read_text(encoding="utf-8")
@@ -128,9 +147,13 @@ def test_actual_scanner_kinds_survive_live_telemetry_projection() -> None:
         "google_api_key": "AIza" + "A" * 35,
         "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl1234",
     }
+    markers: set[str] = set()
     for engine_kind, sample in fixtures.items():
         result = redact(sample, policy_snapshot=policy, scope=RedactionScope())
         assert engine_kind in result.counts
+        markers.update(
+            segment.text for segment in result.segments if segment.kind == "irreversible"
+        )
         event = safe_privacy_event(
             {"type": "privacy/request_sent", "counts": result.counts, "processing_ms": 0.125}
         )
@@ -140,6 +163,10 @@ def test_actual_scanner_kinds_survive_live_telemetry_projection() -> None:
         assert canonical is not None
         assert event["counts"][canonical] == result.counts[engine_kind]
     assert {canonical_redaction_category(k) for k in fixtures} == SAFE_REDACTION_CATEGORIES - {"ip"}
+    # NFKC-invalid netloc takes the malformed-URL fail-closed branch.
+    malformed = redact("https://x／y.invalid/path", policy_snapshot=policy, scope=RedactionScope())
+    markers.update(segment.text for segment in malformed.segments if segment.kind == "irreversible")
+    assert markers == _engine_irreversible_placeholders()
 
 
 def test_category_projection_aggregates_legacy_without_raw_labels() -> None:
