@@ -4,6 +4,7 @@
 - 基线：本地 `fe7bb23`（v0.33.0），技术栈保持原生 ES Module / CSS / HTML，无前端构建链。
 - 范围：Web、移动浏览器及复用 Web 的 Desktop 窗口；CLI/TUI 共享操作语义、状态与危险操作规则，不强行共享像素样式。
 - 与 [内核契约](kernel-contract.md) 同级；[0040 Web 可靠性计划](../designs/0040-web-reliability-implementation-PLAN.md)、[0041 外观预设包](../designs/0041-web-appearance-preset-packs-implementation-PLAN.md) 是实施记录，不替代本规范。
+- 存量整改依据：[2026-12-30 UI 契约审计与功能分区实施计划](../research/audit-cases/1230-web-ui-contract-audit.md)。该报告包含实测证据和整改步骤，不代表规范已全部落地。
 - 关键词：**必须**为合入门禁；**建议**为默认设计选择；例外需记录理由、影响及回归证据。安全、权限、数据一致性和可访问性优先于皮肤效果。
 
 ## 0. 先看这十条
