@@ -526,3 +526,43 @@
 :root[data-variant="comic"] .donut-center-val {
   fill: var(--accent, #ffd60a);
 }
+
+/* Comic 变体：保持斜切纯黑条纹画布不叠加星云雾，弹窗与浮层采用干脆漫画切入 */
+:root[data-variant="comic"] #center-stage::before,
+:root[data-variant="comic"] #center-stage::after {
+  display: none;
+}
+@keyframes comic-dialog-enter {
+  from { opacity: 0; transform: translate3d(-10px, 8px, 0) scale(.94) skewX(-2deg); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes comic-popover-enter {
+  from { opacity: 0; transform: translate3d(-6px, -4px, 0) scale(.95); }
+  to   { opacity: 1; transform: none; }
+}
+:root[data-variant="comic"] dialog[open] {
+  animation: comic-dialog-enter 180ms cubic-bezier(.16, 1, .3, 1) both;
+}
+:root[data-variant="comic"] .menu:popover-open,
+:root[data-variant="comic"] .effort-popover,
+:root[data-variant="comic"] .ctx-popover,
+:root[data-variant="comic"] .perm-popover {
+  animation: comic-popover-enter 140ms cubic-bezier(.16, 1, .3, 1) both;
+}
+:root[data-variant="comic"] .effort-popover,
+:root[data-variant="comic"] .ctx-popover {
+  background: #0d0d12;
+  border: 2px solid #fafafa;
+  border-radius: 2px;
+  box-shadow: 6px 6px 0 var(--primary, #e60012);
+}
+:root[data-variant="comic"] .effort-gauge-wrap {
+  background: #08080a;
+  border: 1.5px solid #2e2e36;
+  border-radius: 2px;
+}
+:root[data-variant="comic"] .effort-needle-blade {
+  fill: var(--accent, #ffd60a);
+}
+
+

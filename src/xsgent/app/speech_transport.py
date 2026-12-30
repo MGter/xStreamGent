@@ -5,6 +5,7 @@ import base64
 import inspect
 import json
 import logging
+import struct
 import threading
 import uuid
 from collections.abc import Callable
@@ -17,6 +18,13 @@ DOUBAO_REALTIME_WSS_URL = (
 DOUBAO_DEFAULT_MODEL = "seed-asr-realtime-2.0"
 DOUBAO_DEFAULT_TIER = "medium"
 DOUBAO_DELAY_BY_TIER = {"fast": "low", "medium": "medium", "accurate": "high"}
+
+DEEPSEEK_ASR_OFFICIAL_HOST = "api.deepseek.com"
+DEEPSEEK_ASR_URL = f"https://{DEEPSEEK_ASR_OFFICIAL_HOST}/v1/tools/asr"
+DEEPSEEK_ASR_DEFAULT_MODEL = "deepseek-asr"
+DEEPSEEK_ASR_MAX_DURATION_SECONDS = 120.0
+DEEPSEEK_ASR_MAX_PCM_BYTES = int(DEEPSEEK_ASR_MAX_DURATION_SECONDS * 16000 * 2)
+DEEPSEEK_ASR_MAX_FILE_BYTES = 8 * 1024 * 1024
 
 MAX_SPEECH_UPSTREAM_CONNECTIONS = 8
 MAX_SPEECH_UPSTREAM_MESSAGE_BYTES = 128 * 1024
@@ -84,6 +92,77 @@ def speech_endpoint(raw: Any) -> str:
     return DOUBAO_REALTIME_WSS_URL
 
 
+def deepseek_asr_endpoint(raw: Any) -> str:
+    # Exactly one complete URL is authorized to receive the DeepSeek Bearer key.
+    if not isinstance(raw, str):
+        raise ValueError("DeepSeek 语音识别仅允许完整官方 HTTPS 地址")
+    if raw.strip() not in ("", DEEPSEEK_ASR_URL):
+        raise ValueError("DeepSeek 语音识别仅允许完整官方 HTTPS 地址")
+    return DEEPSEEK_ASR_URL
+
+
+def encode_pcm16_wav(pcm_bytes: bytes, *, sample_rate: int = 16000) -> bytes:
+    """Wrap mono 16-bit signed little-endian PCM bytes in a standard 44-byte WAV header."""
+    if not isinstance(pcm_bytes, (bytes, bytearray)) or len(pcm_bytes) % 2:
+        raise ValueError("音频必须为 16-bit PCM 对齐字节")
+    data_size = len(pcm_bytes)
+    if data_size + 44 > DEEPSEEK_ASR_MAX_FILE_BYTES:
+        raise ValueError("WAV 音频超出 DeepSeek 8 MiB 上限")
+    channels = 1
+    bits_per_sample = 16
+    byte_rate = sample_rate * channels * (bits_per_sample // 8)
+    block_align = channels * (bits_per_sample // 8)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,  # PCM
+        channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        data_size,
+    )
+    return header + bytes(pcm_bytes)
+
+
+def encode_deepseek_asr_multipart(wav_bytes: bytes) -> tuple[str, bytes]:
+    """Encode a single-file multipart/form-data payload for DeepSeek ASR."""
+    boundary = f"----xsgent-asr-{uuid.uuid4().hex}"
+    head = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
+        "Content-Type: audio/wav\r\n\r\n"
+    ).encode("ascii")
+    tail = f"\r\n--{boundary}--\r\n".encode("ascii")
+    return f"multipart/form-data; boundary={boundary}", head + wav_bytes + tail
+
+
+def decode_deepseek_asr_response(raw: bytes) -> dict[str, Any]:
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_SPEECH_UPSTREAM_MESSAGE_BYTES:
+        raise SpeechProtocolError("语音服务响应超出上限")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise SpeechProtocolError("语音服务响应格式异常") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+        raise SpeechProtocolError("语音服务响应缺少 text 字段")
+    return payload
+
+
+class SpeechHttpStatusError(RuntimeError):
+    """Non-2xx HTTP response from a bounded speech endpoint (body never echoed)."""
+
+    def __init__(self, status_code: int):
+        super().__init__(f"speech upstream status {status_code}")
+        self.status_code = status_code
+
+
 def speech_key(raw: Any) -> str:
     if not isinstance(raw, str):
         raise ValueError("语音密钥格式不合法")
@@ -120,12 +199,16 @@ def decode_speech_event(raw: Any) -> dict[str, Any]:
 
 
 def connection_error_kind(exc: Exception) -> str:
-    status = getattr(getattr(exc, "response", None), "status_code", None)
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
     if status in (401, 403):
         return "auth"
     if status == 429:
         return "rate_limit"
     if isinstance(status, int) and 300 <= status < 400:
+        return "protocol"
+    if isinstance(status, int) and 400 <= status < 600:
         return "protocol"
     if isinstance(exc, SpeechProtocolError):
         return "protocol"
@@ -182,3 +265,62 @@ def connect_speech_upstream(
             options["proxy"] = None
         ws_connect = NoRedirectSpeechConnect
     return ws_connect(endpoint, **options)
+
+
+async def transcribe_deepseek_asr(
+    endpoint: str,
+    api_key: str,
+    wav_bytes: bytes,
+    *,
+    timeout_seconds: float,
+    http_post: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Upload a bounded WAV buffer to DeepSeek's official ASR tool endpoint.
+
+    No redirects, no disk writes, bounded response read, and zero payload logging.
+    """
+    import asyncio
+
+    url = deepseek_asr_endpoint(endpoint)
+    key = speech_key(api_key)
+    if not key:
+        raise ValueError("缺少语音密钥")
+    if not isinstance(wav_bytes, (bytes, bytearray)) or not wav_bytes:
+        raise ValueError("缺少待上传音频")
+    if len(wav_bytes) > DEEPSEEK_ASR_MAX_FILE_BYTES:
+        raise ValueError("WAV 音频超出 DeepSeek 8 MiB 上限")
+    content_type, body = encode_deepseek_asr_multipart(bytes(wav_bytes))
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": content_type,
+        "Accept": "application/json",
+    }
+    if http_post is not None:
+        res = http_post(url, headers=headers, body=body, timeout=timeout_seconds)
+        if inspect.isawaitable(res):
+            status, raw = await res
+        else:
+            status, raw = res
+    else:
+        import httpx2
+
+        async with asyncio.timeout(timeout_seconds):
+            async with (
+                httpx2.AsyncClient(
+                    follow_redirects=False,
+                    timeout=httpx2.Timeout(timeout_seconds),
+                ) as client,
+                client.stream("POST", url, headers=headers, content=body) as response,
+            ):
+                status = response.status_code
+                if not 200 <= status < 300:
+                    raise SpeechHttpStatusError(status)
+                content = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(content) + len(chunk) > MAX_SPEECH_UPSTREAM_MESSAGE_BYTES:
+                        raise SpeechProtocolError("语音服务响应超出上限")
+                    content.extend(chunk)
+                raw = bytes(content)
+    if not 200 <= status < 300:
+        raise SpeechHttpStatusError(status)
+    return decode_deepseek_asr_response(raw)

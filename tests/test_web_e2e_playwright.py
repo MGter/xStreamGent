@@ -431,24 +431,30 @@ def test_web_e2e_permission_popover_real_state_and_stale_confirmation(
             assert pop.get_by_role("radio", name="工作区可写", exact=False).get_attribute(
                 "aria-checked"
             ) == "true"
-            assert pop.get_by_role("button", name="允许联网", exact=True).is_disabled()
-            pop.get_by_role("switch").click()
-            pop.locator('[role="switch"][aria-checked="true"]').wait_for()
+            net_switch = pop.get_by_role("switch", name="允许沙箱内联网", exact=False)
+            strict_switch = pop.get_by_role("switch", name="请求严格隔离", exact=False)
+            assert net_switch.is_disabled()
+            strict_switch.click()
+            pop.locator('[role="switch"][aria-checked="true"]').filter(
+                has_text="请求严格隔离"
+            ).wait_for()
             assert server.store.load(first.id).permission.strict_isolation
             assert pop.get_by_role("radio", name="完全访问", exact=False).is_disabled()
-            pop.get_by_role("button", name="允许联网", exact=True).click()
+            net_switch.click()
             page.locator("dialog.small").get_by_role("button", name="允许联网", exact=True).click()
-            pop.locator('button.perm-net-btn[aria-pressed="true"]').filter(
-                has_text="允许联网"
+            pop.locator('[role="switch"][aria-checked="true"]').filter(
+                has_text="允许沙箱内联网"
             ).wait_for()
             assert server.store.load(first.id).permission.network_mode == "allow"
             pop.get_by_role("button", name="清除本会话「始终允许」规则").click()
             page.get_by_role("button", name="清除规则", exact=True).click()
             page.get_by_text("已撤销 1 条本会话审批规则").wait_for()
             assert not server.store.load(first.id).approval_rules
-            pop.get_by_role("switch").click()
+            strict_switch.click()
             page.get_by_role("button", name="关闭严格隔离", exact=True).click()
-            pop.locator('[role="switch"][aria-checked="false"]').wait_for()
+            pop.locator('[role="switch"][aria-checked="false"]').filter(
+                has_text="请求严格隔离"
+            ).wait_for()
             assert not server.store.load(first.id).permission.strict_isolation
             # A pending full-access confirmation cannot change either session after navigation.
             pop.get_by_role("radio", name="完全访问", exact=False).click()

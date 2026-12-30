@@ -16,7 +16,7 @@ const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
 const WORKSPACE_ROOT = path.resolve(process.env.XSGENT_ROOT || process.cwd());
 const STATIC_DIR = path.resolve(WORKSPACE_ROOT, "src/xsgent/web/static");
-const APP_VERSION = "0.24.1";
+const APP_VERSION = "0.24.2";
 const PREVIEW_LIMIT = 256 * 1024;
 
 // ---- Actions, Keymap & Slash Commands ---------------------------------------
@@ -151,20 +151,43 @@ const PROVIDER_PRESETS = [
 
 const GEMINI_DEFAULT_MODELS = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"];
 
+const DEEPSEEK_ASR_URL = "https://api.deepseek.com/v1/tools/asr";
+const DEEPSEEK_ASR_HOST = "api.deepseek.com";
+const DEEPSEEK_ASR_MAX_SECONDS = 120;
+const DEEPSEEK_ASR_MAX_PCM_BYTES = DEEPSEEK_ASR_MAX_SECONDS * 16000 * 2;
+const DEEPSEEK_ASR_MAX_RESPONSE_BYTES = 128 * 1024;
+
 const SPEECH_PRESETS = [
   {
     id: "volcengine-doubao-realtime",
     company: "火山引擎",
     label: "豆包语音 · 实时识别",
     protocol: "doubao-asr-realtime",
-    endpoint: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel",
+    endpoint: "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime",
     lockedHost: "openspeech.bytedance.com",
-    model: "bigmodel",
+    model: "seed-asr-realtime-2.0",
     tier: "medium",
     autoPunctuate: true,
     tierSupported: false,
     autoPunctuateSupported: false,
     requiresKey: true,
+    streaming: true,
+  },
+  {
+    id: "deepseek-asr",
+    company: "DeepSeek",
+    label: "DeepSeek · 语音转文字（文件上传）",
+    protocol: "deepseek-asr",
+    endpoint: DEEPSEEK_ASR_URL,
+    lockedHost: DEEPSEEK_ASR_HOST,
+    model: "deepseek-asr",
+    tier: "medium",
+    autoPunctuate: true,
+    tierSupported: false,
+    autoPunctuateSupported: false,
+    requiresKey: true,
+    streaming: false,
+    maxDurationSeconds: DEEPSEEK_ASR_MAX_SECONDS,
   },
 ];
 
@@ -554,6 +577,109 @@ function mergeSavedSourceStore(prevStore, incoming, expectedVersion) {
   };
 }
 
+function encodePcm16Wav(pcmBuffer, sampleRate = 16000) {
+  const dataSize = pcmBuffer.length;
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0, 4, "ascii");
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write("WAVE", 8, 4, "ascii");
+  header.write("fmt ", 12, 4, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28); // byteRate
+  header.writeUInt16LE(2, 32); // blockAlign
+  header.writeUInt16LE(16, 34); // bitsPerSample
+  header.write("data", 36, 4, "ascii");
+  header.writeUInt32LE(dataSize, 40);
+  return Buffer.concat([header, pcmBuffer]);
+}
+
+function resolveActiveSpeechSource() {
+  const store = runtimeSettings.speechSources;
+  if (!store?.enabled || !Array.isArray(store.sources)) return null;
+  const source = store.sources.find(
+    (item) => item.id === store.defaultSourceId && item.enabled !== false && String(item.apiKey || "").trim()
+  );
+  return source ? { ...source, apiKey: String(source.apiKey).trim() } : null;
+}
+
+async function transcribeDeepSeekAsr(apiKey, wavBuffer, { signal, timeoutMs = 35_000 } = {}) {
+  const key = String(apiKey || "").trim();
+  if (!key) {
+    const err = new Error("missing_key");
+    err.errorKind = "missing_key";
+    throw err;
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const form = new FormData();
+    form.append("file", new Blob([wavBuffer], { type: "audio/wav" }), "speech.wav");
+    const response = await fetch(DEEPSEEK_ASR_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+      },
+      body: form,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const err = new Error("redirect_blocked");
+      err.errorKind = "protocol";
+      throw err;
+    }
+    if (response.status === 401 || response.status === 403) {
+      const err = new Error("auth_failed");
+      err.errorKind = "auth";
+      throw err;
+    }
+    if (response.status === 429) {
+      const err = new Error("rate_limited");
+      err.errorKind = "rate_limit";
+      throw err;
+    }
+    if (!response.ok) {
+      const err = new Error(`http_${response.status}`);
+      err.errorKind = "protocol";
+      throw err;
+    }
+    const raw = await response.text();
+    if (Buffer.byteLength(raw, "utf8") > DEEPSEEK_ASR_MAX_RESPONSE_BYTES) {
+      const err = new Error("response_too_large");
+      err.errorKind = "protocol";
+      throw err;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      const err = new Error("invalid_json");
+      err.errorKind = "protocol";
+      throw err;
+    }
+    if (!payload || typeof payload !== "object" || typeof payload.text !== "string") {
+      const err = new Error("missing_text");
+      err.errorKind = "protocol";
+      throw err;
+    }
+    return payload;
+  } catch (err) {
+    if (err?.errorKind) throw err;
+    const wrapped = new Error(err?.name === "AbortError" ? "timeout" : "network");
+    wrapped.errorKind = err?.name === "AbortError" ? "timeout" : "network";
+    throw wrapped;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
 const fetchedModelsByProvider = new Map();
 
 function providerCacheKey(provider) {
@@ -799,12 +925,42 @@ function ensureDefaultSession() {
   return [...sessions.values()][0];
 }
 
+function resolveContextWindowTokens(modelName) {
+  const profiles = runtimeSettings.modelContextProfiles;
+  const rawModel = String(modelName || runtimeSettings.model || "").trim();
+  const candidates = [];
+  if (rawModel) {
+    candidates.push(rawModel);
+    if (rawModel.includes("/")) {
+      const [prefix, ...rest] = rawModel.split("/");
+      const bare = rest.join("/");
+      const matched = runtimeSettings.providers.find(
+        (p) => p.id === prefix || p.name === prefix
+      );
+      if (matched) candidates.push(`${matched.id}/${bare}`, `${matched.name}/${bare}`);
+      candidates.push(bare);
+    } else {
+      const resolved = resolveModelTarget(rawModel);
+      if (resolved?.providerId) candidates.push(`${resolved.providerId}/${rawModel}`);
+      candidates.push(`default/${rawModel}`);
+    }
+  }
+  if (profiles && typeof profiles === "object") {
+    for (const key of candidates) {
+      const entry = profiles[key];
+      const w = Number(entry?.window_tokens);
+      if (Number.isInteger(w) && w >= 4096) return w;
+    }
+  }
+  return 128_000;
+}
+
 function buildMeta(session) {
   const permInfo = PERMISSION_PRESETS[session.permission.preset] || PERMISSION_PRESETS["workspace-write"];
   const modelName = session.model || runtimeSettings.model;
   const resolvedTarget = resolveModelTarget(modelName);
   const effortKey = session.reasoningEffort || runtimeSettings.reasoningEffort || "auto";
-  const maxCtx = 128_000;
+  const maxCtx = resolveContextWindowTokens(modelName);
   const usedCtx = session.usage.prompt || session.messages.reduce((sum, m) => sum + Math.ceil((m.content?.length || 0) / 4), 0);
   const ratio = Math.min(1, Number((usedCtx / maxCtx).toFixed(4)));
   const lastRate = session.series.length ? session.series[session.series.length - 1].tokPerSec : null;
@@ -889,7 +1045,7 @@ function buildMetrics(session) {
   const avgTtftMs = ttfts.length ? Math.round(ttfts.reduce((a, b) => a + b, 0) / ttfts.length) : null;
   const sortedTtft = [...ttfts].sort((a, b) => a - b);
   const p95TtftMs = sortedTtft.length ? sortedTtft[Math.floor(sortedTtft.length * 0.95)] : null;
-  const maxCtx = 128_000;
+  const maxCtx = resolveContextWindowTokens(session.model || runtimeSettings.model);
   const currentCtx = session.usage.prompt || session.messages.reduce((sum, m) => sum + Math.ceil((m.content?.length || 0) / 4), 0);
   const hitRate = session.usage.prompt > 0 ? Number((session.usage.cached / session.usage.prompt).toFixed(4)) : null;
 
@@ -907,6 +1063,9 @@ function buildMetrics(session) {
       hitRate,
       cachedTokens: session.usage.cached,
       uncachedTokens: Math.max(0, session.usage.prompt - session.usage.cached),
+      mainCachedTokens: session.usage.cached,
+      mainPromptTokens: session.usage.prompt,
+      mainObservedPromptTokens: session.usage.prompt,
       breakCount: 0,
       breaks: [],
     },
@@ -917,6 +1076,8 @@ function buildMetrics(session) {
       avgTtftMs,
       p95TtftMs,
       requestCount: series.length,
+      mainRequestCount: series.length,
+      auxRequestCount: 0,
     },
     context: {
       current: currentCtx,
@@ -2806,7 +2967,81 @@ async function handleRpc(client, op, args = {}) {
     case "providers.test":
       return testProviderConnection(args.provider || {});
 
-    case "speech.test":
+    case "speech.test": {
+      const draft = args.draft && typeof args.draft === "object" ? args.draft : {};
+      const mode = args.mode === "sample" ? "sample" : "connect";
+      if (draft.protocol === "deepseek-asr") {
+        const endpoint = String(draft.endpoint || "").trim() || DEEPSEEK_ASR_URL;
+        if (endpoint !== DEEPSEEK_ASR_URL) {
+          return {
+            ok: false,
+            kind: "speech",
+            mode,
+            targetHost: "",
+            billed: false,
+            errorKind: "protocol",
+            message: "DeepSeek 语音识别仅允许完整官方 HTTPS 地址",
+          };
+        }
+        const saved = (runtimeSettings.speechSources?.sources || []).find(
+          (item) => item.id === draft.id && item.protocol === "deepseek-asr" && item.endpoint === DEEPSEEK_ASR_URL
+        );
+        const key = draft.clearApiKey
+          ? ""
+          : String(draft.apiKey || "").trim() || String(saved?.apiKey || "").trim();
+        if (!key) {
+          return {
+            ok: false,
+            kind: "speech",
+            mode,
+            targetHost: DEEPSEEK_ASR_HOST,
+            billed: false,
+            errorKind: "auth",
+            message: "请先填写 DeepSeek API Key",
+          };
+        }
+        try {
+          const sampleWav = encodePcm16Wav(Buffer.alloc(3200), 16000);
+          await transcribeDeepSeekAsr(key, sampleWav, { timeoutMs: 12_000 });
+          return {
+            ok: true,
+            kind: "speech",
+            mode,
+            targetHost: DEEPSEEK_ASR_HOST,
+            billed: true,
+            message: "已向 DeepSeek ASR 上传 0.1 秒固定静音 WAV 并收到合法响应，不表示识别准确率",
+          };
+        } catch (err) {
+          const kind = err?.errorKind || "network";
+          const messages = {
+            auth: "鉴权失败，请确认使用有效的 DeepSeek API Key",
+            rate_limit: "语音服务限流，请稍后重试",
+            protocol: "语音服务协议异常或重定向被拒绝",
+            timeout: "连接 DeepSeek 语音服务超时",
+            network: "无法连接 DeepSeek 语音服务",
+          };
+          return {
+            ok: false,
+            kind: "speech",
+            mode,
+            targetHost: DEEPSEEK_ASR_HOST,
+            billed: true,
+            errorKind: kind,
+            message: messages[kind] || "语音测试失败",
+          };
+        }
+      }
+      return {
+        ok: false,
+        kind: "speech",
+        mode,
+        targetHost: "",
+        billed: false,
+        errorKind: "protocol",
+        message: "当前轻量预览模式仅内置 DeepSeek ASR 直连测试；豆包实时 WSS 请使用 xsgent web",
+      };
+    }
+
     case "search.test":
       return {
         ok: false,
@@ -3166,23 +3401,159 @@ wssTerminal.on("connection", (ws, request) => {
 });
 
 wssSpeech.on("connection", (ws) => {
-  ws.on("message", (raw) => {
-    let recordingId;
-    try {
-      const parsed = JSON.parse(String(raw));
-      recordingId = parsed?.recordingId;
-    } catch {
-      // ignore
+  let state = "init";
+  let recordingId = "";
+  let activeSource = null;
+  let chunks = [];
+  let totalBytes = 0;
+  let uploadAbort = null;
+
+  const sendJson = (payload) => {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify(payload));
     }
-    ws.send(
-      JSON.stringify({
-        type: "error",
-        code: "SPEECH_NOT_CONFIGURED",
-        message: "尚未启用或配置默认语音来源",
-        ...(recordingId ? { recordingId } : {}),
-      })
-    );
+  };
+  const sendError = (code, message) => {
+    sendJson({
+      type: "error",
+      code,
+      message,
+      ...(recordingId ? { recordingId } : {}),
+    });
     ws.close();
+  };
+
+  const finishUpload = async () => {
+    if (state !== "recording") return;
+    state = "uploading";
+    if (!totalBytes) {
+      sendError("EMPTY_RECORDING", "本次录音未收到音频");
+      return;
+    }
+    const pcm = Buffer.concat(chunks, totalBytes);
+    chunks = [];
+    totalBytes = 0;
+    const wav = encodePcm16Wav(pcm, 16000);
+    uploadAbort = new AbortController();
+    try {
+      const payload = await transcribeDeepSeekAsr(activeSource.apiKey, wav, {
+        signal: uploadAbort.signal,
+        timeoutMs: 38_000,
+      });
+      if (state !== "uploading") return;
+      const text = String(payload.text || "").split(activeSource.apiKey).join("[REDACTED]");
+      if (text) {
+        sendJson({
+          type: "final",
+          recordingId,
+          itemId: "deepseek-1",
+          text,
+        });
+      }
+      state = "done";
+      sendJson({
+        type: "closed",
+        recordingId,
+        reason: "completed",
+        finalText: text,
+      });
+      ws.close();
+    } catch (err) {
+      if (state !== "uploading") return;
+      const kind = err?.errorKind || "network";
+      const map = {
+        auth: ["UPSTREAM_AUTH_ERROR", "语音服务鉴权失败，请检查 DeepSeek API Key"],
+        rate_limit: ["UPSTREAM_RATE_LIMIT", "语音服务限流，请稍后重试"],
+        protocol: ["UPSTREAM_PROTOCOL_ERROR", "DeepSeek 语音服务响应格式异常"],
+        timeout: ["UPSTREAM_IO_TIMEOUT", "DeepSeek 语音识别上传或响应超时"],
+        network: ["UPSTREAM_IO_ERROR", "语音服务连接或上传异常"],
+      };
+      const [code, message] = map[kind] || map.network;
+      state = "done";
+      sendError(code, message);
+    } finally {
+      uploadAbort = null;
+    }
+  };
+
+  ws.on("message", (raw, isBinary) => {
+    if (isBinary) {
+      if (state !== "recording") {
+        sendError("INVALID_AUDIO_STATE", "当前录音状态不允许音频");
+        return;
+      }
+      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      if (!buf.length || buf.length % 2 !== 0) {
+        sendError("INVALID_AUDIO_FRAME", "音频必须是非空 PCM16 对齐帧");
+        return;
+      }
+      if (totalBytes + buf.length > DEEPSEEK_ASR_MAX_PCM_BYTES) {
+        sendError("AUDIO_TOTAL_LIMIT", "音频总量超出 120 秒上限");
+        return;
+      }
+      chunks.push(buf);
+      totalBytes += buf.length;
+      return;
+    }
+
+    let msg;
+    try {
+      msg = JSON.parse(String(raw));
+    } catch {
+      sendError("INVALID_CONTROL_FRAME", "非法语音控制消息");
+      return;
+    }
+    if (state === "init") {
+      recordingId = typeof msg?.recordingId === "string" ? msg.recordingId : "";
+      if (msg?.type !== "start" || !recordingId) {
+        sendError("INVALID_START_FRAME", "首帧必须为 start 控制消息");
+        return;
+      }
+      const source = resolveActiveSpeechSource();
+      if (!source) {
+        sendError("SPEECH_NOT_CONFIGURED", "尚未启用或配置默认语音来源");
+        return;
+      }
+      if (source.protocol !== "deepseek-asr") {
+        sendError("SPEECH_NOT_CONFIGURED", "当前轻量预览环境支持 DeepSeek ASR；豆包实时 WSS 请运行 xsgent web");
+        return;
+      }
+      activeSource = source;
+      state = "recording";
+      sendJson({
+        type: "ready",
+        recordingId,
+        mode: "batch",
+        maxDurationSeconds: DEEPSEEK_ASR_MAX_SECONDS,
+      });
+      return;
+    }
+
+    if (msg?.recordingId !== recordingId) {
+      sendError("INVALID_CONTROL_FRAME", "控制消息与当前录音不匹配");
+      return;
+    }
+    if (msg.type === "cancel") {
+      state = "cancelled";
+      chunks = [];
+      totalBytes = 0;
+      uploadAbort?.abort();
+      sendJson({ type: "closed", recordingId, reason: "cancelled", finalText: "" });
+      ws.close();
+      return;
+    }
+    if (msg.type === "stop") {
+      void finishUpload();
+      return;
+    }
+    sendError("INVALID_CONTROL_FRAME", "非法语音控制消息");
+  });
+
+  ws.on("close", () => {
+    state = "closed";
+    chunks = [];
+    totalBytes = 0;
+    uploadAbort?.abort();
   });
 });
 

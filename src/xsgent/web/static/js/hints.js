@@ -47,6 +47,7 @@ export function showHints({ letterOf, activate }) {
   scope.append(layer);
   let typed = "";
   const onKey = (event) => {
+    if (typeof event.key !== "string" || !event.key) return;
     if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
     event.preventDefault();
     event.stopImmediatePropagation();

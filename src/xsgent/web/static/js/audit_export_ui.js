@@ -1,6 +1,6 @@
 // Two-stage audit export. UI never receives raw report bytes before explicit download.
 import { auditExportReducer, buildExportPayload, createInitialAuditExportState } from "./audit_export_state.js";
-import { h } from "./util.js";
+import { h, makeDialogDraggable } from "./util.js";
 
 async function auditRequest(path, payload, method = "POST") {
   const res = await fetch(path, {
@@ -220,8 +220,9 @@ export function openAuditExport() {
         state.loading ? "正在处理…" : error || state.error || ""));
   }
 
-  dlg.append(h("header", {}, h("strong", {}, "作用域审计导出"), button("关闭", () => dlg.close())),
-    body);
+  const header = h("header", {}, h("strong", {}, "作用域审计导出"), button("关闭", () => dlg.close()));
+  dlg.append(header, body);
+  makeDialogDraggable(dlg, header);
   dlg.addEventListener("close", () => { closed = true; dlg.remove(); });
   document.body.append(dlg);
   render();

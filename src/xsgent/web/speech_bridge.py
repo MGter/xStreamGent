@@ -20,8 +20,11 @@ from typing import Any
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from xsgent.app.sources import DOUBAO_REALTIME_PROTOCOL
+from xsgent.app.sources import DEEPSEEK_ASR_PROTOCOL, DOUBAO_REALTIME_PROTOCOL
 from xsgent.app.speech_transport import (
+    DEEPSEEK_ASR_DEFAULT_MODEL,
+    DEEPSEEK_ASR_MAX_DURATION_SECONDS,
+    DEEPSEEK_ASR_MAX_PCM_BYTES,
     DOUBAO_DEFAULT_MODEL,
     DOUBAO_DEFAULT_TIER,
     MAX_SPEECH_UPSTREAM_CONNECTIONS,
@@ -30,11 +33,14 @@ from xsgent.app.speech_transport import (
     connect_speech_upstream,
     connection_error_kind,
     decode_speech_event,
+    deepseek_asr_endpoint,
+    encode_pcm16_wav,
     speech_audio_event,
     speech_close_event,
     speech_create_event,
     speech_endpoint,
     speech_key,
+    transcribe_deepseek_asr,
 )
 
 MAX_CONCURRENT_RECORDINGS_PER_SESSION = 1
@@ -214,6 +220,250 @@ async def _cancel_tasks(*tasks: asyncio.Task[Any]) -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def _run_deepseek_asr_bridge(
+    socket: WebSocket,
+    *,
+    session_id: str,
+    recording_id: str,
+    source_snapshot: Mapping[str, Any],
+    registry: SpeechSessionRegistry,
+    limits: SpeechBridgeLimits,
+    http_post: Callable[..., Any] | None = None,
+) -> None:
+    """In-memory PCM16 capture -> WAV upload bridge for DeepSeek non-streaming ASR."""
+
+    async def error(code: str, message: str, final_text: str = "") -> None:
+        await _send_json_safe(
+            socket,
+            {
+                "type": "error",
+                "recordingId": recording_id,
+                "code": code,
+                "message": message,
+                "finalText": final_text,
+            },
+            limits.io_timeout_seconds,
+        )
+
+    try:
+        endpoint = deepseek_asr_endpoint(source_snapshot.get("endpoint", ""))
+        api_key = speech_key(source_snapshot.get("api_key", ""))
+        model = source_snapshot.get("model", DEEPSEEK_ASR_DEFAULT_MODEL)
+        if model != DEEPSEEK_ASR_DEFAULT_MODEL:
+            raise ValueError("invalid deepseek speech model")
+    except (ValueError, UnicodeError):
+        await error("INVALID_SPEECH_SOURCE", "语音来源协议、端点或字段不合法")
+        return
+    if not api_key:
+        await error("MISSING_SPEECH_KEY", "语音来源缺少 DeepSeek API Key")
+        return
+    if not registry.acquire(session_id, recording_id):
+        await error("CONCURRENT_RECORDING_LIMIT", "语音服务并发已满，请先停止旧录音或稍后重试")
+        return
+
+    max_duration = min(limits.max_duration_seconds, DEEPSEEK_ASR_MAX_DURATION_SECONDS)
+    max_pcm_bytes = min(
+        limits.max_audio_bytes,
+        DEEPSEEK_ASR_MAX_PCM_BYTES,
+        int(max_duration * 16000 * 2),
+    )
+    upload_timeout = max(limits.tail_timeout_seconds, 35.0)
+
+    def redact(text: str) -> str:
+        return text.replace(api_key, "[REDACTED]")
+
+    pcm = bytearray()
+    started = time.monotonic()
+    stopped_by_client = False
+    try:
+        await _send_json(
+            socket,
+            {
+                "type": "ready",
+                "recordingId": recording_id,
+                "mode": "batch",
+                "maxDurationSeconds": int(max_duration),
+            },
+            limits.io_timeout_seconds,
+        )
+
+        # Phase 1: buffer 16kHz mono PCM16 frames strictly in memory until stop/limit.
+        while True:
+            remaining = max_duration - (time.monotonic() - started)
+            if remaining <= 0:
+                break
+            try:
+                async with asyncio.timeout(min(remaining, limits.idle_timeout_seconds)):
+                    msg = await socket.receive()
+            except TimeoutError:
+                if pcm:
+                    break
+                raise _BridgeError("EMPTY_RECORDING", "本次录音未收到音频") from None
+            except (RuntimeError, WebSocketDisconnect, OSError) as exc:
+                raise _ClientGone from exc
+
+            if msg.get("type") == "websocket.disconnect":
+                raise _ClientGone
+            if msg.get("type") != "websocket.receive":
+                raise _BridgeError("INVALID_CONTROL_FRAME", "非法语音控制消息")
+            raw_bytes = msg.get("bytes")
+            if raw_bytes is not None:
+                if not isinstance(raw_bytes, bytes) or not raw_bytes or len(raw_bytes) % 2:
+                    raise _BridgeError("INVALID_AUDIO_FRAME", "音频必须是非空 PCM16 对齐帧")
+                if len(raw_bytes) > limits.max_frame_bytes:
+                    raise _BridgeError("FRAME_TOO_LARGE", "单帧音频超出上限")
+                if len(pcm) + len(raw_bytes) > max_pcm_bytes:
+                    raise _BridgeError("AUDIO_TOTAL_LIMIT", "音频总量超出 120 秒上限")
+                pcm.extend(raw_bytes)
+                continue
+
+            try:
+                ctrl = decode_speech_control(msg.get("text"))
+            except (ValueError, UnicodeError, RecursionError) as exc:
+                raise _BridgeError("INVALID_CONTROL_FRAME", "非法语音控制消息") from exc
+            if (
+                not isinstance(ctrl, dict)
+                or set(ctrl) != {"type", "recordingId"}
+                or ctrl.get("recordingId") != recording_id
+                or ctrl.get("type") not in ("stop", "cancel")
+            ):
+                raise _BridgeError("INVALID_CONTROL_FRAME", "控制消息与当前录音不匹配")
+            if ctrl["type"] == "cancel":
+                await _send_json_safe(
+                    socket,
+                    {
+                        "type": "closed",
+                        "recordingId": recording_id,
+                        "reason": "cancelled",
+                        "finalText": "",
+                    },
+                    limits.io_timeout_seconds,
+                )
+                return
+            stopped_by_client = True
+            break
+
+        if not pcm:
+            raise _BridgeError("EMPTY_RECORDING", "本次录音未收到音频")
+
+        wav_bytes = encode_pcm16_wav(bytes(pcm), sample_rate=16000)
+        pcm.clear()
+
+        # Phase 2: upload WAV while still honoring client cancel / disconnect.
+        async def watch_cancel() -> str:
+            while True:
+                try:
+                    msg = await socket.receive()
+                except (RuntimeError, WebSocketDisconnect, OSError) as exc:
+                    raise _ClientGone from exc
+                if msg.get("type") == "websocket.disconnect":
+                    raise _ClientGone
+                if msg.get("type") != "websocket.receive":
+                    continue
+                if msg.get("bytes") is not None:
+                    raise _BridgeError("INVALID_AUDIO_STATE", "当前录音状态不允许音频")
+                try:
+                    ctrl = decode_speech_control(msg.get("text"))
+                except (ValueError, UnicodeError, RecursionError) as exc:
+                    raise _BridgeError("INVALID_CONTROL_FRAME", "非法语音控制消息") from exc
+                if (
+                    isinstance(ctrl, dict)
+                    and set(ctrl) == {"type", "recordingId"}
+                    and ctrl.get("recordingId") == recording_id
+                ):
+                    if ctrl.get("type") == "cancel":
+                        return "cancelled"
+                    if ctrl.get("type") == "stop":
+                        continue
+                raise _BridgeError("INVALID_CONTROL_FRAME", "控制消息与当前录音不匹配")
+
+        upload_task = asyncio.create_task(
+            transcribe_deepseek_asr(
+                endpoint,
+                api_key,
+                wav_bytes,
+                timeout_seconds=upload_timeout,
+                http_post=http_post,
+            )
+        )
+        cancel_task = asyncio.create_task(watch_cancel())
+        try:
+            done, _ = await asyncio.wait(
+                {upload_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_task in done:
+                cancel_reason = cancel_task.result()
+                await _cancel_tasks(upload_task)
+                if cancel_reason == "cancelled":
+                    await _send_json_safe(
+                        socket,
+                        {
+                            "type": "closed",
+                            "recordingId": recording_id,
+                            "reason": "cancelled",
+                            "finalText": "",
+                        },
+                        limits.io_timeout_seconds,
+                    )
+                return
+            payload = upload_task.result()
+        except TimeoutError as exc:
+            raise _BridgeError("UPSTREAM_IO_TIMEOUT", "DeepSeek 语音识别上传或响应超时") from exc
+        except SpeechProtocolError as exc:
+            raise _BridgeError("UPSTREAM_PROTOCOL_ERROR", "DeepSeek 语音服务响应格式异常") from exc
+        except (_BridgeError, _ClientGone):
+            raise
+        except Exception as exc:
+            kind = connection_error_kind(exc)
+            codes = {
+                "auth": ("UPSTREAM_AUTH_ERROR", "语音服务鉴权失败，请检查 DeepSeek API Key"),
+                "rate_limit": ("UPSTREAM_RATE_LIMIT", "语音服务限流，请稍后重试"),
+                "protocol": ("UPSTREAM_PROTOCOL_ERROR", "语音服务协议异常或重定向被拒绝"),
+                "network": ("UPSTREAM_IO_ERROR", "语音服务连接或上传异常"),
+            }
+            raise _BridgeError(*codes[kind]) from exc
+        finally:
+            await _cancel_tasks(upload_task, cancel_task)
+
+        raw_text = payload.get("text", "")
+        if not isinstance(raw_text, str) or len(raw_text) > limits.max_transcript_chars:
+            raise _BridgeError("TRANSCRIPT_LIMIT", "转写内容不合法或超出上限")
+        try:
+            raw_text.encode("utf-8")
+        except UnicodeError as exc:
+            raise _BridgeError("UPSTREAM_PROTOCOL_ERROR", "语音服务转写字段编码不合法") from exc
+        final_text = redact(raw_text)
+        if final_text:
+            await _send_json(
+                socket,
+                {
+                    "type": "final",
+                    "recordingId": recording_id,
+                    "itemId": "deepseek-1",
+                    "text": final_text,
+                },
+                limits.io_timeout_seconds,
+            )
+        await _send_json_safe(
+            socket,
+            {
+                "type": "closed",
+                "recordingId": recording_id,
+                "reason": "completed" if stopped_by_client else "timeout",
+                "finalText": final_text,
+            },
+            limits.io_timeout_seconds,
+        )
+    except _BridgeError as exc:
+        await error(exc.code, exc.message)
+    except _ClientGone:
+        pass
+    finally:
+        pcm.clear()
+        registry.release(session_id, recording_id)
+
+
 async def run_speech_bridge(
     socket: WebSocket,
     *,
@@ -223,6 +473,7 @@ async def run_speech_bridge(
     registry: SpeechSessionRegistry,
     limits: SpeechBridgeLimits = SpeechBridgeLimits(),
     ws_connect: Callable[..., Any] | None = None,
+    http_post: Callable[..., Any] | None = None,
 ) -> None:
     """One browser recording owns one upstream session and exactly one terminal event."""
 
@@ -238,8 +489,20 @@ async def run_speech_bridge(
             "type": "error", "code": "INVALID_RECORDING_ID", "message": "录音 ID 不合法",
         }, limits.io_timeout_seconds)
         return
+    protocol = source_snapshot.get("protocol", DOUBAO_REALTIME_PROTOCOL)
+    if protocol == DEEPSEEK_ASR_PROTOCOL:
+        await _run_deepseek_asr_bridge(
+            socket,
+            session_id=session_id,
+            recording_id=recording_id,
+            source_snapshot=source_snapshot,
+            registry=registry,
+            limits=limits,
+            http_post=http_post,
+        )
+        return
     try:
-        if source_snapshot.get("protocol", DOUBAO_REALTIME_PROTOCOL) != DOUBAO_REALTIME_PROTOCOL:
+        if protocol != DOUBAO_REALTIME_PROTOCOL:
             raise ValueError("invalid speech protocol")
         # Persisted source normally resolves to the exact official URL. Repeat
         # validation here before any credential is passed to a connector.

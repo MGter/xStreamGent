@@ -36,16 +36,18 @@ import {
 import { getAvatars, openAvatarDialog } from "./avatars.js";
 import { sourceEditor } from "./source_editor.js";
 import { modelContextEditor } from "./model_context_editor.js";
-import { $, attempt, diffView, h, highlight, icon, iconButton, isFunctionKey, keyLabel, keyName, openMenu, pathSeparatorOf, toast } from "./util.js";
+import { $, attempt, diffView, h, highlight, icon, iconButton, isFunctionKey, keyLabel, keyName, makeDialogDraggable, openMenu, pathSeparatorOf, toast } from "./util.js";
 
 /**
  * 打开一个模态框；返回 dialog 元素，关闭时自动移除并调用 onclose(returnValue)。
  * guard() 返回 false 时不关（有未保存的修改）；dismiss 为真时点窗口外面也关闭。
  */
 export function modal(title, body, { className = "", buttons = [], onclose, guard = null, dismiss = false } = {}) {
+  const header = h("header", {}, h("b", {}, title), h("span.spacer"), iconButton("close", "关闭（Esc）", () => box.leave()));
   const box = h("dialog" + (className && "." + className), {},
-    h("header", {}, h("b", {}, title), h("span.spacer"), iconButton("close", "关闭（Esc）", () => box.leave())),
+    header,
     h("div.dialog-body", {}, ...body), buttons.length ? h("footer", {}, ...buttons) : null);
+  makeDialogDraggable(box, header);
   let asking = false;
   box.leave = async () => {
     if (asking) return;

@@ -151,6 +151,62 @@ export function toast(text, level = "info") {
   setTimeout(() => node.remove(), level === "info" ? 4000 : 9000);
 }
 
+/** 允许通过标题栏拖动任意原生 <dialog>（双击标题栏复位居中；使用独立 CSS translate，不干扰入场 transform）。 */
+export function makeDialogDraggable(dialog, handle = dialog?.querySelector(":scope > header")) {
+  if (!dialog || !handle) return;
+  dialog.classList.add("is-draggable");
+  let offsetX = 0;
+  let offsetY = 0;
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+  const interactiveSelector = "button, a, input, select, textarea, label, [role='button']";
+
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    if (event.target instanceof Element && event.target.closest(interactiveSelector)) return;
+    event.preventDefault();
+    handle.setPointerCapture?.(event.pointerId);
+    const rect = dialog.getBoundingClientRect();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startOx = offsetX;
+    const startOy = offsetY;
+    const minDx = startOx - rect.right + 64;
+    const maxDx = startOx + (window.innerWidth - rect.left - 64);
+    const minDy = startOy + (8 - rect.top);
+    const maxDy = startOy + (window.innerHeight - 48 - rect.top);
+
+    dialog.classList.remove("is-resetting");
+    dialog.classList.add("is-dragging");
+
+    const onMove = (move) => {
+      offsetX = Math.round(clamp(startOx + (move.clientX - startX), minDx, maxDx));
+      offsetY = Math.round(clamp(startOy + (move.clientY - startY), minDy, maxDy));
+      dialog.style.translate = `${offsetX}px ${offsetY}px`;
+    };
+    const finish = () => {
+      dialog.classList.remove("is-dragging");
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("pointerup", finish);
+      handle.removeEventListener("pointercancel", finish);
+    };
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("pointerup", finish);
+    handle.addEventListener("pointercancel", finish);
+  });
+
+  handle.addEventListener("dblclick", (event) => {
+    if (event.target instanceof Element && event.target.closest(interactiveSelector)) return;
+    if (offsetX === 0 && offsetY === 0) return;
+    offsetX = 0;
+    offsetY = 0;
+    dialog.classList.add("is-resetting");
+    dialog.style.translate = "0px 0px";
+    const clear = () => dialog.classList.remove("is-resetting");
+    dialog.addEventListener("transitionend", clear, { once: true });
+    setTimeout(clear, 260);
+  });
+}
+
 /** 执行一个异步操作，失败时弹提示；成功返回结果，失败返回 undefined。 */
 export async function attempt(promise) {
   try {
@@ -393,9 +449,10 @@ export function formatElapsed(seconds) {
 
 /** 浏览器按键 → 与 TUI 相同的键名（ctrl+o、shift+tab、f7），两边共用一份键位设置。 */
 export function keyName(event) {
+  if (typeof event?.key !== "string" || !event.key) return "";
   let base = event.key.toLowerCase();
   if (["control", "shift", "alt", "meta"].includes(base)) return "";
-  if (event.altKey && /^Key[A-Z]$/.test(event.code)) base = event.code[3].toLowerCase();
+  if (event.altKey && typeof event.code === "string" && /^Key[A-Z]$/.test(event.code)) base = event.code[3].toLowerCase();
   const names = { " ": "space", arrowup: "up", arrowdown: "down", arrowleft: "left", arrowright: "right", "/": "slash" };
   base = names[base] ?? base;
   const parts = [];

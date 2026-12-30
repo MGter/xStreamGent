@@ -336,6 +336,8 @@ function applyShellState() {
     leftSidebar.hidden = false;
     rightSidebar.hidden = false;
     backdrop.hidden = false;
+    leftSidebar.classList.remove("is-collapsed");
+    rightSidebar.classList.remove("is-collapsed");
     leftSidebar.classList.toggle("drawer-open", ui.leftOpen);
     rightSidebar.classList.toggle("drawer-open", ui.rightOpen);
     backdrop.classList.toggle("drawer-open", ui.leftOpen || ui.rightOpen);
@@ -344,15 +346,18 @@ function applyShellState() {
     leftSidebar.setAttribute("aria-hidden", String(!ui.leftOpen));
     rightSidebar.setAttribute("aria-hidden", String(!ui.rightOpen));
   } else {
+    // 桌面端保留节点并切换 is-collapsed，实现左右侧栏平滑展开/收起
+    leftSidebar.hidden = false;
+    rightSidebar.hidden = false;
     leftSidebar.classList.remove("drawer-open");
     rightSidebar.classList.remove("drawer-open");
     backdrop.classList.remove("drawer-open");
-    leftSidebar.inert = false;
-    rightSidebar.inert = false;
-    leftSidebar.removeAttribute("aria-hidden");
-    rightSidebar.removeAttribute("aria-hidden");
-    leftSidebar.hidden = !ui.leftOpen;
-    rightSidebar.hidden = !ui.rightOpen;
+    leftSidebar.classList.toggle("is-collapsed", !ui.leftOpen);
+    rightSidebar.classList.toggle("is-collapsed", !ui.rightOpen);
+    leftSidebar.inert = !ui.leftOpen;
+    rightSidebar.inert = !ui.rightOpen;
+    leftSidebar.setAttribute("aria-hidden", String(!ui.leftOpen));
+    rightSidebar.setAttribute("aria-hidden", String(!ui.rightOpen));
     backdrop.hidden = true;
   }
   leftSplitter.hidden = !ui.leftOpen;
@@ -367,6 +372,13 @@ function applyShellState() {
     drawTopbar();
   }
 }
+
+rightSidebar.addEventListener("transitionend", (event) => {
+  if (event.target === rightSidebar && event.propertyName === "width" && ui.rightOpen) {
+    inspector.syncTerminals();
+  }
+});
+requestAnimationFrame(() => requestAnimationFrame(() => shell.classList.add("shell-ready")));
 
 function setLeftOpen(open) {
   const wasOpen = ui.leftOpen;
@@ -707,6 +719,7 @@ addEventListener("keydown", (event) => {
     return;
   }
   const key = keyName(event);
+  if (!key) return;
   const inTerminal = Boolean(event.target.closest?.(".term .screen"));
   const action = Object.keys(state.keys).find((id) => state.keys[id] === key);
   const allowed = key === "shift+tab" ? event.target.classList?.contains("prompt") : true;

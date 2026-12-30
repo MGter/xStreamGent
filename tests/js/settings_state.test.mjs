@@ -346,6 +346,12 @@ test("source tests bind credentials to saved same-HTTPS origin and never use sta
   assert.throws(() => sourceTestTarget("searchSources", { ...row, providerRef: "", endpoint: "http://example.test", apiKey: "secret" }, [], []));
   assert.equal(sourceTestTarget("searchSources", { ...row, providerRef: "", protocol: "searxng", endpoint: "http://localhost:9000", apiKey: "" }, [], []).origin, "http://localhost:9000");
   assert.throws(() => sourceTestTarget("speechSources", { ...row, protocol: "doubao-asr-realtime", endpoint: "wss://not-official.test" }, [], []));
+  assert.throws(() => sourceTestTarget("speechSources", { ...row, protocol: "doubao-asr-realtime", endpoint: "https://api.deepseek.com/v1/tools/asr" }, [], []));
+  const ds = sourceTestTarget("speechSources", { ...row, protocol: "deepseek-asr", endpoint: "https://api.deepseek.com/v1/tools/asr" }, [], []);
+  assert.equal(ds.origin, "https://api.deepseek.com");
+  assert.equal(ds.host, "api.deepseek.com");
+  assert.throws(() => sourceTestTarget("speechSources", { ...row, protocol: "deepseek-asr", endpoint: "https://evil.test/v1/tools/asr" }, [], []));
+  assert.throws(() => sourceTestTarget("speechSources", { ...row, protocol: "deepseek-asr", endpoint: "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime" }, [], []));
 });
 
 test("source CAS compound edits cannot be blindly reapplied and explicit fallback disable is dirty", async () => {

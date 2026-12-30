@@ -1550,18 +1550,23 @@ export function bindSplitter(splitter, target, { side, min = 200, max = 560, sto
   splitter.addEventListener("pointerdown", (event) => {
     event.preventDefault();
     splitter.setPointerCapture(event.pointerId);
+    const shellEl = splitter.parentElement;
+    shellEl?.classList.add("is-resizing");
     const startX = event.clientX;
     const startW = target.getBoundingClientRect().width;
     let last = startW;
+    const finish = () => {
+      shellEl?.classList.remove("is-resizing");
+      splitter.onpointermove = splitter.onpointerup = splitter.onpointercancel = null;
+      localStorage.setItem("xsgent:" + storageKey, JSON.stringify(last));
+    };
     splitter.onpointermove = (move) => {
       const delta = side === "left" ? move.clientX - startX : startX - move.clientX;
       last = apply(startW + delta);
       onResize?.(last);
     };
-    splitter.onpointerup = () => {
-      splitter.onpointermove = splitter.onpointerup = null;
-      localStorage.setItem("xsgent:" + storageKey, JSON.stringify(last));
-    };
+    splitter.onpointerup = finish;
+    splitter.onpointercancel = finish;
   });
   splitter.addEventListener("keydown", (event) => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;

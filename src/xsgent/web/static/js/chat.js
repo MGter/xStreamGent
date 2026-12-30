@@ -16,6 +16,7 @@ import {
   shouldAcceptResyncSnapshot,
 } from "./chat_state.js";
 import { PERMISSION_PRESETS, buildPermissionPanelState, permissionNetworkLabel } from "./permission_view.js";
+import { editContextProfile, effectiveContextProfile, parseProfileWindow, resolveContextProfileRoute } from "./settings_state.js";
 import { SpeechController } from "./speech_controller.js";
 import { $, attempt, codeView, copyText, diffView, formatElapsed, formatSize, h, icon, iconButton, keyLabel, localLinkCandidate, markdown, openMenu, saveFile, store, toast } from "./util.js";
 import { bindLocalMarkdownImages, markFileRef, openImageLightbox } from "./viewer.js";
@@ -1161,12 +1162,14 @@ export class ChatPane {
       insert: (text, cursor) => this.insertSpeechText(text, cursor),
     });
     this.model = h("button.chip.model", { type: "button", title: "切换本会话的模型", ariaLabel: "切换模型", onclick: () => this.pick("/model ", this.model) });
-    this.effort = h("button.chip.effort", { type: "button", title: "切换本会话的思考强度（/effort）", onclick: () => this.pick("/effort ", this.effort) });
+    this.effort = h("button.chip.effort", { type: "button", title: "切换本会话的思考强度（/effort）", onclick: () => this.openEffortPopover(this.effort) });
     this.permission = h("button.chip", { type: "button", "aria-haspopup": "dialog", ariaExpanded: "false", onclick: () => this.openPermissionPopover(this.permission) });
     this.ctxMeter = h("button.ctx-meter", {
       type: "button",
-      title: "当前上下文窗口占用，点击打开统计详情",
-      onclick: () => this.hooks.openMetrics?.(),
+      title: "当前上下文窗口占用，点击调整上下文长度",
+      "aria-haspopup": "dialog",
+      ariaExpanded: "false",
+      onclick: () => this.openContextPopover(this.ctxMeter),
     });
     this.metrics = h("button.composer-metrics", {
       type: "button",
@@ -1205,11 +1208,11 @@ export class ChatPane {
     this.composerFoldRow = h("div.composer-fold-row", { hidden: true }, this.composerFoldBtn);
     this.promptMirror = h("div.prompt-mirror", { ariaHidden: "true" });
     this.promptWrap = h("div.prompt-wrap", {}, this.promptMirror, this.prompt);
+    this.attachBtn = iconButton("paperclip", "添加文件或图片（也可直接粘贴或拖入）", () => this.fileInput.click(), "composer-attach-btn");
     this.composerBox = h("div.composer-box", {}, this.attachBar, this.composerFoldRow, this.speech.row, this.promptWrap, h("div.composer-bar", {},
       iconButton("slash", "命令", () => this.toggleCommands()),
-      iconButton("paperclip", "添加文件或图片（也可直接粘贴或拖入）", () => this.fileInput.click()),
-      this.speech.button, this.model, this.effort, this.permission,
-      h("span.spacer"), this.composerQuickTools, this.stage, this.inject, this.freezeBtn, this.stop, this.send), this.fileInput);
+      this.model, this.effort, this.permission,
+      h("span.spacer"), this.composerQuickTools, this.attachBtn, this.speech.button, this.stage, this.inject, this.freezeBtn, this.stop, this.send), this.fileInput);
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerMetaBar, this.composerBox);
     this.freezeBanner = h("div.freeze-banner", { hidden: true, role: "status" });
     this.setupBanner = h("div.model-setup-banner", { hidden: true, role: "status" });
@@ -1262,14 +1265,13 @@ export class ChatPane {
   drawQuickTools() {
     if (this.processQuickBtn) {
       const hp = Boolean(this.hideProcess);
-      const pTitle = hp
-        ? "当前仅看对话（已折叠运行过程，保留最终总结耗时与用量）；点击展开过程"
-        : "只看对话（点击折叠运行过程，保留最终总结耗时与用量）";
+      const pTip = hp ? "过程已折叠 · 点击展开" : "过程已展开 · 点击折叠";
       this.processQuickBtn.className = "icon-button quick-toggle" + (hp ? " active" : "");
-      this.processQuickBtn.title = pTitle;
-      this.processQuickBtn.setAttribute("aria-label", hp ? "显示运行过程" : "只看对话");
+      this.processQuickBtn.removeAttribute("title");
+      this.processQuickBtn.dataset.tip = pTip;
+      this.processQuickBtn.setAttribute("aria-label", pTip);
       this.processQuickBtn.setAttribute("aria-pressed", String(hp));
-      this.processQuickBtn.replaceChildren(icon(hp ? "chat" : "layers"));
+      this.processQuickBtn.replaceChildren(icon(hp ? "foldAll" : "unfoldAll"));
     }
     if (this.suggestQuickBtn) {
       const st = this.suggestState();
@@ -1637,6 +1639,8 @@ export class ChatPane {
     this.resyncing = null;
     this.speech?.destroy();
     this._closePermissionPopover?.();
+    this._closeEffortPopover?.();
+    this._closeContextPopover?.();
     if (this._onSkinChange) window.removeEventListener("xsgent:skin-change", this._onSkinChange);
       if (this._syncSuggestDwell) {
         document.removeEventListener("visibilitychange", this._syncSuggestDwell);
@@ -1670,6 +1674,8 @@ export class ChatPane {
   /** 打开会话；命中本地 DOM 缓存或悬停预取时 0ms 瞬切并后台校验版本号，未命中则常规加载。 */
   async open(id, fallback = "") {
     this._closePermissionPopover?.();
+    this._closeEffortPopover?.();
+    this._closeContextPopover?.();
     const seq = ++this.openSeq;
     const previous = this.session;
     this._speechOpening = id !== previous;
@@ -1807,7 +1813,11 @@ export class ChatPane {
     // A reconnect/resync of the same session must not overwrite a live draft
     // with its older debounced copy while audio is still being captured.
     if (this.speech?.run && this.meta && this.session === snapshot.meta?.id) this.#flushDraft();
-    if (this.session && snapshot.meta?.id !== this.session) this._closePermissionPopover?.();
+    if (this.session && snapshot.meta?.id !== this.session) {
+      this._closePermissionPopover?.();
+      this._closeEffortPopover?.();
+      this._closeContextPopover?.();
+    }
     if (!skipStash && this.session && this.session !== snapshot.meta.id && this.meta) {
       this.#stashCurrentSession();
     }
@@ -2408,7 +2418,7 @@ export class ChatPane {
     );
   }
 
-  /** 输入区上下文窗口占用指示器（已用 / 上限 + 进度条），点击打开统计面板。 */
+  /** 输入区上下文窗口占用指示器（已用 / 上限 + 进度条），点击弹出上下文长度调节浮层。 */
   drawContext() {
     if (!this.ctxMeter || !this.meta?.context) return;
     const ctx = this.meta.context;
@@ -2420,7 +2430,7 @@ export class ChatPane {
     this.ctxMeter.hidden = max <= 0;
     this.ctxMeter.className = `ctx-meter ${cls}`;
     const prefix = ctx.estimated ? "≈" : "";
-    this.ctxMeter.title = `上下文窗口：${prefix}${used.toLocaleString()} / ${max.toLocaleString()} tokens（${pct}%）${ctx.estimated ? " · 本地估算" : " · 服务端实测"}，点击查看详情`;
+    this.ctxMeter.title = `上下文窗口：${prefix}${used.toLocaleString()} / ${max.toLocaleString()} tokens（${pct}%）${ctx.estimated ? " · 本地估算" : " · 服务端实测"}，点击调整上下文长度`;
     const fill = h("span.ctx-fill");
     fill.style.width = `${pct}%`;
     this.ctxMeter.replaceChildren(
@@ -2862,6 +2872,560 @@ export class ChatPane {
     })));
   }
 
+  /** 思考强度「油门指针仪表盘 + 分档滑块」弹层：与 /effort 补全同源，支持拖表盘/拖滑块/点档位。 */
+  async openEffortPopover(anchor) {
+    if (this._closeEffortPopover) {
+      this._closeEffortPopover();
+      return;
+    }
+    if (this.picking || !this.session || this.meta?.archived) return;
+    this.picking = true;
+    const rawItems = await attempt(this.call("complete", { line: "/effort " }));
+    this.picking = false;
+    if (!rawItems) return;
+    if (!rawItems.length) return toast("没有可选项");
+    if (!anchor?.isConnected) return;
+
+    const EFFORT_META = {
+      auto: { short: "自动", name: "自动档", desc: "由模型按任务复杂度自行分配思考深度" },
+      off: { short: "关", name: "关闭思考", desc: "直接输出回答，最快响应、零推理开销" },
+      minimal: { short: "微", name: "微弱推理", desc: "极轻快思，适合简单问答与小改动" },
+      low: { short: "低", name: "低强度", desc: "快速梳理要点，兼顾响应速度与准确度" },
+      medium: { short: "中", name: "中等深度", desc: "日常编码与分析的均衡主力档" },
+      high: { short: "高", name: "高强度", desc: "多步深入推演，攻克复杂架构与排错" },
+      xhigh: { short: "极高", name: "极限全开", desc: "拉满思考预算，应对最棘手的硬核难题" },
+    };
+    const CANONICAL = ["auto", "off", "minimal", "low", "medium", "high", "xhigh"];
+
+    let defaultItem = null;
+    const stops = [];
+    for (const item of rawItems) {
+      const key = String(item.value || "").replace(/^\/effort\s+/, "").trim().toLowerCase();
+      if (!key) continue;
+      if (key === "default") {
+        defaultItem = item;
+        continue;
+      }
+      const meta = EFFORT_META[key] ?? { short: key, name: item.label || key, desc: item.text || "" };
+      stops.push({
+        key,
+        value: item.value,
+        short: meta.short,
+        name: meta.name,
+        desc: meta.desc,
+        checked: /（当前）$|^当前/.test(item.text || ""),
+      });
+    }
+    stops.sort((a, b) => {
+      const ia = CANONICAL.indexOf(a.key);
+      const ib = CANONICAL.indexOf(b.key);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+    if (!stops.length) return this.pick("/effort ", anchor);
+
+    const currentKey = String(this.meta?.effort?.current ?? "auto").toLowerCase();
+    let activeIdx = Math.max(0, stops.findIndex((s) => s.key === currentKey || s.checked));
+    let committedIdx = activeIdx;
+    let closed = false;
+    let busy = false;
+
+    const NS = "http://www.w3.org/2000/svg";
+    const svgEl = (tag, attrs = {}, ...children) => {
+      const el = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+      el.append(...children);
+      return el;
+    };
+
+    const cx = 120;
+    const cy = 106;
+    const r = 82;
+    const arcLen = Math.PI * r;
+    const gradId = `effort-arc-grad-${Math.random().toString(36).slice(2, 8)}`;
+
+    const defs = svgEl("defs", {},
+      svgEl("linearGradient", { id: gradId, x1: "0%", y1: "100%", x2: "100%", y2: "0%" },
+        svgEl("stop", { offset: "0%", "stop-color": "var(--blue)" }),
+        svgEl("stop", { offset: "45%", "stop-color": "var(--primary)" }),
+        svgEl("stop", { offset: "78%", "stop-color": "var(--accent)" }),
+        svgEl("stop", { offset: "100%", "stop-color": "var(--red)" }),
+      ),
+    );
+
+    const arcPathD = `M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`;
+    const trackArc = svgEl("path", {
+      class: "effort-gauge-track",
+      d: arcPathD,
+      fill: "none",
+      "stroke-width": "10",
+      "stroke-linecap": "round",
+    });
+    const activeArc = svgEl("path", {
+      class: "effort-gauge-fill",
+      d: arcPathD,
+      fill: "none",
+      stroke: `url(#${gradId})`,
+      "stroke-width": "10",
+      "stroke-linecap": "round",
+      "stroke-dasharray": arcLen.toFixed(2),
+      "stroke-dashoffset": arcLen.toFixed(2),
+    });
+
+    const tickGroup = svgEl("g", { class: "effort-gauge-ticks" });
+    const tickNodes = stops.map((stop, idx) => {
+      const ratio = stops.length > 1 ? idx / (stops.length - 1) : 1;
+      const rad = Math.PI - ratio * Math.PI; // PI (left) -> 0 (right)
+      const isHot = stop.key === "xhigh" || (stop.key === "high" && stops.length <= 5);
+      const x1 = cx + Math.cos(rad) * (r - 13);
+      const y1 = cy - Math.sin(rad) * (r - 13);
+      const x2 = cx + Math.cos(rad) * (r - 20);
+      const y2 = cy - Math.sin(rad) * (r - 20);
+      const line = svgEl("line", {
+        class: "effort-tick" + (isHot ? " is-hot" : ""),
+        x1: x1.toFixed(1),
+        y1: y1.toFixed(1),
+        x2: x2.toFixed(1),
+        y2: y2.toFixed(1),
+      });
+      const hitX = cx + Math.cos(rad) * r;
+      const hitY = cy - Math.sin(rad) * r;
+      const hit = svgEl("circle", {
+        class: "effort-tick-hit",
+        cx: hitX.toFixed(1),
+        cy: hitY.toFixed(1),
+        r: "12",
+      });
+      hit.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setPreview(idx, false);
+        void commitIdx(idx);
+      });
+      tickGroup.append(line, hit);
+      return line;
+    });
+
+    // 油门指针（默认竖直向上指向 12 点，绕中心 (120, 106) 旋转 -90deg ~ +90deg）
+    const needleGroup = svgEl("g", {
+      class: "effort-needle",
+      style: `transform-origin: ${cx}px ${cy}px;`,
+    },
+      svgEl("polygon", {
+        class: "effort-needle-blade",
+        points: `${cx - 3.6},${cy + 4} ${cx + 3.6},${cy + 4} ${cx + 1},${cy - 68} ${cx - 1},${cy - 68}`,
+      }),
+      svgEl("circle", { class: "effort-needle-hub", cx, cy, r: "8" }),
+      svgEl("circle", { class: "effort-needle-core", cx, cy, r: "3.2" }),
+    );
+
+    const svg = svgEl("svg", {
+      class: "effort-gauge-svg",
+      viewBox: "0 0 240 124",
+      role: "img",
+      "aria-label": "思考强度油门表盘",
+    }, defs, trackArc, activeArc, tickGroup, needleGroup);
+
+    const readoutName = h("span.effort-readout-name");
+    const readoutCode = h("code.effort-readout-code");
+    const readoutDesc = h("div.effort-readout-desc");
+
+    const slider = h("input.effort-slider", {
+      type: "range",
+      min: "0",
+      max: String(Math.max(0, stops.length - 1)),
+      step: "1",
+      value: String(activeIdx),
+      ariaLabel: "思考强度滑块",
+    });
+
+    const stopButtons = stops.map((stop, idx) => h("button.effort-stop-btn" + (stop.key === "xhigh" ? ".is-hot" : ""), {
+      type: "button",
+      onclick: () => {
+        setPreview(idx, false);
+        void commitIdx(idx);
+      },
+    }, stop.short));
+
+    const setPreview = (idx, scrubbing = false) => {
+      const clamped = Math.max(0, Math.min(stops.length - 1, Math.round(idx)));
+      activeIdx = clamped;
+      const stop = stops[clamped];
+      const ratio = stops.length > 1 ? clamped / (stops.length - 1) : 1;
+      const deg = -90 + ratio * 180;
+      const hot = stop.key === "xhigh" || stop.key === "high";
+      needleGroup.classList.toggle("is-scrubbing", scrubbing);
+      needleGroup.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+      activeArc.style.strokeDashoffset = (arcLen * (1 - Math.max(0.03, ratio))).toFixed(2);
+      pop.classList.toggle("is-high", stop.key === "high");
+      pop.classList.toggle("is-max", stop.key === "xhigh");
+      readoutName.textContent = stop.name;
+      readoutCode.textContent = stop.key;
+      readoutDesc.textContent = stop.desc;
+      slider.value = String(clamped);
+      slider.style.setProperty("--effort-pct", `${(ratio * 100).toFixed(1)}%`);
+      stopButtons.forEach((btn, i) => {
+        btn.classList.toggle("is-active", i === clamped);
+        btn.setAttribute("aria-pressed", String(i === clamped));
+      });
+      tickNodes.forEach((line, i) => {
+        line.classList.toggle("is-lit", i <= clamped);
+        line.classList.toggle("is-current", i === clamped);
+      });
+      void hot;
+    };
+
+    const commitIdx = async (idx) => {
+      const target = stops[idx];
+      if (!target || busy || closed) return;
+      if (idx === committedIdx && !this.meta?.effort?.override && target.key === currentKey) return;
+      busy = true;
+      pop.setAttribute("aria-busy", "true");
+      const ok = await attempt(this.call("input", { text: target.value }));
+      busy = false;
+      if (!closed) pop.removeAttribute("aria-busy");
+      if (ok !== undefined) {
+        committedIdx = idx;
+      }
+    };
+
+    slider.addEventListener("input", () => setPreview(Number(slider.value), true));
+    slider.addEventListener("change", () => {
+      const idx = Number(slider.value);
+      setPreview(idx, false);
+      void commitIdx(idx);
+    });
+
+    // 支持直接在仪表盘圆弧上按住拖动旋转油门指针
+    const idxFromPointer = (event) => {
+      const rect = svg.getBoundingClientRect();
+      const px = ((event.clientX - rect.left) / rect.width) * 240;
+      const py = ((event.clientY - rect.top) / rect.height) * 124;
+      const dx = px - cx;
+      const dy = Math.max(0, cy - py);
+      const angle = Math.atan2(dy, dx); // PI (left) -> 0 (right)
+      const ratio = Math.max(0, Math.min(1, 1 - angle / Math.PI));
+      return Math.round(ratio * (stops.length - 1));
+    };
+    svg.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || event.target?.classList?.contains("effort-tick-hit")) return;
+      event.preventDefault();
+      svg.setPointerCapture?.(event.pointerId);
+      setPreview(idxFromPointer(event), true);
+      const onMove = (move) => setPreview(idxFromPointer(move), true);
+      const finish = (up) => {
+        svg.removeEventListener("pointermove", onMove);
+        svg.removeEventListener("pointerup", finish);
+        svg.removeEventListener("pointercancel", finish);
+        const idx = idxFromPointer(up);
+        setPreview(idx, false);
+        void commitIdx(idx);
+      };
+      svg.addEventListener("pointermove", onMove);
+      svg.addEventListener("pointerup", finish);
+      svg.addEventListener("pointercancel", finish);
+    });
+
+    const resetBtn = defaultItem
+      ? h("button.effort-reset-btn", {
+          type: "button",
+          title: defaultItem.text || "恢复全局默认",
+          onclick: async () => {
+            if (busy || closed) return;
+            busy = true;
+            pop.setAttribute("aria-busy", "true");
+            await attempt(this.call("input", { text: defaultItem.value }));
+            busy = false;
+            close();
+            this.prompt.focus();
+          },
+        }, "恢复默认")
+      : null;
+
+    const pop = h("div.effort-popover", { role: "dialog", ariaLabel: "思考强度调节" },
+      h("div.effort-pop-head", {},
+        h("span.effort-pop-title", {}, "思考强度"),
+        h("div.effort-pop-actions", {},
+          resetBtn,
+          h("button.icon-button.perm-pop-close", { type: "button", ariaLabel: "关闭", onclick: () => close() }, icon("close")),
+        ),
+      ),
+      h("div.effort-gauge-wrap", {},
+        svg,
+        h("div.effort-readout", {},
+          h("div.effort-readout-top", {}, readoutName, readoutCode),
+          readoutDesc,
+        ),
+      ),
+      h("div.effort-slider-wrap", {},
+        slider,
+        h("div.effort-stops", { style: `grid-template-columns: repeat(${stops.length}, minmax(0, 1fr))` }, ...stopButtons),
+      ),
+    );
+
+    const position = () => {
+      const rect = anchor.getBoundingClientRect();
+      const pad = 10;
+      const w = Math.min(316, window.innerWidth - pad * 2);
+      pop.style.width = `${w}px`;
+      const left = Math.max(pad, Math.min(rect.left - 36, window.innerWidth - w - pad));
+      pop.style.left = `${left}px`;
+      const hEst = pop.offsetHeight || 242;
+      const top = rect.top - hEst - 8 >= pad ? rect.top - hEst - 8 : Math.max(pad, window.innerHeight - hEst - pad);
+      pop.style.top = `${top}px`;
+    };
+
+    const onDocDown = (event) => {
+      if (!pop.contains(event.target) && !anchor.contains(event.target)) close();
+    };
+    const onKey = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        close();
+        anchor.focus();
+      }
+    };
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      pop.remove();
+      document.removeEventListener("pointerdown", onDocDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", position);
+      anchor.setAttribute("aria-expanded", "false");
+      if (this._closeEffortPopover === close) this._closeEffortPopover = null;
+    };
+
+    const initialIdx = activeIdx;
+    this._closeEffortPopover = close;
+    document.body.append(pop);
+    // 先把指针放在 0 位，下一帧再回弹扫到当前档位，开表盘有点火拉针质感
+    setPreview(0, true);
+    position();
+    requestAnimationFrame(() => {
+      if (!closed) setPreview(initialIdx, false);
+    });
+    anchor.setAttribute("aria-expanded", "true");
+    document.addEventListener("pointerdown", onDocDown, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", position);
+    slider.focus({ preventScroll: true });
+  }
+
+  /** 上下文窗口长度快速调节弹层：直接修改当前模型路由的 window_tokens 并落盘，同时保留高级设置与统计入口。 */
+  async openContextPopover(anchor) {
+    if (this._closeContextPopover) {
+      this._closeContextPopover();
+      return;
+    }
+    if (this.picking || !this.session) return;
+    this.picking = true;
+    const data = await attempt(api.call("settings.get", { session: this.session }));
+    this.picking = false;
+    if (!data || !anchor?.isConnected) return;
+
+    const providers = Array.isArray(data.providers) ? data.providers : [];
+    const activeModel = String(this.meta?.model || data.model || "").split(" · ")[0].trim();
+    const route = resolveContextProfileRoute(activeModel, providers);
+    const profiles = data.modelContextProfiles && typeof data.modelContextProfiles === "object" && !Array.isArray(data.modelContextProfiles)
+      ? structuredClone(data.modelContextProfiles)
+      : {};
+    let revision = data.settingsRevision;
+    let currentProfile = route ? effectiveContextProfile(profiles, route) : null;
+    let closed = false;
+    let busy = false;
+
+    const PRESETS = [
+      { label: "32K", tokens: 32_768 },
+      { label: "64K", tokens: 65_536 },
+      { label: "128K", tokens: 131_072 },
+      { label: "200K", tokens: 200_000 },
+      { label: "256K", tokens: 262_144 },
+      { label: "1M", tokens: 1_000_000 },
+    ];
+    const fmtTok = (n) => {
+      if (!Number.isFinite(n) || n <= 0) return "默认";
+      if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
+      if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+      return String(n);
+    };
+
+    const ctx = this.meta?.context || {};
+    const used = Math.max(0, Number(ctx.used) || 0);
+    const max = Number(ctx.max) || 0;
+    const pct = max > 0 ? Math.round(Math.min(1, used / max) * 100) : 0;
+
+    const errorEl = h("div.ctx-pop-error", { hidden: true, role: "status" });
+    const input = h("input.ctx-pop-input", {
+      type: "text",
+      inputmode: "numeric",
+      autocomplete: "off",
+      value: currentProfile?.window_tokens != null ? String(currentProfile.window_tokens) : "",
+      placeholder: `留空跟随默认（当前 ${fmtTok(max)}）`,
+      ariaLabel: "上下文窗口上限（Tokens）",
+    });
+
+    const syncPresetState = (val) => {
+      const parsed = parseProfileWindow(val);
+      const isValidCustom = typeof parsed === "number" && Number.isInteger(parsed) && parsed >= 4096;
+      for (const { btn, tokens } of presetNodes) {
+        const active = tokens === null ? (val.trim() === "") : (isValidCustom && parsed === tokens);
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      }
+      if (val.trim() !== "" && !isValidCustom) {
+        errorEl.hidden = false;
+        errorEl.textContent = "请输入不少于 4096 的整数（Tokens）";
+      } else {
+        errorEl.hidden = true;
+        errorEl.textContent = "";
+      }
+    };
+
+    const saveWindow = async (rawValue) => {
+      if (busy || closed) return;
+      if (!route) return toast("当前未选定模型，无法设置上下文窗口", "warning");
+      const trimmed = String(rawValue ?? "").trim();
+      const parsed = trimmed === "" ? null : parseProfileWindow(trimmed);
+      if (trimmed !== "" && (typeof parsed !== "number" || !Number.isInteger(parsed) || parsed < 4096)) {
+        errorEl.hidden = false;
+        errorEl.textContent = "请输入不少于 4096 的整数（Tokens）";
+        input.focus();
+        return;
+      }
+      const nextEntry = (parsed !== null || currentProfile?.ratios != null)
+        ? { window_tokens: parsed, ratios: currentProfile?.ratios ?? null }
+        : null;
+      const nextProfiles = editContextProfile(profiles, route, nextEntry, providers);
+      busy = true;
+      pop.setAttribute("aria-busy", "true");
+      const operationId = `ctx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const reply = await attempt(api.call("settings.save", {
+        modelContextProfiles: nextProfiles,
+        expectedRevision: revision,
+        operationId,
+      }));
+      busy = false;
+      if (!closed) pop.removeAttribute("aria-busy");
+      if (!reply) return;
+      if (reply.settingsRevision) revision = reply.settingsRevision;
+      Object.keys(profiles).forEach((k) => delete profiles[k]);
+      Object.assign(profiles, nextProfiles);
+      currentProfile = nextEntry;
+      toast(parsed ? `上下文窗口已调整为 ${fmtTok(parsed)}（${parsed.toLocaleString()} tokens）` : "上下文窗口已恢复跟随默认");
+      close();
+    };
+
+    const presetNodes = [
+      ...PRESETS.map((p) => {
+        const btn = h("button.ctx-preset-btn", {
+          type: "button",
+          onclick: () => {
+            input.value = String(p.tokens);
+            syncPresetState(input.value);
+            void saveWindow(input.value);
+          },
+        }, p.label);
+        return { btn, tokens: p.tokens };
+      }),
+      (() => {
+        const btn = h("button.ctx-preset-btn", {
+          type: "button",
+          onclick: () => {
+            input.value = "";
+            syncPresetState("");
+            void saveWindow("");
+          },
+        }, "默认");
+        return { btn, tokens: null };
+      })(),
+    ];
+
+    input.addEventListener("input", () => syncPresetState(input.value));
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        void saveWindow(input.value);
+      }
+    });
+
+    const pop = h("div.ctx-popover", { role: "dialog", ariaLabel: "调整上下文窗口长度" },
+      h("div.effort-pop-head", {},
+        h("span.effort-pop-title", {}, "调整上下文长度"),
+        h("button.icon-button.perm-pop-close", { type: "button", ariaLabel: "关闭", onclick: () => close() }, icon("close")),
+      ),
+      h("div.ctx-pop-meta", {},
+        h("span.ctx-pop-route", {}, route?.key || activeModel || "默认模型"),
+        h("span.ctx-pop-usage", {}, `已用 ${fmtTok(used)} / ${fmtTok(max)}（${pct}%）`),
+      ),
+      h("div.ctx-preset-grid", {}, ...presetNodes.map((n) => n.btn)),
+      h("div.ctx-pop-input-row", {},
+        input,
+        h("button.primary.ctx-pop-apply", { type: "button", onclick: () => void saveWindow(input.value) }, "应用"),
+      ),
+      errorEl,
+      h("div.ctx-pop-footer", {},
+        h("button.ctx-pop-link", {
+          type: "button",
+          onclick: () => {
+            close();
+            this.hooks.openSettings?.({ tab: "模型与网络" });
+          },
+        }, "高级压缩比例…"),
+        h("button.ctx-pop-link", {
+          type: "button",
+          onclick: () => {
+            close();
+            this.hooks.openMetrics?.();
+          },
+        }, "查看统计详情 →"),
+      ),
+    );
+
+    const position = () => {
+      const rect = anchor.getBoundingClientRect();
+      const pad = 10;
+      const w = Math.min(340, window.innerWidth - pad * 2);
+      pop.style.width = `${w}px`;
+      const left = Math.max(pad, Math.min(rect.left, window.innerWidth - w - pad));
+      pop.style.left = `${left}px`;
+      const hEst = pop.offsetHeight || 228;
+      const top = rect.top - hEst - 8 >= pad ? rect.top - hEst - 8 : Math.max(pad, window.innerHeight - hEst - pad);
+      pop.style.top = `${top}px`;
+    };
+
+    const onDocDown = (event) => {
+      if (!pop.contains(event.target) && !anchor.contains(event.target)) close();
+    };
+    const onKey = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        close();
+        anchor.focus();
+      }
+    };
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      pop.remove();
+      document.removeEventListener("pointerdown", onDocDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", position);
+      anchor.setAttribute("aria-expanded", "false");
+      if (this._closeContextPopover === close) this._closeContextPopover = null;
+    };
+
+    syncPresetState(input.value);
+    this._closeContextPopover = close;
+    document.body.append(pop);
+    position();
+    anchor.setAttribute("aria-expanded", "true");
+    document.addEventListener("pointerdown", onDocDown, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", position);
+    input.focus({ preventScroll: true });
+  }
+
   /** 分层权限与沙箱策略弹层：读写范围、严格沙箱、网络策略与规则清理各自独立联动。 */
   openPermissionPopover(anchor) {
     if (this._closePermissionPopover) {
@@ -2881,6 +3445,7 @@ export class ChatPane {
       api.epoch === epoch && !this.meta?.archived && anchor.isConnected;
     const signature = (perm) => JSON.stringify([perm?.preset, perm?.label, perm?.strict, perm?.requestedNetwork]);
     let lastRender = "";
+    let prevStrictOpen = null;
     const runPermCommand = async (arg, displayedPermission, confirmation = null) => {
       if (!current() || busy || !buildPermissionPanelState(displayedPermission).known ||
           signature(this.meta?.permission) !== signature(displayedPermission)) return;
@@ -2958,18 +3523,37 @@ export class ChatPane {
         h("span.perm-switch-track", { ariaHidden: "true" }),
       );
 
-      const netDenyBtn = h("button.perm-net-btn" + (!view.networkDisabled && view.network === "deny" ? ".active" : ""), {
+      const netAllowed = !view.networkDisabled && view.network === "allow";
+      const netSwitchRow = h("button.perm-switch-row.perm-sub-switch", {
         type: "button",
-        disabled: busy || view.networkDisabled || view.network === "deny",
-        ariaPressed: String(view.network === "deny"),
-        onclick: () => runPermCommand("network-deny", permission),
-      }, "禁止联网");
-      const netAllowBtn = h("button.perm-net-btn" + (!view.networkDisabled && view.network === "allow" ? ".active" : ""), {
-        type: "button",
-        disabled: busy || view.networkDisabled || view.network === "allow",
-        ariaPressed: String(view.network === "allow"),
-        onclick: () => runPermCommand("network-allow", permission, ["放行严格模式下整条网络轴（非域名白名单）。", "允许联网"]),
-      }, "允许联网");
+        role: "switch",
+        ariaChecked: String(netAllowed),
+        disabled: busy || view.networkDisabled,
+        onclick: () => (netAllowed
+          ? runPermCommand("network-deny", permission)
+          : runPermCommand("network-allow", permission, ["放行严格模式下整条网络轴（非域名白名单）。", "允许联网"])),
+      },
+        h("span.perm-radio-body", {},
+          h("span.perm-radio-name", {}, "允许沙箱内联网"),
+          h("span.perm-radio-desc", {}, netAllowed
+            ? "已放行严格模式下整条网络轴（非域名白名单）"
+            : "默认禁止外部网络连接，开启后需再次确认"),
+        ),
+        h("span.perm-switch-track", { ariaHidden: "true" }),
+      );
+
+      const strictOpen = !view.networkDisabled;
+      const shouldAnimateOpen = prevStrictOpen === false && strictOpen;
+      const shouldAnimateClose = prevStrictOpen === true && !strictOpen;
+      const netSubWrap = h("div.perm-sub-switch-wrap" + ((strictOpen && !shouldAnimateOpen) || shouldAnimateClose ? ".is-open" : ""), {
+        ariaHidden: String(view.networkDisabled),
+      },
+        h("div.perm-sub-switch-inner", {}, netSwitchRow),
+      );
+      if (view.networkDisabled) netSubWrap.inert = true;
+      prevStrictOpen = strictOpen;
+      if (shouldAnimateOpen) requestAnimationFrame(() => netSubWrap.classList.add("is-open"));
+      else if (shouldAnimateClose) requestAnimationFrame(() => netSubWrap.classList.remove("is-open"));
 
       const forgetBtn = h("button.perm-forget-btn", {
         type: "button",
@@ -2989,13 +3573,7 @@ export class ChatPane {
         h("div.perm-pop-section", {},
           h("div.perm-pop-label-row", {}, h("span.perm-pop-label", {}, "严格沙箱")),
           strictRow,
-        ),
-        h("div.perm-pop-section" + (view.networkDisabled ? ".is-disabled" : ""), {},
-          h("div.perm-pop-label-row", {},
-            h("span.perm-pop-label", {}, "网络策略"),
-            h("span.perm-pop-hint", {}, view.networkHint),
-          ),
-          h("div.perm-net-seg", {}, netDenyBtn, netAllowBtn),
+          netSubWrap,
         ),
         h("div.perm-pop-footer", {}, forgetBtn),
       );

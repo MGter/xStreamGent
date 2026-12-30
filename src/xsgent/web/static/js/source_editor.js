@@ -203,7 +203,11 @@ export function sourceEditor(kind, store, presets, {
     const revision = currentRevision();
     if (!revision) { toast("设置版本未知，请先重新加载", "warning"); return; }
     const operation = speech
-      ? (mode === "sample" ? "服务端发送固定 80ms 静音 PCM 样音，不使用麦克风；仅核验识别会话，不衡量识别准确率。" : "服务端建立并关闭实时语音会话，不发送音频、不使用麦克风。")
+      ? (row.protocol === "deepseek-asr"
+          ? "服务端向 DeepSeek ASR 上传 0.1 秒固定静音 WAV 样本，不使用麦克风；仅核验接口与密钥，不衡量识别准确率。"
+          : mode === "sample"
+            ? "服务端发送固定 80ms 静音 PCM 样音，不使用麦克风；仅核验识别会话，不衡量识别准确率。"
+            : "服务端建立并关闭实时语音会话，不发送音频、不使用麦克风。")
       : "服务端向该来源发送固定公开词搜索 Python，最多取 1 条结果，不发送当前对话。";
     const insecure = target.origin.startsWith("http:") ? "\n注意：无密钥 SearXNG 使用 HTTP，查询可能明文传输。" : "";
     if (!await ask(`目标：${target.origin}\n${operation}${insecure}\n请求可能产生厂商费用。确定现在测试未保存草稿？`, "确认测试")) return;
@@ -330,19 +334,24 @@ export function sourceEditor(kind, store, presets, {
       children.push(label("凭据方式 / 模型来源引用", editable(ref)));
       if (row.providerRef) children.push(h("p.dim", {}, "引用仅允许相同协议、域名及端口；测试使用已保存的模型来源凭据。先保存模型来源的修改，再测试。"));
     }
+    const isDeepSeekSpeech = speech && row.protocol === "deepseek-asr";
     if (row.providerRef) {
       children.push(label("继承的 Base URL（模型来源）", h("input", {
         value: text(provider?.baseUrl) || "(引用不存在)",
         readOnly: true,
       })));
     } else if (speech) {
-      children.push(label("官方 WSS 地址（固定）", h("input", { value: row.endpoint, readOnly: true })));
+      children.push(label(isDeepSeekSpeech ? "官方 ASR 地址（固定）" : "官方 WSS 地址（固定）", h("input", { value: row.endpoint, readOnly: true })));
     } else {
       children.push(textInput(row, "endpoint", "可信 API Base URL（会发送查询与凭据）", { placeholder: "https://..." }));
     }
-    if (speech) children.push(label("固定模型", h("input", { value: "seed-asr-realtime-2.0", readOnly: true })));
-    else if (hasReference) children.push(textInput(row, "model", "模型标识"));
     if (speech) {
+      children.push(label("固定模型", h("input", {
+        value: row.model || presetFor(row)?.model || (isDeepSeekSpeech ? "deepseek-asr" : "seed-asr-realtime-2.0"),
+        readOnly: true,
+      })));
+    } else if (hasReference) children.push(textInput(row, "model", "模型标识"));
+    if (speech && !isDeepSeekSpeech) {
       const tier = h("select", { onchange: e => mutate(row, "tier", e.target.value) },
         h("option", { value: "fast" }, "低延迟（low）"),
         h("option", { value: "medium" }, "均衡（medium）"),
@@ -350,6 +359,8 @@ export function sourceEditor(kind, store, presets, {
       tier.value = row.tier || "medium";
       children.push(label("识别档位", editable(tier)));
       children.push(h("p.dim", {}, "档位使用官方 delay 字段；自动标点尚未接线。真实厂商效果仍待验收。"));
+    } else if (isDeepSeekSpeech) {
+      children.push(h("p.dim", {}, "非流式语音转文字：停止录音后自动打包为 16kHz PCM WAV 上传识别（单次最长 120 秒，自动检测语言）。"));
     }
     if (!row.providerRef && row.protocol !== "searxng") {
       const password = h("input", {
@@ -427,8 +438,12 @@ export function sourceEditor(kind, store, presets, {
           button("删除", () => remove(row), "danger", { disabled: !available() }))),
       h("div.fields.provider-form", {}, ...sourceOptions(row)),
       h("div.provider-form-footer", {},
-        button(speech ? "测试连接" : "测试搜索", () => test(row, speech ? "connect" : "query"), "provider-test", { disabled: testDisabled }),
-        speech ? button("试识别（静音样本）", () => test(row, "sample"), "provider-test", { disabled: testDisabled }) : null),
+        speech && row.protocol === "deepseek-asr"
+          ? button("试识别（静音 WAV 样本）", () => test(row, "sample"), "provider-test", { disabled: testDisabled })
+          : [
+              button(speech ? "测试连接" : "测试搜索", () => test(row, speech ? "connect" : "query"), "provider-test", { disabled: testDisabled }),
+              speech ? button("试识别（静音样本）", () => test(row, "sample"), "provider-test", { disabled: testDisabled }) : null,
+            ]),
       h("div.provider-result-wrap", { "data-source-result": row.id, role: "status" }, resultsContent),
     );
   };
@@ -458,7 +473,7 @@ export function sourceEditor(kind, store, presets, {
             store.enabled = false; store.defaultSourceId = ""; store._explicitSave = true; render();
           }
         }, "", { disabled: !available() }) : null,
-      h("label.check", {}, editable(enable), h("span", {}, speech ? "启用实时语音听写" : "启用网页搜索")),
+      h("label.check", {}, editable(enable), h("span", {}, speech ? "启用语音听写" : "启用网页搜索")),
       h("div.provider-card", {},
         h("b", {}, "添加来源"), label("公司与协议预设", editable(preset)),
         button("添加来源", add, "primary", { disabled: !available() || !presets.length })),

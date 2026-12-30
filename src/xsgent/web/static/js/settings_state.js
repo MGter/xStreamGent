@@ -387,10 +387,12 @@ export function sourceTestTarget(kind, row, savedProviders, currentProviders) {
     throw new Error("请先填写有效的来源地址");
   }
   const validScheme = kind === "speechSources"
-    ? url.href === "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime"
+    ? (draft.protocol === "deepseek-asr"
+        ? url.href === "https://api.deepseek.com/v1/tools/asr"
+        : url.href === "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime")
     : url.protocol === "https:" || (draft.protocol === "searxng" && !draft.providerRef && !draft.apiKey && url.protocol === "http:");
   if (url.username || url.password || !validScheme) {
-    throw new Error("来源地址不合法：语音只允许固定官方 WSS，凭据型搜索只允许 HTTPS，HTTP 仅限无密钥 SearXNG");
+    throw new Error("来源地址不合法：语音只允许对应协议的固定官方地址，凭据型搜索只允许 HTTPS，HTTP 仅限无密钥 SearXNG");
   }
   return { draft, origin: url.origin, host: url.hostname.toLowerCase().replace(/^\[|\]$/g, "") };
 }

@@ -11,6 +11,7 @@ const QUEUE_LIMIT = 512 * 1024;
 const READY_TIMEOUT_MS = 25_000;
 const FLUSH_TIMEOUT_MS = 2500;
 const CLOSE_TIMEOUT_MS = 15_000;
+const CLOSE_TIMEOUT_MS_BATCH = 45_000;
 // Leave a few seconds for draining before the server's own 180s ceiling.
 const CLIENT_RECORDING_LIMIT_MS = 175_000;
 const MAX_TRANSCRIPT_CHARS = 128 * 1024;
@@ -101,8 +102,20 @@ export class SpeechController {
     const preview = active ? getPreviewText(this.state) : pendingManualText;
     this.preview.textContent = preview;
     this.preview.hidden = !preview;
+    const batch = this.run?.mode === "batch";
+    const maxSec = this.run?.maxDurationSeconds || 120;
     this.status.textContent = active
-      ? ({ connecting: "正在请求麦克风并连接语音服务…", recording: "正在录音 · 由本机麦克风采集，可能产生费用", stopping: "正在结束录音，等待尾句定稿…" })[phase]
+      ? (batch
+          ? {
+              connecting: "正在请求麦克风并准备录音…",
+              recording: `正在录音 · 停止后上传识别（最长 ${maxSec} 秒，可能产生费用）`,
+              stopping: "正在打包 WAV 并上传识别，请稍候…",
+            }
+          : {
+              connecting: "正在请求麦克风并连接语音服务…",
+              recording: "正在录音 · 由本机麦克风采集，可能产生费用",
+              stopping: "正在结束录音，等待尾句定稿…",
+            })[phase]
       : error || (pendingManualText ? "草稿未覆盖；以下是已定稿文本，按需插入。" : "");
     this.row.hidden = !(active || error || pendingManualText);
   }
@@ -154,6 +167,7 @@ export class SpeechController {
       id: recordingId(), session: this.getSession(), cursor: this.getCursor(),
       context: null, stream: null, socket: null, node: null, source: null, gain: null,
       timers: new Set(), sentSamples: 0, stopSent: false, capturedTextChars: 0,
+      mode: "realtime", maxDurationSeconds: 180,
     };
     pageRecordingOwner = this;
     this.run = run;
@@ -227,6 +241,10 @@ export class SpeechController {
         if (msg.type === "ready") {
           if (this.state.phase !== "connecting") return;
           this.#clearTimer(run, readyTimer);
+          run.mode = msg.mode === "batch" ? "batch" : "realtime";
+          if (Number.isFinite(Number(msg.maxDurationSeconds)) && Number(msg.maxDurationSeconds) > 5) {
+            run.maxDurationSeconds = Math.floor(Number(msg.maxDurationSeconds));
+          }
           try { this.#startAudio(run); }
           catch { this.#fail(run, "无法启动麦克风音频处理器。"); }
         } else if (msg.type === "partial" || msg.type === "final") {
@@ -316,7 +334,11 @@ export class SpeechController {
           if (run.socket.readyState !== WebSocket.OPEN) throw new Error("socket closed");
           run.socket.send(JSON.stringify({ type: "stop", recordingId: run.id }));
           run.stopSent = true;
-          this.#timer(run, CLOSE_TIMEOUT_MS, "等待最后定稿超时，可手动插入已定稿文本。");
+          const closeTimeout = run.mode === "batch" ? CLOSE_TIMEOUT_MS_BATCH : CLOSE_TIMEOUT_MS;
+          const timeoutMsg = run.mode === "batch"
+            ? "等待语音识别响应超时，请稍后重试。"
+            : "等待最后定稿超时，可手动插入已定稿文本。";
+          this.#timer(run, closeTimeout, timeoutMsg);
         } catch { this.#fail(run, "无法完成语音停止握手。"); }
       }
     };
@@ -325,7 +347,10 @@ export class SpeechController {
     run.node.connect(run.gain);
     run.gain.connect(context.destination);
     // Successful ready is the only path that connects the microphone to the worklet.
-    const timer = setTimeout(() => { if (this.#current(run)) this.stop(); }, CLIENT_RECORDING_LIMIT_MS);
+    const limitMs = run.mode === "batch"
+      ? Math.min(CLIENT_RECORDING_LIMIT_MS, Math.max(5_000, (run.maxDurationSeconds - 2) * 1000))
+      : CLIENT_RECORDING_LIMIT_MS;
+    const timer = setTimeout(() => { if (this.#current(run)) this.stop(); }, limitMs);
     run.timers.add(timer);
     this.#render();
   }

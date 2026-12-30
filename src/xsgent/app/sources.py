@@ -18,6 +18,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from xsgent.app.speech_transport import (
+    DEEPSEEK_ASR_DEFAULT_MODEL,
+    DEEPSEEK_ASR_MAX_DURATION_SECONDS,
+    DEEPSEEK_ASR_OFFICIAL_HOST,
+    DEEPSEEK_ASR_URL,
     DOUBAO_DEFAULT_MODEL,
     DOUBAO_DEFAULT_TIER,
     DOUBAO_DELAY_BY_TIER,
@@ -28,11 +32,14 @@ from xsgent.app.speech_transport import (
     connect_speech_upstream,
     connection_error_kind,
     decode_speech_event,
+    deepseek_asr_endpoint,
+    encode_pcm16_wav,
     speech_audio_event,
     speech_close_event,
     speech_create_event,
     speech_endpoint,
     speech_key,
+    transcribe_deepseek_asr,
 )
 from xsgent.config import (
     DEFAULT_WEB_SEARCH_MODEL,
@@ -56,9 +63,12 @@ SPEECH_SOURCES_SCHEMA_VERSION = 1
 SEARCH_SOURCES_SCHEMA_VERSION = 2
 
 DOUBAO_REALTIME_PROTOCOL = "doubao-asr-realtime"
+DEEPSEEK_ASR_PROTOCOL = "deepseek-asr"
 DOUBAO_VALID_TIERS: frozenset[str] = frozenset(DOUBAO_DELAY_BY_TIER)
 
-SPEECH_PROTOCOLS: frozenset[str] = frozenset({DOUBAO_REALTIME_PROTOCOL})
+SPEECH_PROTOCOLS: frozenset[str] = frozenset(
+    {DOUBAO_REALTIME_PROTOCOL, DEEPSEEK_ASR_PROTOCOL}
+)
 SEARCH_PROTOCOLS: frozenset[str] = frozenset(
     {"deepseek", "deepseek-official", "tavily", "brave", "serper", "searxng"}
 )
@@ -146,7 +156,24 @@ def speech_presets() -> list[dict[str, Any]]:
             "tierSupported": False,
             "autoPunctuateSupported": False,
             "requiresKey": True,
-        }
+            "streaming": True,
+        },
+        {
+            "id": "deepseek-asr",
+            "company": "DeepSeek",
+            "label": "DeepSeek · 语音转文字（文件上传）",
+            "protocol": DEEPSEEK_ASR_PROTOCOL,
+            "endpoint": DEEPSEEK_ASR_URL,
+            "lockedHost": DEEPSEEK_ASR_OFFICIAL_HOST,
+            "model": DEEPSEEK_ASR_DEFAULT_MODEL,
+            "tier": DOUBAO_DEFAULT_TIER,
+            "autoPunctuate": True,
+            "tierSupported": False,
+            "autoPunctuateSupported": False,
+            "requiresKey": True,
+            "streaming": False,
+            "maxDurationSeconds": int(DEEPSEEK_ASR_MAX_DURATION_SECONDS),
+        },
     ]
 
 
@@ -224,6 +251,8 @@ def _normalize_endpoint(raw: str, *, protocol: str, kind: str) -> tuple[str, str
     url = raw.strip()
     if kind == "speech" and protocol == DOUBAO_REALTIME_PROTOCOL:
         return speech_endpoint(raw), DOUBAO_REALTIME_OFFICIAL_HOST
+    if kind == "speech" and protocol == DEEPSEEK_ASR_PROTOCOL:
+        return deepseek_asr_endpoint(raw), DEEPSEEK_ASR_OFFICIAL_HOST
 
     try:
         url = normalize_web_search_base(protocol, url)
@@ -283,8 +312,21 @@ def _speech_bool(row: Mapping[str, Any], *keys: str, default: bool) -> bool:
     return value
 
 
+def _speech_official_endpoint(protocol: str) -> tuple[str, str]:
+    if protocol == DOUBAO_REALTIME_PROTOCOL:
+        return DOUBAO_REALTIME_WSS_URL, DOUBAO_REALTIME_OFFICIAL_HOST
+    if protocol == DEEPSEEK_ASR_PROTOCOL:
+        return DEEPSEEK_ASR_URL, DEEPSEEK_ASR_OFFICIAL_HOST
+    raise ValueError("不支持的语音协议")
+
+
 def _speech_secret(
-    incoming: str, clear: bool, existing: Mapping[str, Any] | None,
+    incoming: str,
+    clear: bool,
+    existing: Mapping[str, Any] | None,
+    *,
+    protocol: str = DOUBAO_REALTIME_PROTOCOL,
+    endpoint: str = DOUBAO_REALTIME_WSS_URL,
 ) -> str:
     if clear:
         return ""
@@ -292,10 +334,11 @@ def _speech_secret(
         return speech_key(incoming)
     if existing is None:
         return ""
-    # A hand-edited or old invalid endpoint must not donate its saved key.
-    if existing.get("protocol") != DOUBAO_REALTIME_PROTOCOL:
-        raise ValueError("语音来源协议不合法，禁止沿用旧密钥")
-    if existing.get("endpoint") != DOUBAO_REALTIME_WSS_URL:
+    expected_endpoint, _ = _speech_official_endpoint(protocol)
+    # A hand-edited, cross-protocol or invalid endpoint must not donate its saved key.
+    if existing.get("protocol") != protocol:
+        raise ValueError("语音来源协议已变更或不合法，禁止沿用旧密钥")
+    if existing.get("endpoint") != expected_endpoint or endpoint != expected_endpoint:
         raise ValueError("语音来源地址不合法，禁止沿用旧密钥")
     return speech_key(existing.get("api_key", ""))
 
@@ -340,21 +383,43 @@ def validate_speech_sources(
             raise ValueError("语音来源缺少昵称")
         company = _speech_text(entry, "company", default="自定义") or "自定义"
         protocol = _speech_text(entry, "protocol", default=DOUBAO_REALTIME_PROTOCOL)
-        if protocol != DOUBAO_REALTIME_PROTOCOL:
+        if protocol not in SPEECH_PROTOCOLS:
             raise ValueError("不支持的语音协议")
-        endpoint = speech_endpoint(_speech_text(entry, "endpoint", max_bytes=512))
-        model = _speech_text(entry, "model", default=DOUBAO_DEFAULT_MODEL) or DOUBAO_DEFAULT_MODEL
-        tier = _speech_text(entry, "tier", default=DOUBAO_DEFAULT_TIER)
-        if model != DOUBAO_DEFAULT_MODEL:
-            raise ValueError("不支持的豆包实时语音模型")
-        if tier not in DOUBAO_VALID_TIERS:
-            raise ValueError("不支持的识别档位")
+        raw_endpoint = _speech_text(entry, "endpoint", max_bytes=512)
+        if protocol == DEEPSEEK_ASR_PROTOCOL:
+            endpoint = deepseek_asr_endpoint(raw_endpoint)
+            model = (
+                _speech_text(entry, "model", default=DEEPSEEK_ASR_DEFAULT_MODEL)
+                or DEEPSEEK_ASR_DEFAULT_MODEL
+            )
+            if model != DEEPSEEK_ASR_DEFAULT_MODEL:
+                raise ValueError("不支持的 DeepSeek 语音模型")
+            tier = _speech_text(entry, "tier", default=DOUBAO_DEFAULT_TIER) or DOUBAO_DEFAULT_TIER
+            if tier not in DOUBAO_VALID_TIERS:
+                raise ValueError("不支持的识别档位")
+        else:
+            endpoint = speech_endpoint(raw_endpoint)
+            model = (
+                _speech_text(entry, "model", default=DOUBAO_DEFAULT_MODEL)
+                or DOUBAO_DEFAULT_MODEL
+            )
+            tier = _speech_text(entry, "tier", default=DOUBAO_DEFAULT_TIER)
+            if model != DOUBAO_DEFAULT_MODEL:
+                raise ValueError("不支持的豆包实时语音模型")
+            if tier not in DOUBAO_VALID_TIERS:
+                raise ValueError("不支持的识别档位")
         auto_punctuate = _speech_bool(entry, "autoPunctuate", "auto_punctuate", default=True)
         item_enabled = _speech_bool(entry, "enabled", default=True)
         api_key_name = _speech_text(entry, "apiKeyName", "api_key_name", max_bytes=256)
         incoming_key = _speech_text(entry, "apiKey", "api_key", max_bytes=4096)
         clear_key = _speech_bool(entry, "clearApiKey", "clear_api_key", default=False)
-        secret = _speech_secret(incoming_key, clear_key, existing_map.get(source_id))
+        secret = _speech_secret(
+            incoming_key,
+            clear_key,
+            existing_map.get(source_id),
+            protocol=protocol,
+            endpoint=endpoint,
+        )
         normalized.append(
             {
                 "id": source_id, "name": name, "company": company, "protocol": protocol,
@@ -395,11 +460,13 @@ def _validate_stored_speech_sources(store: Mapping[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("已保存语音来源版本或结构不支持")
     for row in store["sources"]:
-        if (
-            not isinstance(row, Mapping)
-            or row.get("endpoint") != DOUBAO_REALTIME_WSS_URL
-            or row.get("protocol") != DOUBAO_REALTIME_PROTOCOL
-        ):
+        if not isinstance(row, Mapping):
+            raise ValueError("已保存语音来源端点或协议不合法")
+        protocol = row.get("protocol")
+        if not isinstance(protocol, str) or protocol not in SPEECH_PROTOCOLS:
+            raise ValueError("已保存语音来源端点或协议不合法")
+        expected_endpoint, _ = _speech_official_endpoint(protocol)
+        if row.get("endpoint") != expected_endpoint:
             raise ValueError("已保存语音来源端点或协议不合法")
     return validate_speech_sources(store)
 
@@ -650,14 +717,23 @@ def redacted_speech_sources_payload(store: Mapping[str, Any] | None) -> dict[str
         if not isinstance(item, Mapping):
             continue
         secret = str(item.get("api_key") or "").strip()
+        protocol = str(item.get("protocol") or DOUBAO_REALTIME_PROTOCOL)
+        default_endpoint = (
+            DEEPSEEK_ASR_URL if protocol == DEEPSEEK_ASR_PROTOCOL else DOUBAO_REALTIME_WSS_URL
+        )
+        default_model = (
+            DEEPSEEK_ASR_DEFAULT_MODEL
+            if protocol == DEEPSEEK_ASR_PROTOCOL
+            else DOUBAO_DEFAULT_MODEL
+        )
         rows.append(
             {
                 "id": str(item.get("id") or ""),
                 "name": str(item.get("name") or ""),
                 "company": str(item.get("company") or ""),
-                "protocol": str(item.get("protocol") or DOUBAO_REALTIME_PROTOCOL),
-                "endpoint": str(item.get("endpoint") or DOUBAO_REALTIME_WSS_URL),
-                "model": str(item.get("model") or DOUBAO_DEFAULT_MODEL),
+                "protocol": protocol,
+                "endpoint": str(item.get("endpoint") or default_endpoint),
+                "model": str(item.get("model") or default_model),
                 "tier": str(item.get("tier") or DOUBAO_DEFAULT_TIER),
                 "autoPunctuate": bool(item.get("auto_punctuate", True)),
                 "enabled": bool(item.get("enabled", True)),
@@ -746,32 +822,57 @@ async def test_speech_source(
     *,
     mode: str = "connect",
     ws_connect: Callable[..., Any] | None = None,
+    http_post: Callable[..., Any] | None = None,
 ) -> SourceTestResult:
     """Probe the official wire. Sample means only a fixed silent PCM upload."""
     if mode not in ("connect", "sample"):
         raise ValueError("不支持的语音测试模式")
 
     billed = False
+    target_host = DOUBAO_REALTIME_OFFICIAL_HOST
 
-    def fail(kind: str, message: str, *, host: str = DOUBAO_REALTIME_OFFICIAL_HOST):
+    def fail(kind: str, message: str, *, host: str | None = None):
         return SourceTestResult(
-            ok=False, kind="speech", mode=mode, target_host=host, billed=billed,
-            error_kind=kind, message=message,
+            ok=False,
+            kind="speech",
+            mode=mode,
+            target_host=target_host if host is None else host,
+            billed=billed,
+            error_kind=kind,
+            message=message,
         )
 
     try:
         if not isinstance(draft, Mapping):
             raise ValueError("语音草稿必须是对象")
         protocol = _speech_text(draft, "protocol", default=DOUBAO_REALTIME_PROTOCOL)
-        if protocol != DOUBAO_REALTIME_PROTOCOL:
+        if protocol not in SPEECH_PROTOCOLS:
             raise ValueError("语音协议不支持")
-        endpoint = speech_endpoint(_speech_text(draft, "endpoint", max_bytes=512))
-        model = _speech_text(draft, "model", default=DOUBAO_DEFAULT_MODEL) or DOUBAO_DEFAULT_MODEL
-        tier = _speech_text(draft, "tier", default=DOUBAO_DEFAULT_TIER)
-        if model != DOUBAO_DEFAULT_MODEL:
-            raise ValueError("不支持的豆包实时语音模型")
-        if tier not in DOUBAO_VALID_TIERS:
-            raise ValueError("识别档位不合法")
+        raw_endpoint = _speech_text(draft, "endpoint", max_bytes=512)
+        if protocol == DEEPSEEK_ASR_PROTOCOL:
+            target_host = DEEPSEEK_ASR_OFFICIAL_HOST
+            endpoint = deepseek_asr_endpoint(raw_endpoint)
+            model = (
+                _speech_text(draft, "model", default=DEEPSEEK_ASR_DEFAULT_MODEL)
+                or DEEPSEEK_ASR_DEFAULT_MODEL
+            )
+            if model != DEEPSEEK_ASR_DEFAULT_MODEL:
+                raise ValueError("不支持的 DeepSeek 语音模型")
+            tier = _speech_text(draft, "tier", default=DOUBAO_DEFAULT_TIER) or DOUBAO_DEFAULT_TIER
+            if tier not in DOUBAO_VALID_TIERS:
+                raise ValueError("识别档位不合法")
+        else:
+            target_host = DOUBAO_REALTIME_OFFICIAL_HOST
+            endpoint = speech_endpoint(raw_endpoint)
+            model = (
+                _speech_text(draft, "model", default=DOUBAO_DEFAULT_MODEL)
+                or DOUBAO_DEFAULT_MODEL
+            )
+            tier = _speech_text(draft, "tier", default=DOUBAO_DEFAULT_TIER)
+            if model != DOUBAO_DEFAULT_MODEL:
+                raise ValueError("不支持的豆包实时语音模型")
+            if tier not in DOUBAO_VALID_TIERS:
+                raise ValueError("识别档位不合法")
         _speech_bool(draft, "autoPunctuate", "auto_punctuate", default=True)
         source_id = _speech_text(draft, "id", max_bytes=64)
         if source_id and not _SOURCE_ID_RE.fullmatch(source_id):
@@ -790,15 +891,39 @@ async def test_speech_source(
             _speech_text(draft, "apiKey", "api_key", max_bytes=4096),
             _speech_bool(draft, "clearApiKey", "clear_api_key", default=False),
             existing_map.get(source_id),
+            protocol=protocol,
+            endpoint=endpoint,
         )
     except ValueError:
         return fail("auth", "语音密钥不合法或不能沿用")
     if not secret:
-        return fail("missing_key", "请先填写豆包语音 API Key")
+        key_label = "DeepSeek API Key" if protocol == DEEPSEEK_ASR_PROTOCOL else "豆包语音 API Key"
+        return fail("missing_key", f"请先填写{key_label}")
 
     if not SPEECH_UPSTREAM_SLOTS.acquire():
         return fail("rate_limit", "语音服务并发已满，请稍后重试")
     try:
+        if protocol == DEEPSEEK_ASR_PROTOCOL:
+            # DeepSeek ASR has no separate handshake endpoint; probe with a fixed
+            # 0.1s silent 16kHz mono PCM16 WAV (3200 bytes PCM + 44-byte header).
+            billed = True
+            sample_wav = encode_pcm16_wav(b"\x00" * 3200, sample_rate=16000)
+            await transcribe_deepseek_asr(
+                endpoint,
+                secret,
+                sample_wav,
+                timeout_seconds=_TEST_TIMEOUT_SECONDS,
+                http_post=http_post,
+            )
+            return SourceTestResult(
+                ok=True,
+                kind="speech",
+                mode=mode,
+                target_host=DEEPSEEK_ASR_OFFICIAL_HOST,
+                billed=billed,
+                message="已向 DeepSeek ASR 上传 0.1 秒固定静音 WAV 并收到合法响应，不表示识别准确率",
+            )
+
         async with asyncio.timeout(_TEST_TIMEOUT_SECONDS):
             async with connect_speech_upstream(
                 endpoint, secret, timeout_seconds=_TEST_TIMEOUT_SECONDS, ws_connect=ws_connect,
@@ -827,8 +952,13 @@ async def test_speech_source(
         return fail("protocol", "语音服务消息格式异常")
     except Exception as exc:
         kind = connection_error_kind(exc)
+        auth_msg = (
+            "鉴权失败，请确认使用有效的 DeepSeek API Key"
+            if protocol == DEEPSEEK_ASR_PROTOCOL
+            else "鉴权失败，请确认使用豆包语音 Key"
+        )
         messages = {
-            "auth": "鉴权失败，请确认使用豆包语音 Key",
+            "auth": auth_msg,
             "rate_limit": "语音服务限流，请稍后重试",
             "protocol": "语音服务协议异常或重定向被拒绝",
             "network": "无法连接或关闭语音服务",
