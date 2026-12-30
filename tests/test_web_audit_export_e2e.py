@@ -42,17 +42,44 @@ def test_web_audit_export_preflight_and_download(tmp_path: Path) -> None:
             page = context.new_page()
             _, page_errors, _ = _login_and_wait_hello(page, server.base_url, server.token)
             page.locator('button[title="会话行为审计与导出"]').click(timeout=10_000)
-            page.get_by_role("button", name="作用域导出").click()
-            dialog = page.get_by_role("dialog", name="作用域审计导出")
-            dialog.get_by_role("button", name="筛选会话").click()
-            choose = dialog.get_by_role("checkbox", name="Synthetic audit selection")
-            choose.wait_for(state="visible")
+            panel = page.locator(".audit-panel")
+            panel.wait_for(state="visible")
+            # Verify no horizontal overflow in the audit panel body
+            overflow = panel.evaluate(
+                "el => { const s = el.querySelector('.audit-scroll'); "
+                "return s ? s.scrollWidth - s.clientWidth : 0; }"
+            )
+            assert overflow <= 2, f"audit-scroll overflowed horizontally by {overflow}px"
+            panel.get_by_role("button", name="导出", exact=True).click()
+            export_view = panel.locator(".audit-export-view")
+            export_view.wait_for(state="visible")
+            # Sessions auto-load on opening Export; workspace/model dropdowns populate.
+            choose = export_view.get_by_role("checkbox", name="Synthetic audit selection")
+            choose.wait_for(state="visible", timeout=10_000)
             assert not choose.is_checked()
+            export_overflow = panel.evaluate(
+                "el => { const s = el.querySelector('.audit-scroll'); "
+                "return s ? s.scrollWidth - s.clientWidth : 0; }"
+            )
+            assert export_overflow <= 2
+            ws_options = (
+                export_view.get_by_label("工作区", exact=True).locator("option").all_inner_texts()
+            )
+            assert len(ws_options) >= 2
+            model_options = (
+                export_view.get_by_label("模型", exact=True).locator("option").all_inner_texts()
+            )
+            assert any("synthetic" in opt for opt in model_options)
             choose.check()
-            cost = dialog.get_by_role("checkbox", name="包含已知费用估算", exact=False)
+            full_text = export_view.get_by_role("checkbox", name="包含脱敏对话正文", exact=False)
+            full_text.check()
+            assert not export_view.get_by_role("checkbox", name="包含本会话脱敏正文").is_checked()
+            assert export_view.get_by_role("button", name="检查脱敏与大小").is_disabled()
+            full_text.uncheck()
+            cost = export_view.get_by_role("checkbox", name="包含已知费用估算", exact=False)
             assert not cost.is_checked()
-            dialog.get_by_role("button", name="运行脱敏预审").click()
-            confirm = dialog.get_by_role("button", name="确认下载 ZIP")
+            export_view.get_by_role("button", name="检查脱敏与大小").click()
+            confirm = export_view.get_by_role("button", name="确认下载 ZIP")
             playwright_sync.expect(confirm).to_be_enabled(timeout=10_000)
             with page.expect_download() as download:
                 confirm.click()
@@ -73,7 +100,11 @@ def test_web_audit_export_preflight_and_download(tmp_path: Path) -> None:
                     assert b"E2E-AUDIT-PRIVATE-CANARY" not in package.read(name)
                     assert not name.endswith(("/events.jsonl", "/transcript.md"))
             cost.check()
-            dialog.get_by_role("button", name="运行脱敏预审").click()
+            # Change content modules after preview: discovery stays valid, and
+            # deselected model/choice artifacts are absent even with cost enabled.
+            export_view.get_by_role("checkbox", name="用户指纹", exact=False).uncheck()
+            export_view.get_by_role("checkbox", name="模型审计", exact=False).uncheck()
+            export_view.get_by_role("button", name="检查脱敏与大小").click()
             playwright_sync.expect(confirm).to_be_enabled(timeout=10_000)
             with page.expect_download() as priced_download:
                 confirm.click()
@@ -84,6 +115,12 @@ def test_web_audit_export_preflight_and_download(tmp_path: Path) -> None:
                 assert "cost" in summary
                 assert summary["cost"]["known_cost_usd"] is None
                 assert summary["coverage"]["cost"] != "omitted"
+                assert summary["coverage"]["choices"] == "omitted"
+                assert summary["coverage"]["model"] == "omitted"
+                assert "usage" not in summary and "sessions" not in summary
+                assert not any(name.endswith("/metrics.json") for name in package.namelist())
+                assert "summary/choices.json" not in package.namelist()
+                assert "summary/traces.json" in package.namelist()
             assert not page_errors
             context.close()
             browser.close()

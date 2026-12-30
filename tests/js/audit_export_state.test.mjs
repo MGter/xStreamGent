@@ -31,7 +31,7 @@ test('two-stage preview drops stale responses and preserves selected sessions', 
     preview: { sessions: [{ session_id: 'stale-1' }] },
   });
   assert.equal(state.preview, null);
-  assert.equal(state.loading, true);
+  assert.equal(state.loading, 'preview');
 
   // Current response for requestId 2 applies
   state = auditExportReducer(state, {
@@ -99,5 +99,30 @@ test('cost sharing is opt-in and changing it invalidates an existing preflight',
   assert.equal(state.dryRun, null);
   state = auditExportReducer(state, { type: 'DRY_RUN_SUCCESS', requestId: 10,
     dryRun: { planId: 'stale' } });
+  assert.equal(state.dryRun, null);
+});
+
+
+test('include_sections defaults to all four audit pillars and toggling invalidates preflight', () => {
+  let state = createInitialAuditExportState('UTC');
+  assert.deepEqual(buildExportPayload(state).include_sections, ['model', 'harness', 'user', 'rsi']);
+  state = { ...state, dryRun: { planId: 'old' }, activeRequestId: 5 };
+  state = auditExportReducer(state, { type: 'TOGGLE_SECTION', section: 'user' });
+  assert.deepEqual(buildExportPayload(state).include_sections, ['model', 'harness', 'rsi']);
+  assert.equal(state.dryRun, null);
+  state = auditExportReducer(state, { type: 'TOGGLE_SECTION', section: 'user' });
+  assert.deepEqual(buildExportPayload(state).include_sections, ['model', 'harness', 'user', 'rsi']);
+});
+
+test('refresh or new preflight cannot download the previous frozen plan', () => {
+  let state = { ...createInitialAuditExportState('UTC'), dryRun: { planId: 'old' } };
+  state = auditExportReducer(state, { type: 'PREVIEW_START', requestId: 1 });
+  assert.equal(state.loading, 'preview');
+  assert.equal(state.dryRun, null);
+  state = { ...state, dryRun: { planId: 'another-old' } };
+  state = auditExportReducer(state, { type: 'DRY_RUN_START', requestId: 2 });
+  assert.equal(state.loading, 'dry_run');
+  assert.equal(state.dryRun, null);
+  state = auditExportReducer(state, { type: 'DRY_RUN_SUCCESS', requestId: 1, dryRun: { planId: 'late' } });
   assert.equal(state.dryRun, null);
 });

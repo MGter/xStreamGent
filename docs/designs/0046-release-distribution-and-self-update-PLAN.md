@@ -428,7 +428,7 @@ U1 可独立先上线供手动下载；U2 可先通过 CLI 在全部写者进程
 - 不继承 ALL_PROXY/NO_PROXY、UV/PIP 自定义索引、代理认证与模型/API key、TLS 证书路径覆盖或用户 PATH。有效回环代理存在时固定启用 uv 的操作系统原生信任库（UV_SYSTEM_CERTS/旧版 UV_NATIVE_TLS），不接受任意证书文件或关闭 TLS 验证；无有效代理时维持原 TLS 默认。代理不可用时原事务失败路径照常回滚/保留旧版本，无自动联网升权、无哈希校验降级。
 - 定向测试使用真实 uv 子进程连接合成回环 CONNECT 代理（不转发外网），证实代理地址到达 UV 且无 Proxy-Authorization；安全输入矩阵、环境白名单与既有更新事务继续回归。另将修复后的监督器用于独立合成旧安装，第一次启用回环代理但未采用系统 CA 时实际报告 UnknownIssuer；启用固定系统 CA 后，空更新缓存通过实际本机代理下载官方锁定的 53 个依赖、验证 v0.28.2 公共签名包、进行 v0.27.1→v0.28.2→v0.27.1 的真实 Web 升级/回滚，原登录与合成配置/会话保留。此为修订后的监督器实测，不代表 v0.28.3 正式 Release 已发布。
 
-**已经安装 v0.27.1 / v0.28.2 的用户必须注意：** 固定 bootstrap 不在轮子版本环境中，Web 应用更新不会自动替换它。这次不引入自动 bootstrap 自更新，也不替换 trusted_keys.json、launcher 或 updater.py。包含修复的正式 v0.28.3 或 v0.29.0 发布后（以实际签名 Release 为准），旧安装可以先在可信网络完成已锁定依赖缓存预热，或按下面的一次性维护步骤刷新单个 supervisor.py。不要将未验签的 GitHub 源码直接覆盖生产启动器。
+**已经安装 v0.27.1 / v0.28.2 的用户必须注意：** 固定 bootstrap 不在轮子版本环境中，Web 应用更新不会自动替换它。这次不引入自动 bootstrap 自更新，也不替换 trusted_keys.json、launcher 或 updater.py。包含修复的正式 v0.28.3、v0.29.0 或 v0.30.0 发布后（以实际签名 Release 为准），旧安装可以先在可信网络完成已锁定依赖缓存预热，或按下面的一次性维护步骤刷新单个 supervisor.py。不要将未验签的 GitHub 源码直接覆盖生产启动器。
 
 手动维护安全步骤（仅在 v0.28.3 或 v0.29.0 正式签名资产可下载后）：
 
@@ -437,13 +437,13 @@ U1 可独立先上线供手动下载；U2 可先通过 CLI 在全部写者进程
 
 ```bash
 ROOT="${XSGENT_MANAGED_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/xsgent}"
-FIXED_VERSION=0.29.0 # 仅在该版本正式签名发布后使用；若先发布 0.28.3 则填 0.28.3
+FIXED_VERSION=0.30.0 # 仅在该版本正式签名发布后使用；若先发布其他已修复版本则改为对应值
 "$ROOT/current/.venv/bin/python" -I - "$ROOT" "$PWD" "$FIXED_VERSION" <<'PY'
 import fcntl, json, os, pathlib, sys, tempfile
 from contextlib import ExitStack
 root, folder = map(pathlib.Path, sys.argv[1:3])
 version = sys.argv[3]
-assert version in {"0.28.3", "0.29.0"}
+assert version in {"0.28.3", "0.29.0", "0.30.0"}
 assert root.is_absolute() and root.stat().st_uid == os.getuid()
 sys.path.insert(0, str(root / "bootstrap"))
 import updater

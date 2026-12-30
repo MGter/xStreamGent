@@ -1496,15 +1496,16 @@ def test_web_e2e_privacy_settings_stats_and_audit_preview(
             # Via actual audit panel, not a detached component or a mocked HTTP route.
             page.locator(".privacy-panel").press("Escape")
             page.locator('button[title="会话行为审计与导出"]').click(timeout=10_000)
-            page.get_by_role("button", name="作用域导出").click()
-            dialog = page.get_by_role("dialog", name="作用域审计导出")
-            dialog.get_by_text("脱敏规则试测（本机、虚构示例）", exact=True).click()
+            audit_panel = page.locator(".audit-panel")
+            audit_panel.get_by_role("button", name="导出", exact=True).click()
+            export_view = audit_panel.locator(".audit-export-view")
+            export_view.get_by_role("button", name="敏感词库与试测", exact=True).click()
             marker = "testcanarypreviewabcdef"
-            dialog.get_by_label("试测文本", exact=True).fill(
+            export_view.get_by_label("试测文本", exact=True).fill(
                 f"😀 Authorization: Bearer {marker}\n中文"
             )
-            dialog.get_by_role("button", name="试测脱敏规则").click()
-            diff = dialog.locator(".redact-preview-root")
+            export_view.get_by_role("button", name="试测脱敏规则").click()
+            diff = export_view.locator(".redact-preview-root")
             diff.wait_for(state="visible")
             assert marker not in diff.inner_text()
             assert "😀" in diff.inner_text()

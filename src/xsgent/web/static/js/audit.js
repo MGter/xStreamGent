@@ -1,6 +1,6 @@
 // Web 端会话审计与统计图表模块（设计 0010 §7.1–§7.3）。
 import { isCurrentComicVariant } from "./appearance.js";
-import { openAuditExport } from "./audit_export_ui.js";
+import { createAuditExportView } from "./audit_export_ui.js";
 // 外部 ES 模块加载，严格遵守 _CSP（无内联脚本、零外部依赖）。
 import { api } from "./api.js";
 import {
@@ -1287,16 +1287,6 @@ function renderSingle(audit, state) {
       )
     );
   }
-
-  // 导出下载条
-  const downloads = h(
-    "div.audit-downloads",
-    {},
-    ...[["html", "HTML 图表"], ["json", "JSON"], ["md", "Markdown"], ["bundle", "统计包"]].map(([fmt, label]) =>
-      h("a.button.audit-dl", { href: auditExportUrl(audit.session.id, fmt, state.redact), download: "" }, icon("download"), label)
-    )
-  );
-  root.append(downloads);
 
   // 元信息提示
   const metaParts = [
@@ -2599,6 +2589,7 @@ export function createAuditPanel(getSessionId) {
   const el = h("section.panel.audit-panel", { tabIndex: -1 });
   const content = h("div.audit-scroll");
   let queryTracker = createAuditQueryTracker(_nextAuditPanelInstance++);
+  let exportView = null;
   const st = {
     pillar: "model", // "model" (模型审计) | "harness" (内核健康) | "user" (用户指纹)
     scope: "session", // 全局作用域："session" | "7d" | "14d" | "30d" | "all"
@@ -2694,7 +2685,7 @@ export function createAuditPanel(getSessionId) {
             }
             if (st.archetype) knownArch.add(st.archetype);
             const sel = h(
-              "select.audit-select",
+              "select.audit-select.audit-select-arch",
               {
                 title: "任务类型筛选",
                 onchange: (e) => {
@@ -2710,27 +2701,49 @@ export function createAuditPanel(getSessionId) {
           })()
         : null;
 
+    const isExport = st.pillar === "export";
+    const filterRow = !isExport
+      ? h(
+          "div.audit-header-filters",
+          {},
+          ...(archSelect ? [archSelect] : []),
+          ...(redactSelect ? [redactSelect] : []),
+          scopeSelect
+        )
+      : null;
+
     return h(
-      "header",
+      "header.audit-header",
       {},
       h(
-        "div.segments",
+        "div.audit-header-main",
         {},
-        h("button" + (st.pillar === "model" ? ".active" : ""), { type: "button", onclick: () => { st.pillar = "model"; refresh(); } }, "模型审计"),
-        h("button" + (st.pillar === "harness" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.pillar = "harness"; refresh(); } }, "内核健康"),
-        h("button" + (st.pillar === "user" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.pillar = "user"; refresh(); } }, "用户指纹")
+        h(
+          "div.segments",
+          {},
+          h("button" + (st.pillar === "model" ? ".active" : ""), { type: "button", onclick: () => { st.pillar = "model"; refresh(); } }, "模型审计"),
+          h("button" + (st.pillar === "harness" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.pillar = "harness"; refresh(); } }, "内核健康"),
+          h("button" + (st.pillar === "user" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.pillar = "user"; refresh(); } }, "用户指纹"),
+          h("button" + (st.pillar === "export" ? ".active" : ""), { type: "button", onclick: () => { st.pillar = "export"; refresh(); } }, "导出")
+        ),
+        h("span.spacer"),
+        !isExport ? iconButton("refresh", "刷新审计统计", () => refresh()) : null
       ),
-      h("span.spacer"),
-      ...(archSelect ? [archSelect] : []),
-      ...(redactSelect ? [redactSelect] : []),
-      scopeSelect,
-      h("button", { type: "button", onclick: openAuditExport }, "作用域导出"),
-      iconButton("refresh", "刷新审计统计", () => refresh())
+      filterRow
     );
   }
 
   function draw() {
     el.replaceChildren(drawHeader(), content);
+    if (st.pillar === "export") {
+      if (!exportView) {
+        exportView = createAuditExportView({
+          getSessionId: () => String(st.overrideSessionId || getSessionId() || ""),
+        });
+      }
+      content.replaceChildren(exportView.el);
+      return;
+    }
     if (st.pillar === "model") {
       if (st.scope === "session") {
         if (!st.singleData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无可展示的本会话模型审计数据。"));
@@ -2749,6 +2762,24 @@ export function createAuditPanel(getSessionId) {
   }
 
   async function refresh() {
+    if (st.pillar === "export") {
+      if (queryTracker.activeQuery?.pillar !== "export") {
+        ++st.compareSeq;
+        st.compareResult = null;
+        st.compareError = "";
+        queryTracker = beginAuditQuery(queryTracker, {
+          pillar: "export", scope: st.scope, resolvedSessionId: "", redact: st.redact,
+          archetype: st.archetype,
+        }).tracker;
+      }
+      if (!exportView || exportView.el.parentElement !== content) draw();
+      exportView?.refresh();
+      return;
+    }
+    if (exportView) {
+      exportView.dispose();
+      exportView = null;
+    }
     ++st.compareSeq;
     st.compareResult = null;
     st.compareError = "";
@@ -2817,6 +2848,8 @@ export function createAuditPanel(getSessionId) {
 
   function dispose() {
     queryTracker = disposeAuditQueryTracker(queryTracker);
+    exportView?.dispose();
+    exportView = null;
   }
 
   draw();

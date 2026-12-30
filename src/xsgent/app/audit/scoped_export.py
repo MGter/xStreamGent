@@ -48,6 +48,7 @@ from xsgent.app.audit.temp_lease import cleanup_orphan_audit_temp_dirs
 from xsgent.config import ModelPrice
 
 ContentMode = Literal["stats_only", "full_text"]
+VALID_EXPORT_SECTIONS: tuple[str, ...] = ("model", "harness", "user", "rsi")
 
 MAX_EXPORT_SESSIONS = 200
 MAX_READ_BYTES = 200 * 1024 * 1024  # 200 MiB
@@ -84,6 +85,7 @@ class ExportSelection:
     include_archived: bool = True
     include_subagents: bool = False
     include_cost: bool = False
+    include_sections: tuple[str, ...] | None = None
     content_mode: ContentMode = "stats_only"
     redact_profile: RedactProfile = "strict"
     text_session_ids: list[str] | None = None
@@ -371,6 +373,20 @@ def _read_snapshot(
         raise ExportSelectionError("会话不可安全读取") from exc
 
 
+def _normalized_sections(selection: ExportSelection) -> tuple[str, ...]:
+    if selection.include_sections is None:
+        return VALID_EXPORT_SECTIONS
+    seen: list[str] = []
+    for item in selection.include_sections:
+        if item not in VALID_EXPORT_SECTIONS:
+            raise ExportSelectionError(f"不支持的导出模块：{item}")
+        if item not in seen:
+            seen.append(item)
+    if not seen:
+        raise ExportSelectionError("请至少选择一个审计导出模块")
+    return tuple(seen)
+
+
 def _validate_selection_policy(selection: ExportSelection) -> None:
     if (
         not 0 < selection.max_sessions <= MAX_EXPORT_SESSIONS
@@ -381,6 +397,7 @@ def _validate_selection_policy(selection: ExportSelection) -> None:
         raise ExportLimitError("导出资源限制不合法")
     if type(selection.include_cost) is not bool:
         raise ExportSelectionError("非法费用导出标志")
+    _normalized_sections(selection)
     if selection.content_mode not in ("stats_only", "full_text"):
         raise ExportSelectionError(f"非法的 content_mode：{selection.content_mode}")
     if selection.redact_profile not in ("standard", "strict", "none"):
@@ -783,6 +800,7 @@ def build_scoped_artifacts(
     """核心单次快照构建管线：供 dry-run 与 bundle 共同复用，保证口径完全一致。"""
     t0 = time.monotonic()
     _validate_selection_policy(selection)
+    sections = set(_normalized_sections(selection))
 
     # Fail-closed 加载脱敏规则（即使命中 0 会话也先校验配置合法性）
     cfg = rules_config if rules_config is not None else load_redact_rules_config(strict_fail=True)
@@ -884,9 +902,13 @@ def build_scoped_artifacts(
             source_events=selected_events,
             prices=price_snapshot,
         )
-        selected_audits.append(audit_doc)
-        all_selected_events.extend({**ev, "session_id": cand.session_id} for ev in selected_events)
-        logical_requests.extend(extract_logical_requests(cand.session_id, selected_events))
+        if "rsi" in sections:
+            selected_audits.append(audit_doc)
+            logical_requests.extend(extract_logical_requests(cand.session_id, selected_events))
+        if "harness" in sections:
+            all_selected_events.extend(
+                {**ev, "session_id": cand.session_id} for ev in selected_events
+            )
         projected = project_session_stats_only(
             audit_doc,
             session=red_session,
@@ -902,17 +924,19 @@ def build_scoped_artifacts(
         ws_dir = red_session.alias("WS", cand.workspace or "unknown")
         sess_dir = red_session.alias("SESSION", cand.session_id)
         base_dir = f"hierarchy/{day_dir}/{ws_dir}/{sess_dir}"
-        sess_files = [f"{base_dir}/metrics.json", f"{base_dir}/report.md"]
-        put(sess_files[0], dump(projected))
-        put(
-            sess_files[1],
-            (
-                f"# 会话统计摘要：{sess_dir}\n\n"
-                f"- 工作区：{ws_dir}\n- 模型：{projected['session']['model']}\n"
-                f"- 总 Tokens：{projected['usage'].get('total_tokens')}\n"
-                f"- 健康评分：{projected['diagnostics'].get('health_score')}\n"
-            ).encode(),
-        )
+        sess_files: list[str] = []
+        if "model" in sections:
+            sess_files.extend([f"{base_dir}/metrics.json", f"{base_dir}/report.md"])
+            put(sess_files[0], dump(projected))
+            put(
+                sess_files[1],
+                (
+                    f"# 会话统计摘要：{sess_dir}\n\n"
+                    f"- 工作区：{ws_dir}\n- 模型：{projected['session']['model']}\n"
+                    f"- 总 Tokens：{projected['usage'].get('total_tokens')}\n"
+                    f"- 健康评分：{projected['diagnostics'].get('health_score')}\n"
+                ).encode(),
+            )
         if cand.session_id in text_ids:
             text = _project_text_events(
                 events, red_session, report, start=start_ts, end=end_ts, workspace=cand.workspace
@@ -929,7 +953,9 @@ def build_scoped_artifacts(
                 "session_alias": sess_dir,
                 "workspace_alias": ws_dir,
                 "day": day_dir,
-                "model": red_session.alias("MODEL", cand.model),
+                **(
+                    {"model": red_session.alias("MODEL", cand.model)} if "model" in sections else {}
+                ),
                 "files": sess_files,
                 "partial_boundary": window_tuple is not None,
                 "text_projection": cand.session_id in text_ids,
@@ -955,46 +981,59 @@ def build_scoped_artifacts(
     from xsgent.app.audit.rsi import compute_rsi_from_audits
 
     choice_path, trace_path = choice_history_path(), trace_audit_path()
-    scoped_choices, choice_bytes, choice_fp = _read_scoped_aux(
-        choice_path,
-        allowed=allowed_session_ids,
-        start=start_ts,
-        end=end_ts,
-        remaining=selection.max_read_bytes - total_read_bytes,
-        deadline=t0 + selection.deadline_seconds,
-        choices=True,
-    )
-    total_read_bytes += choice_bytes
-    scoped_global_traces, trace_bytes, trace_fp = _read_scoped_aux(
-        trace_path,
-        allowed=allowed_session_ids,
-        start=start_ts,
-        end=end_ts,
-        remaining=selection.max_read_bytes - total_read_bytes,
-        deadline=t0 + selection.deadline_seconds,
-    )
-    total_read_bytes += trace_bytes
-    rsi_projected = project_rsi_stats_only(
-        compute_rsi_from_audits(
-            selected_audits, since_days=None, logical_requests=logical_requests,
-            prices=price_snapshot if selection.include_cost else None,
-        ),
-        include_cost=selection.include_cost,
-    )
-    choices_projected = project_choices_stats_only(scoped_choices)
-    traces_projected = project_traces_stats_only(
-        build_lifecycle_traces_audit(
-            session_events=all_selected_events,
-            choice_events=scoped_choices,
-            global_events=scoped_global_traces,
-            since_days=None,
+    if "rsi" in sections:
+        rsi_projected = project_rsi_stats_only(
+            compute_rsi_from_audits(
+                selected_audits,
+                since_days=None,
+                logical_requests=logical_requests,
+                prices=price_snapshot if selection.include_cost else None,
+            ),
+            include_cost=selection.include_cost,
         )
-    )
-    choices_projected["source_coverage"] = "observed" if choice_fp is not None else "unknown"
-    traces_projected["global_source_coverage"] = "observed" if trace_fp is not None else "unknown"
-    put("summary/rsi.json", dump(rsi_projected))
-    put("summary/choices.json", dump(choices_projected))
-    put("summary/traces.json", dump(traces_projected))
+        put("summary/rsi.json", dump(rsi_projected))
+    scoped_choices: list[dict[str, Any]] = []
+    choice_fp = trace_fp = None
+    if "user" in sections:
+        scoped_choices, choice_bytes, choice_fp = _read_scoped_aux(
+            choice_path,
+            allowed=allowed_session_ids,
+            start=start_ts,
+            end=end_ts,
+            remaining=selection.max_read_bytes - total_read_bytes,
+            deadline=t0 + selection.deadline_seconds,
+            choices=True,
+        )
+        total_read_bytes += choice_bytes
+        choices_projected = project_choices_stats_only(scoped_choices)
+        choices_projected["source_coverage"] = "observed" if choice_fp is not None else "unknown"
+        put("summary/choices.json", dump(choices_projected))
+    if "harness" in sections:
+        scoped_global_traces, trace_bytes, trace_fp = _read_scoped_aux(
+            trace_path,
+            allowed=allowed_session_ids,
+            start=start_ts,
+            end=end_ts,
+            remaining=selection.max_read_bytes - total_read_bytes,
+            deadline=t0 + selection.deadline_seconds,
+        )
+        total_read_bytes += trace_bytes
+        traces_projected = project_traces_stats_only(
+            build_lifecycle_traces_audit(
+                session_events=all_selected_events,
+                choice_events=scoped_choices,
+                global_events=scoped_global_traces,
+                since_days=None,
+            )
+        )
+        if "user" not in sections:
+            # Choice outcomes belong to the optional user section, even when
+            # the lifecycle projector includes them for a complete report.
+            traces_projected.pop("suggestions", None)
+        traces_projected["global_source_coverage"] = (
+            "observed" if trace_fp is not None else "unknown"
+        )
+        put("summary/traces.json", dump(traces_projected))
 
     known_costs = [
         row["cost"]["known_cost_usd"]
@@ -1034,21 +1073,25 @@ def build_scoped_artifacts(
         "coverage": cost_cov,
     }
 
+    projections: dict[str, str] = {}
+    if "rsi" in sections:
+        projections["rsi"] = "summary/rsi.json"
+    if "user" in sections:
+        projections["choices"] = "summary/choices.json"
+    if "harness" in sections:
+        projections["traces"] = "summary/traces.json"
     summary = {
         "content_mode": "stats_only",
         "session_count": len(stats_rows),
-        "usage": totals,
+        "included_sections": [s for s in VALID_EXPORT_SECTIONS if s in sections],
+        **({"usage": totals, "sessions": stats_rows} if "model" in sections else {}),
         **({"cost": cost_summary} if selection.include_cost else {}),
-        "sessions": stats_rows,
-        "projections": {
-            "rsi": "summary/rsi.json",
-            "choices": "summary/choices.json",
-            "traces": "summary/traces.json",
-        },
+        "projections": projections,
         "coverage": {
-            "rsi": "projected_allowlist",
-            "choices": "projected_allowlist",
-            "traces": "projected_allowlist",
+            "model": "projected_allowlist" if "model" in sections else "omitted",
+            "rsi": "projected_allowlist" if "rsi" in sections else "omitted",
+            "choices": "projected_allowlist" if "user" in sections else "omitted",
+            "traces": "projected_allowlist" if "harness" in sections else "omitted",
             "cost": cost_cov,
         },
     }
@@ -1057,13 +1100,15 @@ def build_scoped_artifacts(
         "summary/audit-multi.md",
         (
             f"# 作用域统计摘要\n\n- 会话数：{len(stats_rows)}\n"
-            f"- 总 Tokens：{totals['total_tokens']}\n"
+            + (f"- 总 Tokens：{totals['total_tokens']}\n" if "model" in sections else "")
         ).encode(),
     )
 
     if time.monotonic() - t0 > selection.deadline_seconds:
         raise ExportLimitError("导出耗时超过上限", code="DEADLINE_EXCEEDED")
-    if _aux_fingerprint(choice_path) != choice_fp or _aux_fingerprint(trace_path) != trace_fp:
+    if ("user" in sections and _aux_fingerprint(choice_path) != choice_fp) or (
+        "harness" in sections and _aux_fingerprint(trace_path) != trace_fp
+    ):
         raise ExportSelectionError("辅助统计来源变化，请重新预审")
     if any(store.fingerprint(sid) != fp for sid, fp in final_fingerprints.items()):
         raise ExportSelectionError("会话在导出期间变化，请重新预审")
@@ -1071,12 +1116,17 @@ def build_scoped_artifacts(
         "schema_version": "2.0",
         "kind": "scoped_hierarchical_bundle",
         "content_mode": selection.content_mode,
+        "included_sections": [s for s in VALID_EXPORT_SECTIONS if s in sections],
         "analysis_only": True,
         "coverage": {
             "complete_event_lines_only": True,
             "unselected_sources": "omitted",
-            "choices": "observed" if choice_fp is not None else "unknown",
-            "traces": "observed" if trace_fp is not None else "unknown",
+            "choices": ("observed" if choice_fp is not None else "unknown")
+            if "user" in sections
+            else "omitted",
+            "traces": ("observed" if trace_fp is not None else "unknown")
+            if "harness" in sections
+            else "omitted",
             "cost": cost_cov,
         },
         "scope": {

@@ -330,3 +330,74 @@ def test_export_date_bounds_respect_iana_dst_transition() -> None:
 
     start, end, *_ = resolve_time_window("2026-03-08", "2026-03-08", "America/New_York")
     assert start is not None and end is not None and end - start == 23 * 3600
+
+
+def test_scoped_export_include_sections_filters_summary_files(tmp_path: Path) -> None:
+    import zipfile
+
+    store = SessionStore(tmp_path / "sessions")
+    sess = store.create(tmp_path)
+    sess.set_title("Section selection test")
+    now = "2026-06-15T12:00:00+00:00"
+    store.append_event(
+        sess.id,
+        {"type": "llm/call", "at": now, "model": "demo", "usage": {"prompt_tokens": 5}},
+    )
+
+    out_zip = tmp_path / "out.zip"
+    sel = ExportSelection(
+        session_ids=[sess.id],
+        include_sections=("model", "harness"),
+    )
+    res = build_scoped_export_bundle(store, sel, out_path=out_zip)
+    assert res.output_path == out_zip
+    with zipfile.ZipFile(out_zip) as zf:
+        names = set(zf.namelist())
+        assert "summary/audit-multi.json" in names
+        assert "summary/traces.json" in names
+        assert "summary/choices.json" not in names
+        assert "summary/rsi.json" not in names
+        summary = json.loads(zf.read("summary/audit-multi.json"))
+        assert summary["included_sections"] == ["model", "harness"]
+        assert summary["coverage"]["choices"] == "omitted"
+        assert summary["coverage"]["rsi"] == "omitted"
+        assert summary["coverage"]["traces"] == "projected_allowlist"
+        manifest = json.loads(zf.read("manifest.json"))
+        assert manifest["included_sections"] == ["model", "harness"]
+        assert manifest["coverage"]["choices"] == "omitted"
+        assert "suggestions" not in json.loads(zf.read("summary/traces.json"))
+
+    # Omitting model must omit hierarchical model metrics and the Markdown
+    # token count, not merely remove one pointer from the JSON summary.
+    harness_zip = tmp_path / "harness-only.zip"
+    build_scoped_export_bundle(
+        store,
+        ExportSelection(session_ids=[sess.id], include_sections=("harness",)),
+        out_path=harness_zip,
+    )
+    with zipfile.ZipFile(harness_zip) as zf:
+        names = set(zf.namelist())
+        assert not any(name.endswith(("/metrics.json", "/report.md")) for name in names)
+        summary = json.loads(zf.read("summary/audit-multi.json"))
+        assert "usage" not in summary and "sessions" not in summary and "cost" not in summary
+        assert "Tokens" not in zf.read("summary/audit-multi.md").decode()
+        manifest = json.loads(zf.read("manifest.json"))
+        assert manifest["included_sections"] == ["harness"]
+        assert all("model" not in row and not row["files"] for row in manifest["sessions"])
+        assert set(names) == {
+            "summary/traces.json",
+            "summary/audit-multi.json",
+            "summary/audit-multi.md",
+            "manifest.json",
+        }
+
+    with pytest.raises(ExportSelectionError):
+        build_scoped_export_bundle(
+            store,
+            ExportSelection(session_ids=[sess.id], include_sections=()),
+        )
+    with pytest.raises(ExportSelectionError):
+        build_scoped_export_bundle(
+            store,
+            ExportSelection(session_ids=[sess.id], include_sections=("unknown",)),
+        )

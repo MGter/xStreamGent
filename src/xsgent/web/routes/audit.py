@@ -483,6 +483,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         save_redact_rules_config,
     )
     from xsgent.app.audit.scoped_export import (
+        VALID_EXPORT_SECTIONS,
         ExportLimitError,
         ExportSelection,
         ExportSelectionError,
@@ -539,6 +540,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             "include_archived",
             "include_subagents",
             "include_cost",
+            "include_sections",
             "content_mode",
             "redact_profile",
             "profile",
@@ -571,6 +573,9 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 raise ExportSelectionError("非法的导出筛选标志")
             return value
 
+        sections = strings("include_sections", limit=8)
+        if sections is not None and any(sec not in VALID_EXPORT_SECTIONS for sec in sections):
+            raise ExportSelectionError("不支持的导出模块")
         return ExportSelection(
             time_from=payload.get("from") or payload.get("time_from"),
             time_to=payload.get("to") or payload.get("time_to"),
@@ -582,6 +587,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             include_archived=flag("include_archived", True),
             include_subagents=flag("include_subagents", False),
             include_cost=flag("include_cost", False),
+            include_sections=tuple(sections) if sections is not None else None,
             content_mode=mode,
             redact_profile=profile,
             adhoc_keywords=strings("adhoc_keywords", 100) or [],
@@ -599,6 +605,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 "text_session_ids",
                 "content_mode",
                 "include_cost",
+                "include_sections",
                 "adhoc_keywords",
                 "redact_profile",
                 "profile",
@@ -618,6 +625,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             # Preview is candidate discovery only, content authorization comes later.
             selection.content_mode = "stats_only"
             selection.text_session_ids = None
+            selection.include_sections = None
             cfg = await asyncio.to_thread(load_redact_rules_config)
             result = await asyncio.to_thread(preview_export_selection, hub.store, selection)
             if (await asyncio.to_thread(load_redact_rules_config)).revision != cfg.revision:
@@ -951,9 +959,11 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                     if isinstance(payload.get("builtins"), dict)
                     else dict(base_cfg.builtins)
                 )
-                raw_alias_scope = str(
-                    payload.get("alias_scope") or base_cfg.alias_scope or "per_export"
-                ).strip().lower()
+                raw_alias_scope = (
+                    str(payload.get("alias_scope") or base_cfg.alias_scope or "per_export")
+                    .strip()
+                    .lower()
+                )
                 if raw_alias_scope not in ("per_export", "recipient_scope"):
                     raise RedactConfigError(f"非法的 alias_scope：{raw_alias_scope}")
                 mask_project_titles = bool(
@@ -976,9 +986,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 ]
                 ws_list: list[str] = []
                 if isinstance(payload.get("workspaces"), list):
-                    ws_list.extend(
-                        str(w).strip() for w in payload["workspaces"] if str(w).strip()
-                    )
+                    ws_list.extend(str(w).strip() for w in payload["workspaces"] if str(w).strip())
                 if not ws_list:
                     from xsgent.app.preferences import load_known_workspaces
 

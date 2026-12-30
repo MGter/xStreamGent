@@ -1,6 +1,6 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[e0b4f30](https://github.com/MGter/xStreamGent/commit/e0b4f3030e3506ea7bf323efd8a0726c0255cc71)（v0.28.3，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52713974996)）。当前代码版本为 v0.29.0（Web 会话确认删除，官方新版本 CI 与签名发行另行核验）；最近正式签名发行仍为 [v0.28.2](https://github.com/MGter/xStreamGent/releases/tag/v0.28.2)。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
+> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[57272d7](https://github.com/MGter/xStreamGent/commit/57272d7c545fbf08b9ad0e8386af5e497dac68aa)（v0.29.0，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52716344868)）。当前代码版本为 v0.30.0（独立审计导出页与模块选择，官方新版本 CI 与签名发行另行核验）；最近正式签名发行仍为 [v0.28.2](https://github.com/MGter/xStreamGent/releases/tag/v0.28.2)。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
 
 ## 最新验证基准
 
@@ -194,3 +194,8 @@ token 与 comic 迁移、41-D/E/F 导入导出删除、分发与安全事务仍�
 - 普通/已归档/置顶独立会话的更多操作可二次确认删除聊天日志及封存段；不删除工作区、附件副本、工具留底及已导出审计。运行、待审批/提问、已知后台任务、暂存/排队、活动租约、定时任务及关联分支场景拒绝。
 - SessionStore 复用跨进程租约和日志写锁，空 tombstone 防复活；部分物理清理失败明确报错，允许同 ID 重试；跨客户端刷新和关闭缓存。此为会话历史删除而不是全量数据擦除、不隐式级联；其他独立进程中的后台命令须遵循租约与已有进程保护，不能声称全局发现所有外部写者。
 - 新增 Windows 原生删除回归暴露出已有压缩封存字节写入的 CRT 文本模式问题：会话 JSONL 和持久原子 bytes 写入显式采用二进制打开，避免换行转换破坏压缩段与指纹；Windows CRT 追加可能先 seek 再写，因此 Windows 追加使用同一日志独占锁防并发覆盖，POSIX 原共享追加保留。加入字节级、并发和完整封存回归；已损坏的历史压缩文件仍明确报错，不自动猜测修复或静默删除。
+
+### v0.30.0 审计导出中心
+
+- 审计页独立「导出」标签页集中管理时间、工作区、模型、会话及模型/内核/用户/RSI 四个统计模块；候选筛选独立于内容选择，模块更改只作废已冻结预审，不丢候选。未选模型模块不生成会话 metrics/report、模型汇总及 Token Markdown，未选用户/内核/RSI 的相应专用投影省略且 coverage 标记 omitted；费用与逐会话正文为单独显式选择。
+- 默认 strict/仅统计/无费用；正文需要逐会话勾选并预审后独立确认。单会话快捷报告是既有独立功能，不受 ZIP 内容筛选约束，页面明确提示。敏感词库与合成试测归入同页独立子标签，保持 CAS、冻结 ZIP、单次下载、原文/附件边界；迟到审计查询、切换模块及异步刷新不得覆盖当前导出选择。

@@ -1,7 +1,14 @@
-// Two-stage audit export. UI never receives raw report bytes before explicit download.
+// Dedicated audit export workspace (two-stage dry-run -> download, plus single-session quick export).
 import { auditExportReducer, buildExportPayload, createInitialAuditExportState } from "./audit_export_state.js";
-import { h, makeDialogDraggable } from "./util.js";
+import { h, icon, makeDialogDraggable } from "./util.js";
 import { mountRedactPreview } from "./redact_preview.js";
+
+const EXPORT_SECTIONS = [
+  { key: "model", label: "模型审计", desc: "Token、耗时、工具与模型对比" },
+  { key: "harness", label: "内核健康", desc: "运行轨迹与阶段耗时" },
+  { key: "user", label: "用户指纹", desc: "建议选择与偏好统计" },
+  { key: "rsi", label: "RSI 失败登记", desc: "高频问题聚类与优先级" },
+];
 
 async function auditRequest(path, payload, method = "POST") {
   const res = await fetch(path, {
@@ -12,26 +19,61 @@ async function auditRequest(path, payload, method = "POST") {
   });
   if (!res.ok) {
     const error = await res.json().catch(() => ({}));
-    throw new Error(error.code === "EXPORT_STALE" ? "范围或词库已变化，请重新筛选、预审" :
+    throw new Error(error.code === "EXPORT_STALE" ? "范围或词库已变化，请重新刷新并检查" :
       error.code === "REDACT_RULES_CONFLICT" ? "其他客户端已修改词库，请重新读取" :
       error.error || "请求失败");
   }
   return res;
 }
 
-export function openAuditExport() {
-  if (document.querySelector("dialog.audit-export-dialog")) return;
+function formatLocalDate(dateObj) {
+  return `${dateObj.getFullYear()}-${String(dateObj.getMonth() + 1).padStart(2, "0")}-${String(dateObj.getDate()).padStart(2, "0")}`;
+}
+
+function shiftDays(daysBack) {
+  const d = new Date();
+  d.setDate(d.getDate() - daysBack);
+  return formatLocalDate(d);
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function shortWorkspaceLabel(ws) {
+  const clean = String(ws || "").replace(/[\\/]+$/, "");
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  if (parts.length <= 2) return clean || "未标记工作区";
+  return `…/${parts.slice(-2).join("/")}`;
+}
+
+function singleExportUrl(sessionId, format = "html", redact = "standard") {
+  return `/api/audit/export?session=${encodeURIComponent(sessionId)}&format=${encodeURIComponent(format)}&redact=${encodeURIComponent(redact)}`;
+}
+
+/**
+ * Create the dedicated Audit Export view (mounted directly inside the Audit panel's "导出" tab
+ * or inside a dialog wrapper via openAuditExport).
+ */
+export function createAuditExportView({ getSessionId = () => "" } = {}) {
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   let state = createInitialAuditExportState(tz);
-  const today = new Date();
-  const date = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-  state = auditExportReducer(state, { type: "SET_FILTER", field: "from", value: date });
-  state = auditExportReducer(state, { type: "SET_FILTER", field: "to", value: date });
-  const dlg = h("dialog.wide.audit-export-dialog", { "aria-label": "作用域审计导出" });
-  const body = h("div.audit-export-body");
-  let closed = false;
+  const todayStr = formatLocalDate(new Date());
+  state = auditExportReducer(state, { type: "SET_FILTER", field: "from", value: todayStr });
+  state = auditExportReducer(state, { type: "SET_FILTER", field: "to", value: todayStr });
+
+  const root = h("div.audit-export-view", { "aria-label": "审计导出中心" });
+  let disposed = false;
+  let activeTab = "export"; // "export" | "rules"
+  let quickRedact = "standard";
+  let quickSessionId = "";
   let downloading = false;
   let error = "";
+  let notice = "";
   let confirmation = false;
   let rules = null;
   let rulesTerms = "";
@@ -39,6 +81,11 @@ export function openAuditExport() {
   let rulesVisible = false;
   let ruleTestGeneration = 0;
   let ruleTestBusy = false;
+  let moreFiltersOpen = false;
+  let adhocOpen = false;
+  // Preserve window-level workspace/model options so picking one still allows switching.
+  let windowWorkspaces = {};
+  let windowModels = {};
 
   const testSample = h("textarea", {
     rows: 4,
@@ -51,7 +98,7 @@ export function openAuditExport() {
   const testOutput = h("div.audit-redact-preview", { "aria-label": "脱敏试测结果" });
   const testStatus = h("p.dim", { role: "status" });
   const testRun = button("试测脱敏规则", async () => {
-    if (ruleTestBusy || closed || state.loading || rulesBusy || downloading) return;
+    if (ruleTestBusy || disposed || state.loading || rulesBusy || downloading) return;
     const sample = testSample.value;
     if (!sample.trim()) {
       testStatus.textContent = "请先输入测试文本。";
@@ -69,38 +116,30 @@ export function openAuditExport() {
         alias_scope: "per_export",
         adhoc_keywords: state.adhocKeywords,
       };
-      // If the user loaded/edited the local rules, test that draft without
-      // writing disk. Otherwise the server loads authoritative local rules.
       if (rulesVisible && rules) {
-        const current = new Map((rules.keywords || []).map(kw => [kw.term, kw]));
-        payload.keywords = [...new Set(rulesTerms.split("\n").map(v => v.trim()).filter(Boolean))]
-          .map(term => current.get(term) || { term });
+        const current = new Map((rules.keywords || []).map((kw) => [kw.term, kw]));
+        payload.keywords = [...new Set(rulesTerms.split("\n").map((v) => v.trim()).filter(Boolean))]
+          .map((term) => current.get(term) || { term });
       }
       const data = await (await auditRequest("/api/audit/redact-rules/test", payload)).json();
-      if (closed || generation !== ruleTestGeneration) return;
+      if (disposed || generation !== ruleTestGeneration) return;
       if (!Array.isArray(data?.segments) || !data.segments.length || typeof data.redacted_text !== "string") {
         throw new Error("invalid preview");
       }
       mountRedactPreview(testOutput, { ...data, originalText: sample });
-      testStatus.textContent = "本机试测完成。与正式导出使用独立别名作用域；请另行运行导出预审。";
+      testStatus.textContent = "本机试测完成。与正式导出使用独立别名作用域；请切回「导出日志」运行检查。";
     } catch {
-      if (!closed && generation === ruleTestGeneration) {
+      if (!disposed && generation === ruleTestGeneration) {
         testOutput.replaceChildren();
         testStatus.textContent = "规则试测失败或响应不完整，请检查规则后重试。";
       }
     } finally {
-      if (!closed && generation === ruleTestGeneration) {
+      if (!disposed && generation === ruleTestGeneration) {
         ruleTestBusy = false;
         render();
       }
     }
   });
-  const testPanel = h("details.audit-export-group", {},
-    h("summary", {}, "脱敏规则试测（本机、虚构示例）"),
-    h("p.dim", {}, "只使用本次输入文本，不读取会话原文，不修改词库，不生成导出包。不可逆内容在对照中隐藏。"),
-    h("label.audit-export-field", {}, "试测文本", testSample),
-    testRun, testStatus, testOutput,
-  );
 
   function invalidateRuleTest() {
     ++ruleTestGeneration;
@@ -114,35 +153,80 @@ export function openAuditExport() {
     state = auditExportReducer(state, action);
     confirmation = false;
     error = "";
-    if (!closed) render();
+    notice = "";
+    if (!disposed) render();
   }
 
-  function button(text, onclick, disabled = false) {
-    return h("button", { type: "button", onclick, disabled }, text);
+  function button(text, onclick, disabled = false, cls = "") {
+    return h(cls ? `button.${cls}` : "button", { type: "button", onclick, disabled }, text);
   }
 
   function field(label, type, value, onChange) {
-    return h("label.audit-export-field", {}, label,
+    return h("label.audit-export-field", {}, h("span.audit-export-label", {}, label),
       h("input", { type, value, onchange: (e) => onChange(e.target.value) }));
   }
 
   function check(label, checked, onchange, disabled = false) {
-    return h("label.audit-export-field", {},
-      h("input", { type: "checkbox", checked, onchange, disabled }), label);
+    return h("label.audit-export-check", {},
+      h("input", { type: "checkbox", checked, onchange, disabled }), h("span", {}, label));
   }
 
-  function setFilter(key, value) {
+  function setFilterAndReload(key, value, { resetFacets = false } = {}) {
+    if (resetFacets) {
+      windowWorkspaces = {};
+      windowModels = {};
+      if (state.filters.workspace) state = auditExportReducer(state, { type: "SET_FILTER", field: "workspace", value: "" });
+      if (state.filters.model) state = auditExportReducer(state, { type: "SET_FILTER", field: "model", value: "" });
+    }
     dispatch({ type: "SET_FILTER", field: key, value });
+    void preview();
+  }
+
+  function applyDatePreset(preset) {
+    const end = preset === "all" ? "" : formatLocalDate(new Date());
+    const start = preset === "all" ? "" : preset === 0 ? end : shiftDays(preset);
+    windowWorkspaces = {};
+    windowModels = {};
+    state = auditExportReducer(state, { type: "SET_FILTER", field: "workspace", value: "" });
+    state = auditExportReducer(state, { type: "SET_FILTER", field: "model", value: "" });
+    state = auditExportReducer(state, { type: "SET_FILTER", field: "from", value: start });
+    state = auditExportReducer(state, { type: "SET_FILTER", field: "to", value: end });
+    confirmation = false;
+    error = "";
+    notice = "";
+    if (!disposed) render();
+    void preview();
+  }
+
+  function setContentMode(enabled) {
+    const mode = enabled ? "full_text" : "stats_only";
+    dispatch({ type: "SET_CONTENT_MODE", mode });
   }
 
   async function preview() {
+    if (disposed) return;
     const id = state.activeRequestId + 1;
     const payload = buildExportPayload({ ...state, preview: null });
+    const unfilteredWs = !state.filters.workspace;
+    const unfilteredModel = !state.filters.model;
     dispatch({ type: "PREVIEW_START", requestId: id });
     try {
       const data = await (await auditRequest("/api/audit/export/preview", payload)).json();
+      if (disposed || id !== state.activeRequestId) return;
+      const counts = data?.hierarchy_counts || {};
+      if (unfilteredWs && counts.by_workspace && typeof counts.by_workspace === "object") {
+        windowWorkspaces = { ...counts.by_workspace };
+      } else if (counts.by_workspace) {
+        windowWorkspaces = { ...windowWorkspaces, ...counts.by_workspace };
+      }
+      if (unfilteredModel && counts.by_model && typeof counts.by_model === "object") {
+        windowModels = { ...counts.by_model };
+      } else if (counts.by_model) {
+        windowModels = { ...windowModels, ...counts.by_model };
+      }
       dispatch({ type: "PREVIEW_SUCCESS", requestId: id, preview: data });
     } catch (err) {
+      if (disposed || id !== state.activeRequestId) return;
       dispatch({ type: "PREVIEW_ERROR", requestId: id, error: err.message });
     }
   }
@@ -153,163 +237,392 @@ export function openAuditExport() {
     dispatch({ type: "DRY_RUN_START", requestId: id });
     try {
       const data = await (await auditRequest("/api/audit/export/dry-run", payload)).json();
+      if (disposed || id !== state.activeRequestId) return;
       dispatch({ type: "DRY_RUN_SUCCESS", requestId: id, dryRun: data });
     } catch (err) {
+      if (disposed || id !== state.activeRequestId) return;
       dispatch({ type: "DRY_RUN_ERROR", requestId: id, error: err.message });
     }
   }
 
   async function download() {
-    if (downloading || !state.dryRun || (state.contentMode === "full_text" && !confirmation)) return;
+    if (disposed || downloading || state.loading || !state.dryRun || (state.contentMode === "full_text" && !confirmation)) return;
     const planId = state.dryRun.planId;
     const confirmText = confirmation;
     downloading = true;
+    error = "";
+    notice = "";
     render();
     try {
       const res = await auditRequest("/api/audit/export/bundle", {
-        planId, operationId: Array.from(crypto.getRandomValues(new Uint8Array(16)), v => v.toString(16).padStart(2, "0")).join(""), confirmText,
+        planId,
+        operationId: Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) => v.toString(16).padStart(2, "0")).join(""),
+        confirmText,
       });
       const blob = await res.blob();
-      if (closed) return;
+      if (disposed) return;
       const url = URL.createObjectURL(blob);
       const anchor = h("a", { href: url, download: "xsgent-audit.zip" });
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      error = "已收到脱敏 ZIP，请在分享前自行检查。";
+      notice = "已收到脱敏 ZIP，请在分享前自行检查。";
     } catch (err) {
-      error = err.message + "；需重新预审，不自动重试。";
+      error = `${err.message}；需重新检查，不自动重试。`;
     } finally {
       downloading = false;
       state = { ...state, dryRun: null };
       confirmation = false;
-      if (!closed) render();
+      if (!disposed) render();
     }
   }
 
   async function loadRules() {
     invalidateRuleTest();
     rulesBusy = true;
+    error = "";
+    notice = "";
     render();
     try {
       rules = await (await auditRequest("/api/audit/redact-rules", null, "GET")).json();
       rulesTerms = (rules.keywords || []).map((k) => k.term).join("\n");
-
       rulesVisible = true;
     } catch (err) { error = err.message; }
-    finally { rulesBusy = false; if (!closed) render(); }
+    finally { rulesBusy = false; if (!disposed) render(); }
   }
 
   async function saveRules() {
     invalidateRuleTest();
     rulesBusy = true;
+    error = "";
+    notice = "";
     render();
     try {
       const current = new Map((rules.keywords || []).map((kw) => [kw.term, kw]));
       const terms = [...new Set(rulesTerms.split("\n").map((v) => v.trim()).filter(Boolean))];
       rules = await (await auditRequest("/api/audit/redact-rules", {
-        expectedRevision: rules.revision, operationId: Array.from(crypto.getRandomValues(new Uint8Array(16)), v => v.toString(16).padStart(2, "0")).join(""),
-        default_profile: rules.default_profile, builtins: rules.builtins,
-        alias_scope: rules.alias_scope, recipient_scope_id: rules.recipient_scope_id,
+        expectedRevision: rules.revision,
+        operationId: Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) => v.toString(16).padStart(2, "0")).join(""),
+        default_profile: rules.default_profile,
+        builtins: rules.builtins,
+        alias_scope: rules.alias_scope,
+        recipient_scope_id: rules.recipient_scope_id,
         mask_project_titles: rules.mask_project_titles,
         keywords: terms.map((term) => current.get(term) || { term }),
       }, "PUT")).json();
 
       state = { ...state, preview: null, selectedSessionIds: [], textSessionIds: [], dryRun: null };
-      error = "词库已保存；请重新筛选。";
+      notice = "词库已保存，已自动刷新会话列表。";
+      void preview();
     } catch (err) { error = err.message; }
-    finally { rulesBusy = false; if (!closed) render(); }
+    finally { rulesBusy = false; if (!disposed) render(); }
+  }
+
+  function buildOptionSelect(label, value, countsMap, allLabel, formatLabel, onChange) {
+    const entries = Object.entries(countsMap || {}).sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
+    if (value && !Object.hasOwn(countsMap || {}, value)) {
+      entries.unshift([value, 0]);
+    }
+    const sel = h(
+      "select.audit-export-select",
+      { "aria-label": label, onchange: (e) => onChange(e.target.value) },
+      h("option", { value: "" }, allLabel),
+      ...entries.map(([key, count]) =>
+        h(
+          "option",
+          { value: key, title: key },
+          count > 0 ? `${formatLabel(key)}（${count}）` : formatLabel(key)
+        )
+      )
+    );
+    sel.value = value || "";
+    return h("label.audit-export-field", {}, h("span.audit-export-label", {}, label), sel);
+  }
+
+  function renderQuickCurrentCard() {
+    const sid = String(getSessionId() || "").trim();
+    quickSessionId = sid;
+    if (!sid) return null;
+    const redactSel = h(
+      "select.audit-select",
+      {
+        title: "当前会话快捷导出脱敏档位",
+        onchange: (e) => { quickRedact = e.target.value; render(); },
+      },
+      h("option", { value: "standard" }, "标准脱敏"),
+      h("option", { value: "strict" }, "严格脱敏")
+    );
+    redactSel.value = quickRedact;
+    return h("section.audit-card.audit-export-quick", {},
+      h("div.audit-sec-head", {},
+        h("h4", {}, "当前会话快捷导出"),
+        redactSel,
+      ),
+      h("p.dim", {}, "独立单会话报告；不受下方所选模块、费用和正文开关约束。对外分享建议使用下方作用域脱敏 ZIP。"),
+      h("div.audit-downloads", {},
+        ...[["html", "HTML 图表"], ["md", "Markdown"], ["json", "JSON"], ["bundle", "统计包"]].map(([fmt, label]) =>
+          h("a.button.audit-dl", { href: singleExportUrl(sid, fmt, quickRedact), download: "" }, icon("download"), label)
+        )
+      ),
+    );
+  }
+
+  function renderExportTab(locked) {
+    const todayNow = formatLocalDate(new Date());
+    const preset7 = shiftDays(6);
+    const preset30 = shiftDays(29);
+    const isToday = state.filters.from === todayNow && state.filters.to === todayNow;
+    const is7d = state.filters.from === preset7 && state.filters.to === todayNow;
+    const is30d = state.filters.from === preset30 && state.filters.to === todayNow;
+    const isAll = !state.filters.from && !state.filters.to;
+
+    const filterSection = h("fieldset.audit-export-group", { disabled: locked || Boolean(state.loading) },
+      h("legend", {}, "1. 选择时间与会话"),
+      h("div.audit-export-presets", {},
+        button("今天", () => applyDatePreset(0), state.loading || locked, isToday ? "audit-export-chip active" : "audit-export-chip"),
+        button("近 7 天", () => applyDatePreset(6), state.loading || locked, is7d ? "audit-export-chip active" : "audit-export-chip"),
+        button("近 30 天", () => applyDatePreset(29), state.loading || locked, is30d ? "audit-export-chip active" : "audit-export-chip"),
+        button("全部", () => applyDatePreset("all"), state.loading || locked, isAll ? "audit-export-chip active" : "audit-export-chip"),
+        h("span.spacer"),
+        button("刷新列表", () => void preview(), state.loading || locked, "audit-export-chip"),
+      ),
+      h("div.audit-export-filter-grid", {},
+        field("开始日期", "date", state.filters.from, (v) => setFilterAndReload("from", v, { resetFacets: true })),
+        field("结束日期", "date", state.filters.to, (v) => setFilterAndReload("to", v, { resetFacets: true })),
+        buildOptionSelect("工作区", state.filters.workspace, windowWorkspaces, "全部工作区", shortWorkspaceLabel, (v) => setFilterAndReload("workspace", v)),
+        buildOptionSelect("模型", state.filters.model, windowModels, "全部模型", (m) => m, (v) => setFilterAndReload("model", v)),
+      ),
+      h("details.audit-export-subdetails", {
+        open: moreFiltersOpen,
+        ontoggle: (e) => { moreFiltersOpen = e.currentTarget.open; },
+      },
+        h("summary", {}, `更多筛选（时区：${tz}）`),
+        h("div.audit-export-actions", {},
+          check("包含归档会话", state.filters.includeArchived, (e) => setFilterAndReload("includeArchived", e.target.checked, { resetFacets: true })),
+          check("列出子会话（仍需勾选）", state.filters.includeSubagents, (e) => setFilterAndReload("includeSubagents", e.target.checked, { resetFacets: true })),
+        ),
+      ),
+    );
+
+    const matchedSessions = state.preview?.sessions || [];
+    const sessionHeader = h("div.audit-export-list-head", {},
+      h("span.dim", {}, state.loading === "preview"
+        ? "正在加载会话…"
+        : state.preview
+          ? `共找到 ${matchedSessions.length} 个会话，已选 ${state.selectedSessionIds.length} 个`
+          : "尚未加载会话列表"),
+      h("div.audit-export-actions", {},
+        button("全选当前结果", () => dispatch({ type: "SELECT_ALL_SESSIONS", selected: true }), !state.preview || !matchedSessions.length),
+        button("取消全选", () => dispatch({ type: "SELECT_ALL_SESSIONS", selected: false }), !state.preview || !state.selectedSessionIds.length),
+      ),
+    );
+    const listing = h("div.audit-export-list");
+    if (state.loading === "preview" && !matchedSessions.length) {
+      listing.append(h("div.dim.audit-export-empty", {}, "正在读取该时间范围内的会话…"));
+    } else if (!state.preview) {
+      listing.append(h("div.dim.audit-export-empty", {}, "点击「刷新列表」加载该时间范围内的会话。"));
+    } else if (!matchedSessions.length) {
+      listing.append(h("div.dim.audit-export-empty", {}, "当前筛选条件下没有会话，可点击上方「近 7 天」或「全部」。"));
+    } else {
+      for (const session of matchedSessions) {
+        const sid = session.session_id;
+        const selected = state.selectedSessionIds.includes(sid);
+        listing.append(h("div.audit-export-row", {},
+          check(session.title || sid, selected, () => dispatch({ type: "TOGGLE_SESSION", sessionId: sid })),
+          h("small.dim", {}, `${session.day} · ${shortWorkspaceLabel(session.workspace)} · ${session.model || "未知模型"} · ${Number(session.total_tokens || 0).toLocaleString()} Tokens`),
+          state.contentMode === "full_text" ? check("包含本会话脱敏正文",
+            state.textSessionIds.includes(sid), () => dispatch({ type: "TOGGLE_TEXT_SESSION", sessionId: sid }), !selected) : null,
+        ));
+      }
+    }
+    filterSection.append(sessionHeader, listing);
+
+    const activeSections = Array.isArray(state.includeSections) ? state.includeSections : EXPORT_SECTIONS.map((s) => s.key);
+    const contentSection = h("fieldset.audit-export-group", { disabled: locked || Boolean(state.loading) },
+      h("legend", {}, "2. 选择导出内容（默认全选）"),
+      h("div.audit-export-sections-grid", {},
+        ...EXPORT_SECTIONS.map((sec) => {
+          const checked = activeSections.includes(sec.key);
+          return h("label.audit-export-sec-card" + (checked ? ".active" : ""), {},
+            h("input", {
+              type: "checkbox",
+              checked,
+              onchange: () => dispatch({ type: "TOGGLE_SECTION", section: sec.key }),
+            }),
+            h("div", {},
+              h("strong", {}, sec.label),
+              h("div.dim", {}, sec.desc),
+            ),
+          );
+        })
+      ),
+      h("div.audit-export-extras", {},
+        check("包含脱敏对话正文（须逐会话勾选，可识别信息仍可能残留）", state.contentMode === "full_text",
+          (e) => setContentMode(e.target.checked)),
+        check("包含已知费用估算（可能暴露实际支出，默认不导出）", state.includeCost,
+          (e) => dispatch({ type: "SET_INCLUDE_COST", value: e.target.checked })),
+      ),
+      h("div.audit-export-filter-grid", {},
+        h("label.audit-export-field", {}, h("span.audit-export-label", {}, "脱敏档位"), h("select.audit-export-select", {
+          value: state.redactProfile, onchange: (e) => dispatch({ type: "SET_REDACT_PROFILE", profile: e.target.value }),
+        }, h("option", { value: "strict", selected: state.redactProfile === "strict" }, "严格（推荐对外分享）"),
+        h("option", { value: "standard", selected: state.redactProfile === "standard" }, "标准"))),
+      ),
+      h("details.audit-export-subdetails", {
+        open: adhocOpen || state.adhocKeywords.length > 0,
+        ontoggle: (e) => { adhocOpen = e.currentTarget.open; },
+      },
+        h("summary", {}, `本次临时屏蔽词（${state.adhocKeywords.length} 项，仅本次有效）`),
+        h("label.audit-export-field", {}, h("span.audit-export-label", {}, "一行一词"),
+          h("textarea", {
+            rows: 3, value: state.adhocKeywords.join("\n"),
+            placeholder: "例如客户名、内部代号（仅本次导出生效）",
+            onchange: (e) => {
+              invalidateRuleTest();
+              state = {
+                ...state,
+                adhocKeywords: e.target.value.split("\n").map((v) => v.trim()).filter(Boolean),
+                dryRun: null,
+                activeRequestId: state.activeRequestId + 1,
+                loading: false,
+              };
+              confirmation = false;
+              render();
+            },
+          })),
+      ),
+    );
+
+    const canPreflight = !state.loading && !locked && state.selectedSessionIds.length > 0 &&
+      activeSections.length > 0 &&
+      (state.contentMode !== "full_text" || state.textSessionIds.length > 0);
+    const canDownload = !state.loading && !locked && Boolean(state.dryRun) &&
+      (state.contentMode !== "full_text" || confirmation);
+
+    let hint = "";
+    if (!state.selectedSessionIds.length) {
+      hint = "请先在上方勾选至少 1 个会话";
+    } else if (!activeSections.length) {
+      hint = "请至少保留 1 个审计模块";
+    } else if (state.contentMode === "full_text" && !state.textSessionIds.length) {
+      hint = "已开启正文导出，请至少勾选 1 个会话的「包含本会话脱敏正文」";
+    } else if (!state.dryRun) {
+      hint = "点击「检查脱敏与大小」确认命中数与体积后即可下载";
+    } else if (state.contentMode === "full_text" && !confirmation) {
+      hint = "请先勾选下方正文下载确认";
+    }
+
+    const footer = h("div.audit-export-footer", {},
+      state.dryRun
+        ? h("div.audit-export-summary", {},
+            `检查通过：${state.dryRun.session_count} 个会话 · 约 ${formatBytes(state.dryRun.estimated_bytes)} · 脱敏命中 ${state.dryRun.redaction?.hits || 0} 处 · 仅供分析，非原始备份`)
+        : (hint ? h("div.dim.audit-export-hint", {}, hint) : null),
+      state.dryRun && state.contentMode === "full_text"
+        ? check("我确认下载所选脱敏正文，理解仍可能有敏感信息",
+            confirmation, (e) => { confirmation = e.target.checked; render(); })
+        : null,
+      h("div.audit-export-footer-actions", {},
+        button("检查脱敏与大小", preflight, !canPreflight),
+        button("确认下载 ZIP", download, !canDownload, "primary"),
+      ),
+    );
+
+    const quickCard = renderQuickCurrentCard();
+    return [...(quickCard ? [quickCard] : []), filterSection, contentSection, footer];
+  }
+
+  function renderRulesTab(locked) {
+    const ruleSection = h("fieldset.audit-export-group", { disabled: locked },
+      h("legend", {}, "本机敏感词库管理（点击读取才显示原词）"),
+      h("p.dim", {}, "保存后的永久屏蔽词会自动应用于每次日志导出；修改后会重新刷新会话列表。"),
+      h("div.audit-export-actions", {},
+        button(rulesVisible ? "重新读取词库" : "读取词库", loadRules, locked || Boolean(state.loading)),
+        rulesVisible && rules ? button("保存词库", saveRules, locked, "primary") : null,
+      ),
+      rulesVisible && rules ? h("div", {},
+        h("label.audit-export-field", {}, h("span.audit-export-label", {}, "永久屏蔽词（一行一词）"),
+          h("textarea", {
+            rows: 5,
+            value: rulesTerms,
+            oninput: (e) => { rulesTerms = e.target.value; invalidateRuleTest(); },
+          })),
+      ) : null,
+    );
+
+    const testSection = h("fieldset.audit-export-group", { disabled: locked },
+      h("legend", {}, "脱敏规则试测（本机、虚构示例）"),
+      h("p.dim", {}, "只使用本次输入文本，不读取会话原文，不修改词库，不生成导出包。不可逆内容在对照中隐藏。"),
+      h("label.audit-export-field", {}, h("span.audit-export-label", {}, "试测文本"), testSample),
+      h("div.audit-export-actions", {}, testRun),
+      testStatus,
+      testOutput,
+    );
+
+    return [ruleSection, testSection];
   }
 
   function render() {
     const locked = downloading || rulesBusy || ruleTestBusy;
     testSample.disabled = locked;
-    testRun.disabled = locked || state.loading;
-    const filters = h("fieldset.audit-export-group", { disabled: locked },
-      h("legend", {}, "1. 时间窗与筛选（日期含当日）"),
-      field("开始日期", "date", state.filters.from, (v) => setFilter("from", v)),
-      field("结束日期", "date", state.filters.to, (v) => setFilter("to", v)),
-      h("p.dim", {}, `时区：${tz}`),
-      field("工作区（精确）", "text", state.filters.workspace, (v) => setFilter("workspace", v)),
-      field("模型（精确）", "text", state.filters.model, (v) => setFilter("model", v)),
-      check("包含归档会话", state.filters.includeArchived, (e) => setFilter("includeArchived", e.target.checked)),
-      check("列出子会话（仍需勾选）", state.filters.includeSubagents, (e) => setFilter("includeSubagents", e.target.checked)),
-      button("筛选会话", preview, state.loading || locked),
-    );
-    const sessions = h("fieldset.audit-export-group", { disabled: locked },
-      h("legend", {}, `2. 会话选择（${state.selectedSessionIds.length} 项）`),
-      h("div.audit-export-actions", {},
-        button("全选当前结果", () => dispatch({ type: "SELECT_ALL_SESSIONS", selected: true }), !state.preview),
-        button("取消全选", () => dispatch({ type: "SELECT_ALL_SESSIONS", selected: false }), !state.preview),
+    testRun.disabled = locked || Boolean(state.loading);
+
+    const tabs = h("div.audit-export-tabs", {},
+      h("div.segments", {},
+        h("button" + (activeTab === "export" ? ".active" : ""), {
+          type: "button",
+          onclick: () => { activeTab = "export"; render(); },
+        }, "导出日志"),
+        h("button" + (activeTab === "rules" ? ".active" : ""), {
+          type: "button",
+          onclick: () => { activeTab = "rules"; render(); },
+        }, "敏感词库与试测"),
       ),
     );
-    const listing = h("div.audit-export-list");
-    for (const session of state.preview?.sessions || []) {
-      const sid = session.session_id;
-      const selected = state.selectedSessionIds.includes(sid);
-      listing.append(h("div.audit-export-row", {},
-        check(session.title || sid, selected, () => dispatch({ type: "TOGGLE_SESSION", sessionId: sid })),
-        h("small.dim", {}, `${session.day} · ${session.workspace} · ${session.total_tokens} Tokens`),
-        state.contentMode === "full_text" ? check("包含本会话脱敏正文",
-          state.textSessionIds.includes(sid), () => dispatch({ type: "TOGGLE_TEXT_SESSION", sessionId: sid }), !selected) : null,
-      ));
-    }
-    sessions.append(listing);
-    const content = h("fieldset.audit-export-group", { disabled: locked },
-      h("legend", {}, "3. 内容与脱敏"),
-      check("允许逐会话选择正文（可识别信息仍可能残留）", state.contentMode === "full_text",
-        (e) => dispatch({ type: "SET_CONTENT_MODE", mode: e.target.checked ? "full_text" : "stats_only" })),
-      check("包含已知费用估算（可能暴露实际支出，默认不导出）", state.includeCost,
-        (e) => dispatch({ type: "SET_INCLUDE_COST", value: e.target.checked })),
-      h("label.audit-export-field", {}, "脱敏档位", h("select", {
-        value: state.redactProfile, onchange: (e) => dispatch({ type: "SET_REDACT_PROFILE", profile: e.target.value }),
-      }, h("option", { value: "strict", selected: state.redactProfile === "strict" }, "严格"),
-      h("option", { value: "standard", selected: state.redactProfile === "standard" }, "标准"))),
-      h("label.audit-export-field", {}, "临时关键词（一行一词，本次有效）",
-        h("textarea", {
-          rows: 3, value: state.adhocKeywords.join("\n"),
-          onchange: (e) => {
-            invalidateRuleTest();
-            state = { ...state, adhocKeywords: e.target.value.split("\n").map((v) => v.trim()).filter(Boolean),
-              dryRun: null, activeRequestId: state.activeRequestId + 1, loading: false };
-            confirmation = false; render();
-          },
-        })),
-      button("运行脱敏预审", preflight, state.loading || locked || !state.selectedSessionIds.length ||
-        (state.contentMode === "full_text" && !state.textSessionIds.length)),
-    );
-    const approval = h("fieldset.audit-export-group", { disabled: locked },
-      h("legend", {}, "4. 预审确认与下载"),
-      state.dryRun ? h("p", {}, `${state.dryRun.session_count} 会话 · ${state.dryRun.estimated_bytes} 字节 · 命中 ${state.dryRun.redaction?.hits || 0} · 分析用途，非原始备份`) : h("p.dim", {}, "请先预审。"),
-      state.dryRun && state.contentMode === "full_text" ? check("我确认下载所选脱敏正文，理解仍可能有敏感信息",
-        confirmation, (e) => { confirmation = e.target.checked; render(); }) : null,
-      button("确认下载 ZIP", download, locked || !state.dryRun || (state.contentMode === "full_text" && !confirmation)),
-    );
-    const rulePanel = h("details.audit-export-group", { open: rulesVisible },
-      h("summary", {}, "本机敏感词库管理（点击读取才显示原词）"),
-      button("读取词库", loadRules, locked || !!state.loading),
-      rulesVisible && rules ? h("div", {},
-        h("label.audit-export-field", {}, "持久字面词（一行一词）",
-          h("textarea", { rows: 5, value: rulesTerms, oninput: (e) => { rulesTerms = e.target.value; invalidateRuleTest(); } })),
-        button("保存词库", saveRules, locked),
-      ) : null,
-    );
-    body.replaceChildren(filters, sessions, content, approval, rulePanel, testPanel,
-      h("p.audit-export-status", { role: "status" }, downloading ? "正在接收 ZIP…" :
-        state.loading ? "正在处理…" : error || state.error || ""));
+
+    const statusText = downloading
+      ? "正在接收脱敏 ZIP…"
+      : state.loading === "dry_run"
+        ? "正在检查脱敏与估算大小…"
+        : state.loading === "preview"
+          ? "正在加载会话列表…"
+          : error || state.error || notice || "";
+    const statusCls = (error || state.error) ? "audit-export-status error" : "audit-export-status";
+    const statusBanner = statusText ? h(`p.${statusCls}`, { role: "status" }, statusText) : null;
+
+    const nodes = activeTab === "export" ? renderExportTab(locked) : renderRulesTab(locked);
+    root.replaceChildren(tabs, statusBanner, ...nodes);
   }
 
-  const header = h("header", {}, h("strong", {}, "作用域审计导出"), button("关闭", () => dlg.close()));
-  dlg.append(header, body);
+  render();
+  void preview();
+
+  return {
+    el: root,
+    // A different current chat updates only the independent quick export card;
+    // unsolicited audit refreshes must not clear the scoped selection/preflight.
+    refresh: () => {
+      if (!disposed && activeTab === "export" && String(getSessionId() || "").trim() !== quickSessionId) render();
+    },
+    dispose: () => {
+      disposed = true;
+      invalidateRuleTest();
+      testSample.value = "";
+    },
+  };
+}
+
+export function openAuditExport(opts = {}) {
+  if (document.querySelector("dialog.audit-export-dialog")) return;
+  const dlg = h("dialog.wide.audit-export-dialog", { "aria-label": "导出脱敏日志包" });
+  const view = createAuditExportView(opts);
+  const header = h("header", {}, h("strong", {}, "导出脱敏日志包"), h("button", { type: "button", onclick: () => dlg.close() }, "关闭"));
+  dlg.append(header, view.el);
   makeDialogDraggable(dlg, header);
   dlg.addEventListener("close", () => {
-    closed = true;
-    invalidateRuleTest();
-    testSample.value = "";
+    view.dispose();
     dlg.remove();
   });
   document.body.append(dlg);
-  render();
   dlg.showModal();
 }

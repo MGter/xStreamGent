@@ -21,6 +21,7 @@ export function createInitialAuditExportState(defaultTz = 'UTC') {
       includeSubagents: false,
     },
     includeCost: false,
+    includeSections: ['model', 'harness', 'user', 'rsi'],
     contentMode: 'stats_only', // 'stats_only' | 'full_text'
     redactProfile: 'strict', // 'strict' | 'standard'
     adhocKeywords: [],
@@ -78,6 +79,24 @@ export function auditExportReducer(state, action) {
         activeRequestId: state.activeRequestId + 1, loading: false };
     }
 
+    case 'TOGGLE_SECTION': {
+      const key = String(action.section || '');
+      const valid = ['model', 'harness', 'user', 'rsi'];
+      if (!valid.includes(key)) return state;
+      const cur = Array.isArray(state.includeSections) ? state.includeSections : valid;
+      const next = cur.includes(key)
+        ? cur.filter((item) => item !== key)
+        : valid.filter((item) => cur.includes(item) || item === key);
+      return {
+        ...state,
+        includeSections: next,
+        dryRun: null,
+        error: null,
+        activeRequestId: state.activeRequestId + 1,
+        loading: false,
+      };
+    }
+
     case 'SET_INCLUDE_COST': {
       return { ...state, includeCost: action.value === true, dryRun: null, error: null,
         activeRequestId: state.activeRequestId + 1, loading: false };
@@ -116,7 +135,8 @@ export function auditExportReducer(state, action) {
     case 'PREVIEW_START': {
       return {
         ...state,
-        loading: true,
+        loading: action.type === 'PREVIEW_START' ? 'preview' : 'dry_run',
+        dryRun: null,
         error: null,
         activeRequestId: action.requestId ?? state.activeRequestId + 1,
       };
@@ -302,6 +322,9 @@ export function buildExportPayload(state) {
     include_subagents: Boolean(state.filters.includeSubagents),
     content_mode: state.contentMode,
     include_cost: state.includeCost === true,
+    include_sections: Array.isArray(state.includeSections)
+      ? [...state.includeSections]
+      : ['model', 'harness', 'user', 'rsi'],
     redact_profile: state.redactProfile,
     adhoc_keywords: [...state.adhocKeywords],
   };
