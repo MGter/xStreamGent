@@ -153,7 +153,8 @@ async def test_fingerprints_skip_render_and_cleaning_and_touch_is_idempotent(
         pytest.fail("文件未变时不应重新清洗或读取正文")
 
     with monkeypatch.context() as patch:
-        patch.setattr(loop, "_project_note", unexpected)
+        from xsgent.agent import prompt_assembly
+        patch.setattr(prompt_assembly, "_project_note", unexpected)
         patch.setattr(loop, "persona_prompt_note", unexpected)
         patch.setattr(Agent, "_prepare_instructions", unexpected)
         await _turn(ws, session, cleaning)

@@ -13,7 +13,6 @@ import re  # 解析验收命令的退出码
 import time  # 回合、模型请求与工具的耗时
 from collections.abc import Callable, Mapping, Sequence  # 回调函数与提示词片段的类型标注
 from dataclasses import replace  # 更新工具上下文（留底目录）
-from datetime import datetime
 from pathlib import Path  # 工作区根目录
 from typing import TYPE_CHECKING, Any, cast
 
@@ -49,7 +48,6 @@ from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     BRANCH_WAIT_TOOL,
     FACTS_READ_TOOL,
     SIGNAL_EMIT_TOOL,
-    TRUNK_NOTE,
     BranchControlError,
     BranchEngine,
     BranchHandle,
@@ -80,6 +78,34 @@ from xsgent.agent.branch.run_trace import (
     normalize_cancel_reason,
     normalize_cancel_source,
 )
+from xsgent.agent.callbacks import (
+    OnActivity,
+    OnNotice,
+    OnReasoning,
+    OnStatus,
+    OnStepStart,
+    OnStepUpdate,
+    OnStepUsage,
+    OnText,
+    OnToolCall,
+    OnToolResult,
+    OnUsage,
+    bind_activity,
+    bind_step_start,
+    bind_step_update,
+    bind_step_usage,
+    ignore_activity,
+    ignore_notice,
+    ignore_reasoning,
+    ignore_status,
+    ignore_step_start,
+    ignore_step_update,
+    ignore_step_usage,
+    ignore_text,
+    ignore_tool_call,
+    ignore_tool_result,
+    ignore_usage,
+)
 from xsgent.agent.context import (  # Token 估算
     estimate_messages_tokens,
     estimate_tokens,
@@ -93,7 +119,6 @@ from xsgent.agent.goal import (  # 长任务目标：评估器与续跑提示词
     Verdict,
     continuation_message,
     evaluate_goal,
-    goal_prompt_note,
 )
 from xsgent.agent.grant_requests import (
     EscalationError,
@@ -104,8 +129,6 @@ from xsgent.agent.grant_requests import (
     parse_write_grant,
 )
 from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗（缓存 + 同步生成）
-    InstructionCleaning,
-    cached_replacements,
     describe_outcome,
     ensure_cleaned,
 )
@@ -124,10 +147,22 @@ from xsgent.agent.kernel.round_state import REPEAT_STOP_AT, REPEAT_WARN_AT, Repe
 from xsgent.agent.kernel.stream_reducer import CollectedModelTurn, TurnStreamReducer
 from xsgent.agent.kernel.tool_runtime import finalize_tool_result
 from xsgent.agent.mcp_discovery import discovery_registry
+from xsgent.agent.model_pool import ModelPool
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     ApprovalPolicy,
     SandboxMode,
     effective_child_permission,
+)
+from xsgent.agent.prompt_assembly import (
+    available_tools_for,
+    compose_system_prompt,
+    project_note,
+    sandbox_backend_for,
+    session_environment,
+    session_instructions,
+    session_permission_prompt,
+    session_persona,
+    workspace_key,
 )
 from xsgent.agent.recovery import recover_interrupted_session
 from xsgent.agent.result_tools import session_spill_dir  # 长命令输出的留底目录
@@ -223,12 +258,9 @@ from xsgent.persona import (  # ~/.xsgent/SOUL.md 与 USER.md
     stat_persona_files,
 )
 from xsgent.project_context import (  # AGENTS.md 项目指令与环境信息
-    agents_md_bootstrap_note,
-    environment_note,
-    project_instructions_note,
     stat_instruction_files,
 )
-from xsgent.prompt import build_system_prompt, permission_prompt_text  # 系统提示词与权限说明
+from xsgent.prompt import permission_prompt_text  # 系统提示词与权限说明
 from xsgent.status import StatusActivity, StatusPhase, activity_for_tool  # 任务活动
 from xsgent.winconsole import hidden_window_kwargs
 
@@ -245,179 +277,6 @@ if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟
 _log = get_logger(__name__)
 
 # 文本增量回调：模型每输出一段文字就调用一次
-OnText = Callable[[str], None]
-# 推理模型思考过程的回调（只展示，不进入会话历史）
-OnReasoning = Callable[[str], None]
-# 工具调用开始时的回调（用于展示给用户）
-OnToolCall = Callable[[ToolCall], None]
-# 工具执行结束时的回调（用于展示结果）
-OnToolResult = Callable[[ToolCall, str], None]
-# 用量回调：参数是“本次调用的用量”和“会话累计用量”
-OnUsage = Callable[[TokenUsage, TokenUsage], None]
-# 通知回调：打印上下文裁剪等提示信息
-OnNotice = Callable[[str], None]
-# 状态回调：阶段变化或工具切换时通知展示层（detail 目前只放工具名）
-OnStatus = Callable[[StatusPhase, str], None]
-# 活动回调：细分活动种类 + 详情（文件名/关键词/命令开头等）
-OnActivity = Callable[[StatusActivity, str], None]
-# 本步开始回调：估算上行 token 与“是否估算值”标志
-OnStepStart = Callable[[int, bool], None]
-# 本步流式更新回调：已收到的下行 token 估算与“是否估算值”标志
-OnStepUpdate = Callable[[int, bool], None]
-# 本步用量回调：本次真实用量 + 本步耗时（秒），与 StepUsageRenderer.step_usage 一致
-OnStepUsage = Callable[[TokenUsage, float], None]
-
-
-def _ignore_text(text: str) -> None:
-    """默认的文本回调：什么都不做。"""
-
-
-def _ignore_reasoning(text: str) -> None:
-    """默认的思考过程回调：什么都不做。"""
-
-
-def _ignore_tool_call(call: ToolCall) -> None:
-    """默认的工具调用回调：什么都不做。"""
-
-
-def _ignore_tool_result(call: ToolCall, result: str) -> None:
-    """默认的工具结果回调：什么都不做。"""
-
-
-def _ignore_usage(turn_usage: TokenUsage, total_usage: TokenUsage) -> None:
-    """默认的用量回调：什么都不做。"""
-
-
-def _ignore_notice(message: str) -> None:
-    """默认的通知回调：什么都不做。"""
-
-
-def _ignore_status(phase: StatusPhase, detail: str) -> None:
-    """默认的状态回调：什么都不做。"""
-
-
-def _ignore_activity(activity: StatusActivity, detail: str) -> None:
-    """默认的活动回调：什么都不做。"""
-
-
-def _ignore_step_start(tokens_up: int, estimated: bool) -> None:
-    """默认的本步开始回调：什么都不做。"""
-
-
-def _ignore_step_update(tokens_down: int, estimated: bool) -> None:
-    """默认的本步流式更新回调：什么都不做。"""
-
-
-def _ignore_step_usage(usage: TokenUsage, elapsed: float) -> None:
-    """默认的本步用量回调：什么都不做。"""
-
-
-def _bind_activity(renderer: Any) -> OnActivity | None:
-    """取渲染器的 activity(activity, detail)；没有则返回 None。"""
-    method = getattr(renderer, "activity", None)
-    if not callable(method):
-        return None
-
-    def call(activity: StatusActivity, detail: str) -> None:
-        method(activity, detail)
-
-    return call
-
-
-def _bind_step_start(renderer: Any) -> OnStepStart | None:
-    """把渲染器的 step_start(tokens_up, *, estimated=...) 适配成位置参数回调。"""
-    method = getattr(renderer, "step_start", None)
-    if not callable(method):
-        return None
-
-    def call(tokens_up: int, estimated: bool) -> None:
-        method(tokens_up, estimated=estimated)
-
-    return call
-
-
-def _bind_step_update(renderer: Any) -> OnStepUpdate | None:
-    """把渲染器的 step_update(tokens_down, *, estimated=...) 适配成位置参数回调。"""
-    method = getattr(renderer, "step_update", None)
-    if not callable(method):
-        return None
-
-    def call(tokens_down: int, estimated: bool) -> None:
-        method(tokens_down, estimated=estimated)
-
-    return call
-
-
-def _bind_step_usage(renderer: Any) -> OnStepUsage | None:
-    """取渲染器的 step_usage(usage, elapsed)；签名与 StepUsageRenderer 一致。"""
-    method = getattr(renderer, "step_usage", None)
-    if not callable(method):
-        return None
-
-    def call(usage: TokenUsage, elapsed: float) -> None:
-        method(usage, elapsed)
-
-    return call
-
-
-# 子代理完成事件里保存的最终回答摘要最多多少字符（只用于审计，不进入父上下文）
-MAX_SUBAGENT_SUMMARY_CHARS = 200
-
-
-class ModelPool:
-    """委派树内按 (模型名, 思考强度) 复用 LLM 客户端；默认组合直接复用根会话客户端。
-
-    只有通过工厂创建的额外客户端归池管理，`aclose()` 时统一关闭；
-    根会话自己的客户端仍由创建者（CLI 回合函数）关闭。
-    """
-
-    def __init__(
-        self,
-        factory: Callable[[str], LLM] | None = None,
-        *,
-        default_model: str | None,
-        default_llm: LLM,
-        default_effort: str | None = None,
-        effort_factory: Callable[[str, str | None], LLM] | None = None,
-    ) -> None:
-        self._factory = factory
-        self._effort_factory = effort_factory
-        self._default_model = default_model
-        self._default_effort = default_effort
-        self._default_llm = default_llm
-        self._clients: dict[tuple[str, str | None], LLM] = {}
-
-    def update_default_effort(self, effort: str | None) -> None:
-        """主客户端即时切换思考强度后同步默认强度标签，避免池内命中旧档位。"""
-        self._default_effort = effort
-
-    def client_for(self, model: str | None, *, reasoning_effort: str | None = None) -> LLM:
-        """取某个 (模型, 思考强度) 的客户端：与根会话一致则复用主客户端，其余按需创建并缓存。"""
-        target_model = model if model is not None else self._default_model
-        if target_model is None or (
-            target_model == self._default_model and reasoning_effort == self._default_effort
-        ):
-            return self._default_llm
-        key = (target_model, reasoning_effort)
-        client = self._clients.get(key)
-        if client is None:
-            if self._effort_factory is not None:
-                client = self._effort_factory(target_model, reasoning_effort)
-            elif self._factory is not None:
-                if target_model == self._default_model:
-                    return self._default_llm
-                client = self._factory(target_model)
-            else:
-                raise RuntimeError("没有配置模型客户端工厂")
-            self._clients[key] = client
-        return client
-
-    async def aclose(self) -> None:
-        """关闭所有由工厂创建的额外模型客户端（不动主客户端）。"""
-        clients = list(self._clients.values())
-        self._clients.clear()
-        for client in clients:
-            await client.aclose()
 
 
 # 当前并发工具批内的审批等待时间区间（单调时钟秒）：用于按区间并集扣减真实阻塞墙钟
@@ -517,173 +376,6 @@ _STUCK_PREFIX = "错误：[repeat-stop] "
 
 
 
-def _project_note(
-    root: Path,
-    depth: int,
-    registry: ToolRegistry | None = None,
-    cleaning: InstructionCleaning | None = None,
-    *,
-    previous: str | None = None,
-) -> str | None:
-    """项目指令；顶层代理在项目缺 AGENTS.md 时追加“先写 AGENTS.md”的要求（子代理不管）。
-
-    远程工作区时两者都由远端宿主采集（读的是远端的 AGENTS.md，暂不清洗）。
-    cleaning 不为 None 时，超过阈值且已有清洗缓存的文件以清洗版注入。
-    """
-    remote = registry.remote if registry is not None else None
-    if remote is not None:
-        try:
-            notes = remote.context_notes(environment=False)
-        except Exception as exc:  # 远端暂时不可用：本轮不带项目指令，不让回合失败
-            _log.info("远端项目指令采集失败：%s", exc)
-            return None
-        note = notes.get("project_note")
-        bootstrap = notes.get("bootstrap_note") if depth == 0 else None
-    else:
-        note = project_instructions_note(root, replacements=cached_replacements(root, cleaning))
-        bootstrap = agents_md_bootstrap_note(root) if depth == 0 else None
-        # 删除最后一份本地指令时，不因仍有全局指令或处于 Git 仓库就要求重新建档。
-        if previous is not None and bootstrap and not previous.endswith(bootstrap):
-            bootstrap = None
-    if note and bootstrap:
-        return note + bootstrap
-    return note or bootstrap
-
-
-def _environment_for(registry: ToolRegistry, session: Session) -> str:
-    """环境信息：本地工作区现场采集；远程工作区取远端宿主采集的（会话内缓存）。"""
-    if registry.remote is not None:
-        try:
-            return registry.remote.environment_note()
-        except Exception as exc:
-            _log.info("远端环境信息采集失败：%s", exc)
-            return (
-                f"\n\n# Environment\n- Remote workspace via SSH: {registry.remote.target.display()}"
-            )
-    now = None
-    with contextlib.suppress(ValueError):
-        now = datetime.fromisoformat(session.created_at)
-    return environment_note(registry.root, now=now)
-
-
-_UNSET: Any = object()
-
-
-def _workspace_key(registry: ToolRegistry) -> str:
-    """区分工作区快照的键：远端用 target.display()，本机用工作区根路径。"""
-    return registry.remote.target.display() if registry.remote else str(registry.root)
-
-
-def _sandbox_backend_for(session: Session, registry: ToolRegistry) -> Any:
-    """仅在非 danger-full-access 模式下查询沙箱后端描述信息。"""
-    if (
-        registry.provider is not None
-        and session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
-    ):
-        return registry.provider.describe()
-    return None
-
-
-def _available_tools_for(session: Session, registry: ToolRegistry) -> set[str] | None:
-    """计算 # Available tools 段落的工具集合（主会话有 run_command 时返回 None）。"""
-    if session.depth or registry.get("run_command") is None:
-        return (
-            {t.name for t in discovery_registry(registry).list_tools()}
-            | {"todo_write", SLEEP_TOOL_NAME}
-            | ({SCHEDULE_TOOL_NAME} if session.depth == 0 else set())
-        )
-    return None
-
-
-def _session_environment(registry: ToolRegistry, session: Session, *, persist: bool) -> str:
-    """预览只读，正式回合首次采集后跨 Agent 和进程复用同一工作区的快照。"""
-    workspace = _workspace_key(registry)
-    snapshot = session.environment_snapshot
-    if snapshot is not None and snapshot[0] == workspace:
-        return snapshot[1]
-    note = _environment_for(registry, session)
-    if persist:
-        session.environment_snapshot = (workspace, note)
-        session.record_telemetry("session/environment", {"workspace": workspace, "note": note})
-    return note
-
-
-def _session_instructions(
-    registry: ToolRegistry,
-    session: Session,
-    cleaning: InstructionCleaning | None,
-    *,
-    persist: bool,
-) -> str | None:
-    """项目指令快照：用空串显式区分“已冻结为空（无文件）”与 None（未冻结）。"""
-    workspace = _workspace_key(registry)
-    snapshot = session.instructions_snapshot
-    if snapshot is not None and snapshot[0] == workspace:
-        return snapshot[1] or None
-    note = _project_note(registry.root, session.depth, registry, cleaning)
-    if persist:
-        frozen = note or ""
-        session.instructions_snapshot = (workspace, frozen)
-        session.notified_instructions_text = frozen
-        session.notified_instructions_hash = hashlib.sha256(frozen.encode()).hexdigest()
-        session.record_telemetry(
-            "session/instructions",
-            {"workspace": workspace, "note": frozen, "sha256": session.notified_instructions_hash},
-        )
-    return note
-
-
-def _session_persona(session: Session, *, persist: bool) -> str | None:
-    """人设快照（SOUL.md / USER.md）：用空串显式区分“已冻结为空”与 None（未冻结）。"""
-    snapshot = session.persona_snapshot
-    if snapshot is not None:
-        return snapshot or None
-    note = persona_prompt_note()
-    if persist:
-        frozen = note or ""
-        session.persona_snapshot = frozen
-        session.notified_persona_text = frozen
-        session.notified_persona_hash = hashlib.sha256(frozen.encode()).hexdigest()
-        session.record_telemetry(
-            "session/persona", {"note": frozen, "sha256": session.notified_persona_hash}
-        )
-    return note
-
-
-def _session_permission_prompt(
-    registry: ToolRegistry,
-    session: Session,
-    *,
-    shell: bool,
-    persist: bool,
-) -> str:
-    """# Permissions 正文快照：首轮冻结，后续权限切换改为末尾追加增量通知。"""
-    snapshot = session.permission_prompt_snapshot
-    if snapshot is not None:
-        return snapshot
-    note = permission_prompt_text(
-        session.permission,
-        _sandbox_backend_for(session, registry),
-        shell=shell,
-    )
-    if persist:
-        key = session.permission.notice_key()
-        session.permission_prompt_snapshot = note
-        session.notified_permission = key
-        # 原子写入冻结基线与已通报权限，避免两条事件之间崩溃产生伪权限变更通知
-        session.record_telemetry(
-            "session/permission_snapshot",
-            {
-                "sandbox": key[0],
-                "approval": key[1],
-                "note": note,
-                "strict": session.permission.strict_isolation,
-                "network": session.permission.network_mode,
-            },
-        )
-    return note
-
-
 def _extract_partial_branch_result(child: Session, handle: BranchHandle) -> str:
     """子代理超时或取消时，零 LLM 成本提取已读/已改文件与最后阶段性结论，防止成果归零。"""
     read_files: list[str] = []
@@ -730,66 +422,6 @@ def _extract_partial_branch_result(child: Session, handle: BranchHandle) -> str:
     return (
         f"[部分结果保留 · 分支 @{handle.snapshot.branch_id} 未完整收尾，已提取阶段产出]\n"
         + "\n".join(parts)
-    )
-
-
-def compose_system_prompt(
-    session: Session,
-    registry: ToolRegistry,
-    *,
-    extension_notes: Sequence[str] = (),
-    can_delegate: bool = False,
-    expert_note: str | None = None,
-    environment: str | None = _UNSET,
-    instructions: str | None = _UNSET,
-    persona: str | None = _UNSET,
-    permission_note: str | None = _UNSET,
-    instruction_cleaning: InstructionCleaning | None = None,
-) -> str:
-    """按会话当前状态拼出系统提示词。Agent 每轮用它，TUI / ``/prompt`` 预览也用它，保证一致。
-
-    各项快照参数未传（_UNSET）时优先复用会话冻结快照，未冻结或跨工作区时只读采集。
-    instruction_cleaning 只查清洗缓存，不调模型（生成由 Agent 在回合开始时完成）。
-    """
-    available_tools = _available_tools_for(session, registry)
-    shell = available_tools is None or "run_command" in available_tools
-    sandbox_backend = _sandbox_backend_for(session, registry)
-    goal = session.goal
-    goal_note = (
-        goal_prompt_note(goal, session.usage.total_tokens)
-        if goal is not None and goal.status is GoalStatus.ACTIVE
-        else None
-    )
-    subagent_note = TRUNK_NOTE + (expert_note or "") if can_delegate else None
-    project_note = (
-        _session_instructions(registry, session, instruction_cleaning, persist=False)
-        if instructions is _UNSET
-        else instructions
-    )
-    resolved_persona = _session_persona(session, persist=False) if persona is _UNSET else persona
-    resolved_environment = (
-        _session_environment(registry, session, persist=False)
-        if environment is _UNSET
-        else environment
-    )
-    resolved_permission = (
-        _session_permission_prompt(registry, session, shell=shell, persist=False)
-        if permission_note is _UNSET
-        else permission_note
-    )
-    return build_system_prompt(
-        session.permission,
-        agent_name=session.agent_name,
-        user_name=session.user_name,
-        sandbox_backend=sandbox_backend,
-        goal_note=goal_note,
-        subagent_note=subagent_note,
-        available_tools=available_tools,
-        extension_notes=extension_notes,
-        persona_note=resolved_persona,
-        project_note=project_note,
-        environment_note=resolved_environment,
-        permission_note=resolved_permission,
     )
 
 
@@ -1021,46 +653,46 @@ class Agent:
             self._model_pool = None
             self._owns_model_pool = False
 
-        on_status = cb.on_status if cb.on_status is not None else _ignore_status
-        self._on_text: OnText = cb.on_text if cb.on_text is not None else _ignore_text
+        on_status = cb.on_status if cb.on_status is not None else ignore_status
+        self._on_text: OnText = cb.on_text if cb.on_text is not None else ignore_text
         self._on_reasoning: OnReasoning = (
-            cb.on_reasoning if cb.on_reasoning is not None else _ignore_reasoning
+            cb.on_reasoning if cb.on_reasoning is not None else ignore_reasoning
         )
         self._on_tool_call: OnToolCall = (
-            cb.on_tool_call if cb.on_tool_call is not None else _ignore_tool_call
+            cb.on_tool_call if cb.on_tool_call is not None else ignore_tool_call
         )
         self._on_tool_result: OnToolResult = (
-            cb.on_tool_result if cb.on_tool_result is not None else _ignore_tool_result
+            cb.on_tool_result if cb.on_tool_result is not None else ignore_tool_result
         )
-        self._on_usage: OnUsage = cb.on_usage if cb.on_usage is not None else _ignore_usage
-        self._on_notice: OnNotice = cb.on_notice if cb.on_notice is not None else _ignore_notice
+        self._on_usage: OnUsage = cb.on_usage if cb.on_usage is not None else ignore_usage
+        self._on_notice: OnNotice = cb.on_notice if cb.on_notice is not None else ignore_notice
         self._on_status: OnStatus = on_status
         self._last_status: tuple[StatusPhase, str] | None = None
         self._last_activity: tuple[StatusActivity, str] | None = None
         # 未显式传活动/每步回调时，自动探测绑定在 on_status 上的渲染器宿主对象
         # （如 TerminalRenderer：实现 activity/step_start/step_update/step_usage）
         renderer_host = getattr(on_status, "__self__", None)
-        bound_activity = _bind_activity(renderer_host) if renderer_host is not None else None
-        bound_start = _bind_step_start(renderer_host) if renderer_host is not None else None
-        bound_update = _bind_step_update(renderer_host) if renderer_host is not None else None
-        bound_usage = _bind_step_usage(renderer_host) if renderer_host is not None else None
+        bound_activity = bind_activity(renderer_host) if renderer_host is not None else None
+        bound_start = bind_step_start(renderer_host) if renderer_host is not None else None
+        bound_update = bind_step_update(renderer_host) if renderer_host is not None else None
+        bound_usage = bind_step_usage(renderer_host) if renderer_host is not None else None
         self._on_activity: OnActivity = (
-            cb.on_activity if cb.on_activity is not None else (bound_activity or _ignore_activity)
+            cb.on_activity if cb.on_activity is not None else (bound_activity or ignore_activity)
         )
         self._on_step_start: OnStepStart = (
             cb.on_step_start
             if cb.on_step_start is not None
-            else (bound_start or _ignore_step_start)
+            else (bound_start or ignore_step_start)
         )
         self._on_step_update: OnStepUpdate = (
             cb.on_step_update
             if cb.on_step_update is not None
-            else (bound_update or _ignore_step_update)
+            else (bound_update or ignore_step_update)
         )
         self._on_step_usage: OnStepUsage = (
             cb.on_step_usage
             if cb.on_step_usage is not None
-            else (bound_usage or _ignore_step_usage)
+            else (bound_usage or ignore_step_usage)
         )
         self._on_schedules_changed = cb.on_schedules_changed
         self._visible_registry = registry
@@ -1582,7 +1214,7 @@ class Agent:
         mcp_notes: Mapping[str, str],
         max_turns: int,
         on_status: OnStatus,
-        on_text: OnText = _ignore_text,
+        on_text: OnText = ignore_text,
         notice_label: str | None = None,
         branch_role_kind: RoleKind = "branch",
         context_soft_limit: int | None = None,
@@ -2930,8 +2562,8 @@ class Agent:
         include_tail: bool = True,
     ) -> str:
         """冻结或复用会话级系统提示词快照，拼装本轮系统提示词。"""
-        workspace = _workspace_key(self._registry)
-        environment = _session_environment(self._registry, session, persist=True)
+        workspace = workspace_key(self._registry)
+        environment = session_environment(self._registry, session, persist=True)
         monitor = session.depth == 0 and session.remote is None and self._registry.remote is None
         if session.instructions_snapshot is None or session.instructions_snapshot[0] != workspace:
             # 先取指纹，清洗期间若文件又有变化，下一次检查仍能发现。
@@ -2939,15 +2571,15 @@ class Agent:
                 stat_instruction_files(self._registry.root) if monitor else None
             )
             await self._prepare_instructions(session)
-        instructions = _session_instructions(
+        instructions = session_instructions(
             self._registry, session, self._instruction_cleaning, persist=True
         )
         if session.persona_snapshot is None and monitor:
             session.persona_fp = stat_persona_files()
-        persona = _session_persona(session, persist=True)
-        available_tools = _available_tools_for(session, self._registry)
+        persona = session_persona(session, persist=True)
+        available_tools = available_tools_for(session, self._registry)
         shell = available_tools is None or "run_command" in available_tools
-        permission_note = _session_permission_prompt(
+        permission_note = session_permission_prompt(
             self._registry, session, shell=shell, persist=True
         )
         prompt = compose_system_prompt(
@@ -2997,7 +2629,7 @@ class Agent:
             or session.remote is not None
             or self._registry.remote is not None
             or session.instructions_snapshot is None
-            or session.instructions_snapshot[0] != _workspace_key(self._registry)
+            or session.instructions_snapshot[0] != workspace_key(self._registry)
         ):
             return
         fingerprint = stat_instruction_files(self._registry.root)
@@ -3009,7 +2641,7 @@ class Agent:
         if previous is None:
             previous = session.instructions_snapshot[1]
         latest = (
-            _project_note(
+            project_note(
                 self._registry.root,
                 session.depth,
                 self._registry,
@@ -3118,11 +2750,11 @@ class Agent:
         key = current.notice_key()
         if session.notified_permission is None or session.notified_permission == key:
             return
-        available_tools = _available_tools_for(session, self._registry)
+        available_tools = available_tools_for(session, self._registry)
         shell = available_tools is None or "run_command" in available_tools
         detail = permission_prompt_text(
             current,
-            _sandbox_backend_for(session, self._registry),
+            sandbox_backend_for(session, self._registry),
             shell=shell,
         )
         text = (
