@@ -73,6 +73,10 @@ class SessionArchiveRequest(SessionOpRequest):
     archived: bool = True
 
 
+class SessionDeleteRequest(SessionOpRequest):
+    confirmed: StrictBool
+
+
 class SessionPinRequest(SessionOpRequest):
     pinned: bool = True
 
@@ -884,6 +888,7 @@ class TaskStatusEvent(EventBase):
 class ClosedEvent(EventBase):
     type: Literal["closed"] = "closed"
     text: str
+    deleted: bool = False
 
 
 class ProgressEvent(EventBase):

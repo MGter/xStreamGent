@@ -428,19 +428,22 @@ U1 可独立先上线供手动下载；U2 可先通过 CLI 在全部写者进程
 - 不继承 ALL_PROXY/NO_PROXY、UV/PIP 自定义索引、代理认证与模型/API key、TLS 证书路径覆盖或用户 PATH。有效回环代理存在时固定启用 uv 的操作系统原生信任库（UV_SYSTEM_CERTS/旧版 UV_NATIVE_TLS），不接受任意证书文件或关闭 TLS 验证；无有效代理时维持原 TLS 默认。代理不可用时原事务失败路径照常回滚/保留旧版本，无自动联网升权、无哈希校验降级。
 - 定向测试使用真实 uv 子进程连接合成回环 CONNECT 代理（不转发外网），证实代理地址到达 UV 且无 Proxy-Authorization；安全输入矩阵、环境白名单与既有更新事务继续回归。另将修复后的监督器用于独立合成旧安装，第一次启用回环代理但未采用系统 CA 时实际报告 UnknownIssuer；启用固定系统 CA 后，空更新缓存通过实际本机代理下载官方锁定的 53 个依赖、验证 v0.28.2 公共签名包、进行 v0.27.1→v0.28.2→v0.27.1 的真实 Web 升级/回滚，原登录与合成配置/会话保留。此为修订后的监督器实测，不代表 v0.28.3 正式 Release 已发布。
 
-**已经安装 v0.27.1 / v0.28.2 的用户必须注意：** 固定 bootstrap 不在轮子版本环境中，Web 应用更新不会自动替换它。这次不引入自动 bootstrap 自更新，也不替换 trusted_keys.json、launcher 或 updater.py。正式 v0.28.3 发布后，旧安装可以先在可信网络完成已锁定依赖缓存预热，或按下面的一次性维护步骤刷新单个 supervisor.py。不要将未验签的 GitHub 源码直接覆盖生产启动器。
+**已经安装 v0.27.1 / v0.28.2 的用户必须注意：** 固定 bootstrap 不在轮子版本环境中，Web 应用更新不会自动替换它。这次不引入自动 bootstrap 自更新，也不替换 trusted_keys.json、launcher 或 updater.py。包含修复的正式 v0.28.3 或 v0.29.0 发布后（以实际签名 Release 为准），旧安装可以先在可信网络完成已锁定依赖缓存预热，或按下面的一次性维护步骤刷新单个 supervisor.py。不要将未验签的 GitHub 源码直接覆盖生产启动器。
 
-手动维护安全步骤（仅在 v0.28.3 正式签名资产可下载后）：
+手动维护安全步骤（仅在 v0.28.3 或 v0.29.0 正式签名资产可下载后）：
 
 1. 等当前任务/终端结束、没有活跃升级，停止所有受管 xsgent 进程（使用 systemd 时 `systemctl --user stop xsgent-web`）。非 systemd 正常关闭正在运行的 Web/CLI/TUI。以下为当前用户自己的安装，不使用 sudo。
-2. 下载正式 Release 的三个文件（release-manifest.json、release-manifest.json.sig、xsgent-0.28.3.tar.gz）到私有临时目录，不执行包内脚本；以**已安装的受信任 updater.py**验签，使用已安装 trusted_keys.json；显式检查仓库 ID、版本/tag、发布序号、包大小/SHA-256，然后安全解包。以下示例假定文件已经下载到当前目录，且是默认 managed 根目录；若自定义安装，设置真实 XSGENT_MANAGED_ROOT。
+2. 下载同一正式 Release 的三个文件（release-manifest.json、release-manifest.json.sig、xsgent-<版本>.tar.gz）到私有临时目录，不执行包内脚本；以**已安装的受信任 updater.py**验签，使用已安装 trusted_keys.json；显式检查仓库 ID、版本/tag、发布序号、包大小/SHA-256，然后安全解包。以下示例假定文件已经下载到当前目录，且是默认 managed 根目录；若自定义安装，设置真实 XSGENT_MANAGED_ROOT。
 
 ```bash
 ROOT="${XSGENT_MANAGED_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/xsgent}"
-"$ROOT/current/.venv/bin/python" -I - "$ROOT" "$PWD" <<'PY'
+FIXED_VERSION=0.29.0 # 仅在该版本正式签名发布后使用；若先发布 0.28.3 则填 0.28.3
+"$ROOT/current/.venv/bin/python" -I - "$ROOT" "$PWD" "$FIXED_VERSION" <<'PY'
 import fcntl, json, os, pathlib, sys, tempfile
 from contextlib import ExitStack
-root, folder = map(pathlib.Path, sys.argv[1:])
+root, folder = map(pathlib.Path, sys.argv[1:3])
+version = sys.argv[3]
+assert version in {"0.28.3", "0.29.0"}
 assert root.is_absolute() and root.stat().st_uid == os.getuid()
 sys.path.insert(0, str(root / "bootstrap"))
 import updater
@@ -448,16 +451,16 @@ manifest = json.loads((folder / "release-manifest.json").read_text())
 sig = json.loads((folder / "release-manifest.json.sig").read_text())
 keys = json.loads((root / "bootstrap/trusted_keys.json").read_text())
 assert keys["repository_id"] == manifest["repository_id"] == 1511464444
-assert manifest["version"] == "0.28.3" and manifest["tag"] == "v0.28.3"
+assert manifest["version"] == version and manifest["tag"] == f"v{version}"
 receipt = updater.read_json_file(root / "current/install-receipt.json") or {}
 assert receipt.get("install_mode") == "managed"
-assert tuple(map(int, receipt["version"].split("."))) <= (0, 28, 3)
+assert tuple(map(int, receipt["version"].split("."))) <= tuple(map(int, version.split(".")))
 high = updater.read_json_file(root / "update/high-water.json") or {}
 updater.verify_manifest_offline(manifest, sig, keys,
     expected_repository="MGter/xStreamGent", expected_channel="stable",
     min_release_sequence=max(int(high.get("sequence", 0)), int(receipt.get("release_sequence", 0))))
 asset, = [a for a in manifest["assets"] if a["kind"] == "linux-bundle" and a["supported"]]
-assert asset["name"] == "xsgent-0.28.3.tar.gz"
+assert asset["name"] == f"xsgent-{version}.tar.gz"
 bundle = folder / asset["name"]
 assert bundle.stat().st_size == asset["size_bytes"]
 assert updater.sha256_file(bundle) == asset["sha256"]

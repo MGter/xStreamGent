@@ -359,14 +359,23 @@ def save_web_panel(session_id: str, state: dict[str, Any]) -> dict[str, dict[str
     if len(panels) > WEB_PANELS_LIMIT:
         ordered = sorted(
             panels.items(),
-            key=lambda item: float(item[1].get("updatedAt", 0.0))
-            if isinstance(item[1].get("updatedAt"), int | float)
-            else 0.0,
+            key=lambda item: (
+                float(item[1].get("updatedAt", 0.0))
+                if isinstance(item[1].get("updatedAt"), int | float)
+                else 0.0
+            ),
             reverse=True,
         )
         panels = dict(ordered[:WEB_PANELS_LIMIT])
     _write(_web_panels_path(), panels)
     return panels
+
+
+def delete_web_panel(session_id: str) -> None:
+    panels = load_web_panels()
+    if session_id in panels:
+        panels.pop(session_id)
+        _write(_web_panels_path(), panels)
 
 
 def last_session(store: SessionStore, root: Path) -> Session | None:

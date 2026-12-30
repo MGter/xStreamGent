@@ -1513,3 +1513,47 @@ def test_web_e2e_privacy_settings_stats_and_audit_preview(
             browser.close()
     finally:
         server.stop()
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_web_e2e_delete_session_confirmation(
+    tmp_path: Path, isolated_home: Path, archived: bool
+) -> None:
+    del isolated_home
+    server = LiveWebE2EServer(tmp_path)
+    session = server.store.create(server.root)
+    session.set_title("确认删除样本")
+    session.set_archived(archived)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            _login_and_wait_hello(page, server.base_url, server.token)
+            if archived:
+                page.get_by_role("button", name="已归档").click()
+            row = page.locator(f'[data-session-id="{session.id}"]')
+            row.wait_for(state="visible")
+            row.hover()
+            row.get_by_role("button", name="更多操作").click()
+            page.get_by_text("删除会话", exact=True).click()
+            page.get_by_text("永久删除会话「确认删除样本」", exact=False).wait_for()
+            page.get_by_role("button", name="取消", exact=True).click()
+            assert server.store.exists(session.id)
+            assert not server.store.is_deleted(session.id)
+            row.hover()
+            row.get_by_role("button", name="更多操作").click()
+            page.get_by_text("删除会话", exact=True).click()
+            page.get_by_role("button", name="永久删除").click()
+            row.wait_for(state="hidden")
+            assert not server.store.exists(session.id)
+            page.reload(wait_until="networkidle")
+            archive_button = page.get_by_role("button", name="已归档")
+            if archived and "active" not in (archive_button.get_attribute("class") or ""):
+                archive_button.click()
+            row.wait_for(state="hidden")
+            context.close()
+            browser.close()
+    finally:
+        server.stop()

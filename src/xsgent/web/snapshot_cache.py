@@ -96,6 +96,8 @@ class WebSnapshotCache:
     ) -> dict[str, Any] | None:
         """若磁盘会话日志指纹与设置签名完全匹配，返回缓存的快照字典，否则返回 None。"""
         with self._lock:
+            if (self._sessions_dir / f"{session_id}.deleted").exists():
+                return None
             conn = self._ensure_conn_locked()
             if conn is None:
                 return None
@@ -155,6 +157,9 @@ class WebSnapshotCache:
             return
         now = time.time()
         with self._lock:
+            marker = self._sessions_dir / f"{session_id}.deleted"
+            if marker.exists():
+                return
             conn = self._ensure_conn_locked()
             if conn is None:
                 return
@@ -194,6 +199,9 @@ class WebSnapshotCache:
                         (count_row[0] - _MAX_ROWS,),
                     )
                 conn.commit()
+                if marker.exists():
+                    conn.execute("DELETE FROM snapshots WHERE session_id = ?", (session_id,))
+                    conn.commit()
             except sqlite3.Error:
                 pass
 

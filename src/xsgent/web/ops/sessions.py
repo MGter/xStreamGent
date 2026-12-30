@@ -57,6 +57,7 @@ from xsgent.web.protocol import (
     PanelsSaveRequest,
     SessionArchiveRequest,
     SessionCloseRequest,
+    SessionDeleteRequest,
     SessionFeedbackRequest,
     SessionForkRequest,
     SessionNewRequest,
@@ -200,6 +201,8 @@ async def handle_panels_save(hub: Any, client: Client, req: PanelsSaveRequest) -
         or not isinstance(layout.get("panes"), list)
     ):
         raise HubError("参数 layout 必须包含 root 与 panes 列表")
+    if hub.store.is_deleted(session_id):
+        raise HubError("会话已删除")
     await asyncio.to_thread(save_web_panel, session_id, {"open": open_val, "layout": layout})
     return {"ok": True}
 
@@ -217,6 +220,14 @@ async def handle_session_archive(hub: Any, client: Client, req: SessionArchiveRe
     if not session.archived:
         hub.remember_workspace(session.cwd, remote=session.remote, unhide=True)
     hub.synced(session)
+
+
+async def handle_session_delete(hub: Any, client: Client, req: SessionDeleteRequest) -> Any:
+    del client
+    if not req.confirmed:
+        raise HubError("必须确认永久删除会话")
+    hub.delete_session(req.session)
+    return {"ok": True}
 
 
 async def handle_session_close(hub: Any, client: Client, req: SessionCloseRequest) -> Any:
@@ -528,6 +539,7 @@ def register(router: OpRouter) -> None:
     router.register("hello", HelloRequest, None, handle_hello)
     router.register("panels.save", PanelsSaveRequest, OkResponse, handle_panels_save)
     router.register("session.archive", SessionArchiveRequest, None, handle_session_archive)
+    router.register("session.delete", SessionDeleteRequest, OkResponse, handle_session_delete)
     router.register("session.close", SessionCloseRequest, None, handle_session_close)
     router.register(
         "session.feedback", SessionFeedbackRequest, FeedbackResponse, handle_session_feedback

@@ -1980,3 +1980,35 @@ async def test_suggestions_discard_late_responses_after_toggle_switch_and_input(
         await asyncio.wait_for(newest_finished.wait(), 3)
         snapshot = await browser.call("session.open", session=session)
         assert snapshot["meta"]["suggestions"] == ["old response"]
+
+
+@pytest.mark.parametrize("archived", [False, True])
+async def test_delete_session_confirmed_rpc(site: Site, archived: bool) -> None:
+    session = site.hub.store.create(site.root)
+    session.set_title("待删除会话")
+    session.set_archived(archived)
+    async with site.browser() as browser, site.browser() as other:
+        await browser.call("session.open", session=session.id)
+        await other.call("session.open", session=session.id)
+        assert "error" in await browser.reply("session.delete", session=session.id)
+        assert "error" in await browser.reply("session.delete", session=session.id, confirmed=False)
+        assert "error" in await browser.reply(
+            "session.delete", session=session.id, confirmed="true"
+        )
+        with site.hub.store.acquire_lease(session):
+            assert "error" in await browser.reply(
+                "session.delete", session=session.id, confirmed=True
+            )
+        assert site.hub.store.exists(session.id)
+        queued = site.hub.inbox.enqueue(session.id, text="pending")
+        assert "error" in await browser.reply("session.delete", session=session.id, confirmed=True)
+        assert not site.hub.store.is_deleted(session.id)
+        site.hub.inbox.remove(session.id, queued.id)
+        assert await browser.call("session.delete", session=session.id, confirmed=True) == {
+            "ok": True
+        }
+        closed = await other.until(lambda e: e.get("type") == "closed" and e.get("deleted"))
+        assert closed["session"] == session.id
+        assert not site.hub.store.exists(session.id)
+        assert "error" in await other.reply("session.open", session=session.id)
+        assert session.id not in {row["id"] for row in await browser.call("sessions.list")}

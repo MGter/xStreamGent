@@ -264,6 +264,11 @@ export interface SessionCloseRequest {
   session?: string;
 }
 
+export interface SessionDeleteRequest {
+  session?: string;
+  confirmed: boolean;
+}
+
 export interface SessionFeedbackRequest {
   session?: string;
   item?: string;
@@ -781,6 +786,7 @@ export interface ClosedEvent {
   session?: string | null;
   rev?: number | null;
   text: string;
+  deleted?: boolean;
   [key: string]: unknown;
 }
 
@@ -875,6 +881,7 @@ export interface OpRequestMap {
   "server.restart": ServerRestartRequest;
   "session.archive": SessionArchiveRequest;
   "session.close": SessionCloseRequest;
+  "session.delete": SessionDeleteRequest;
   "session.feedback": SessionFeedbackRequest;
   "session.fork": SessionForkRequest;
   "session.new": SessionNewRequest;
@@ -956,6 +963,7 @@ export interface OpResponseMap {
   "server.restart": ServerRestartResponse;
   "session.archive": unknown;
   "session.close": unknown;
+  "session.delete": OkResponse;
   "session.feedback": FeedbackResponse;
   "session.fork": unknown;
   "session.new": unknown;

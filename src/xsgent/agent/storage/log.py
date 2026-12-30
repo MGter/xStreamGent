@@ -111,7 +111,11 @@ class SessionLog(Protocol):
 
     def delete(self, session_id: str) -> None: ...
 
-    def list_files(self) -> list[tuple[str, FileFingerprint]]: ...
+    def is_deleted(self, session_id: str) -> bool: ...
+
+    def delete_confirmed(self, session_id: str, expected: FileFingerprint | None) -> None: ...
+
+    def list_files(self, *, strict: bool = False) -> list[tuple[str, FileFingerprint]]: ...
 
     def list_ids(self) -> list[str]: ...
 
@@ -167,7 +171,16 @@ class LocalSessionLog:
     def _io_lock_path(self, session_id: str) -> Path:
         return self.directory / f"{session_id}.io.lock"
 
+    def _deleted_path(self, session_id: str) -> Path:
+        return self.directory / f"{session_id}.deleted"
+
+    def is_deleted(self, session_id: str) -> bool:
+        # A zero-content marker is permanent; even a dangling symlink fails closed.
+        return os.path.lexists(self._deleted_path(session_id))
+
     def _manifest(self, session_id: str) -> LogManifest | None:
+        if self.is_deleted(session_id):
+            return None
         return load_manifest(self.directory, session_id)
 
     def _manifest_stat(self, session_id: str) -> tuple[int, int, int]:
@@ -178,6 +191,8 @@ class LocalSessionLog:
         return (st.st_mtime_ns, st.st_size, st.st_ino)
 
     def exists(self, session_id: str) -> bool:
+        if self.is_deleted(session_id):
+            return False
         try:
             if self.active_path(session_id).is_file():
                 return True
@@ -186,6 +201,8 @@ class LocalSessionLog:
         return any(self._manifest_stat(session_id))
 
     def fingerprint(self, session_id: str) -> FileFingerprint | None:
+        if self.is_deleted(session_id):
+            return None
         path = self.active_path(session_id)
         manifest_fields = self._manifest_stat(session_id)
         try:
@@ -244,23 +261,50 @@ class LocalSessionLog:
 
     # ---- 目录枚举 -------------------------------------------------------------
 
-    def list_files(self) -> list[tuple[str, FileFingerprint]]:
+    def list_files(self, *, strict: bool = False) -> list[tuple[str, FileFingerprint]]:
         if not self.directory.is_dir():
             return []
         found: list[tuple[str, FileFingerprint]] = []
+        seen: set[str] = set()
         try:
             with os.scandir(self.directory) as it:
                 for dirent in it:
                     name = dirent.name
-                    if not name.endswith(".jsonl"):
+                    if name.endswith(".jsonl"):
+                        sid = name[:-6]
+                    elif strict and SESSION_ID_PATTERN.fullmatch(name):
+                        # A sealed log can survive without an active JSONL file.
+                        # Deletion must still account for its branch metadata.
+                        sid = name
+                        try:
+                            manifest_path(self.directory, sid).lstat()
+                        except (FileNotFoundError, NotADirectoryError):
+                            continue
+                    else:
                         continue
-                    sid = name[:-6]
-                    if not SESSION_ID_PATTERN.fullmatch(sid):
+                    if sid in seen or not SESSION_ID_PATTERN.fullmatch(sid):
                         continue
+                    seen.add(sid)
+                    if strict and self.is_deleted(sid):
+                        continue
+                    if strict and any(
+                        path.is_symlink() or path.is_junction()
+                        for path in (
+                            self.active_path(sid),
+                            self._archive_dir(sid).parent,
+                            self._archive_dir(sid),
+                            manifest_path(self.directory, sid),
+                        )
+                    ):
+                        raise StorageError("无法核查包含链接的会话日志")
                     fp = self.fingerprint(sid)
                     if fp is not None:
                         found.append((sid, fp))
+                    elif strict and not self.is_deleted(sid):
+                        raise StorageError("无法核查会话日志")
         except OSError:
+            if strict:
+                raise
             return []
         return found
 
@@ -276,7 +320,10 @@ class LocalSessionLog:
         data = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
         st_after: os.stat_result | None = None
         with hold_io_lock(self._io_lock_path(session_id), exclusive=False, blocking=True) as locked:
-            _ = locked  # 阻塞共享锁总会拿到（除非底层异常，那会直接抛出）
+            if not locked:
+                raise StorageError("无法获取会话日志写锁")
+            if self.is_deleted(session_id):
+                raise StorageError("会话已删除，禁止追加")
             path.parent.mkdir(parents=True, exist_ok=True)  # 目录不存在就创建
             fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
@@ -293,6 +340,8 @@ class LocalSessionLog:
         return AppendResult(fingerprint=fp, line_bytes=len(data))
 
     def delete(self, session_id: str) -> None:
+        if self.is_deleted(session_id):
+            return
         self.active_path(session_id).unlink(missing_ok=True)
         arch = self._archive_dir(session_id)
         if arch.is_dir():
@@ -300,9 +349,47 @@ class LocalSessionLog:
         with contextlib.suppress(OSError):
             self._io_lock_path(session_id).unlink(missing_ok=True)
 
+    def delete_confirmed(self, session_id: str, expected: FileFingerprint | None) -> None:
+        """Permanently delete one confirmed log while excluding concurrent append/seal.
+
+        The caller holds the cross-process session lease. Never remove the lock
+        inode, workspace or arbitrary per-session directories. A durable marker
+        blocks stale Session objects and new ID reuse across process restarts.
+        """
+        if not SESSION_ID_PATTERN.fullmatch(session_id):
+            raise StorageError("会话 ID 不合法")
+        with hold_io_lock(self._io_lock_path(session_id), exclusive=True, blocking=False) as locked:
+            if not locked:
+                raise StorageError("会话日志正在写入或封存，请稍后重试")
+            deleted = self.is_deleted(session_id)
+            if not deleted:
+                current = self.fingerprint(session_id)
+                if current is None or expected is None or not current.matches(expected):
+                    raise StorageError("会话内容已变化或不存在，请重新确认删除")
+            active = self.active_path(session_id)
+            archive = self._archive_dir(session_id)
+            # Reject redirected storage paths even though these are owned by the
+            # harness, so a malformed session cannot delete an unrelated tree.
+            for path in (active, archive.parent, archive):
+                if path.is_symlink() or path.is_junction():
+                    raise StorageError("会话存储路径包含链接，拒绝删除")
+            if active.exists() and not active.is_file():
+                raise StorageError("会话日志不是普通文件，拒绝删除")
+            if archive.exists() and not archive.is_dir():
+                raise StorageError("会话封存路径不是目录，拒绝删除")
+            if not deleted:
+                write_file_durable(self._deleted_path(session_id), b"")
+            # Marker first: even an interrupted cleanup cannot resurrect the log.
+            # On failure the marker remains and the identical ID may be retried.
+            active.unlink(missing_ok=True)
+            if archive.is_dir():
+                shutil.rmtree(archive)
+
     # ---- 逻辑流读取 -----------------------------------------------------------
 
     def logical_size(self, session_id: str) -> int:
+        if self.is_deleted(session_id):
+            return 0
         manifest = self._manifest(session_id)
         try:
             active_size = self.active_path(session_id).stat().st_size
@@ -375,7 +462,7 @@ class LocalSessionLog:
         return b"".join(chunks)
 
     def _read_logical_range(self, session_id: str, start: int, end: int) -> bytes:
-        if end <= start or start < 0:
+        if self.is_deleted(session_id) or end <= start or start < 0:
             return b""
         manifest = self._manifest(session_id)
         if manifest is None:
@@ -446,6 +533,8 @@ class LocalSessionLog:
 
     def iter_lines_from(self, session_id: str, offset: int) -> Iterator[bytes]:
         """从逻辑偏移起逐行产出完整行；offset 必须落在行边界（摘要 covered_bytes）。"""
+        if self.is_deleted(session_id):
+            return
         if offset < 0:
             offset = 0
         manifest = self._manifest(session_id)
@@ -527,6 +616,8 @@ class LocalSessionLog:
         ) as locked:
             if not locked:
                 return SealResult("busy")
+            if self.is_deleted(session_id):
+                return SealResult("empty")
             return self._seal_locked(session_id, effective, force=force, summaries=summaries)
 
     def _apply_summaries(
@@ -657,7 +748,9 @@ class LocalSessionLog:
 
     def decompress(self, session_id: str) -> int:
         """把整个会话日志回写为单一明文 ``<id>.jsonl`` 并删除封存段（回退旧版用）。"""
-        with hold_io_lock(self._io_lock_path(session_id), exclusive=True, blocking=True) as _locked:
+        with hold_io_lock(self._io_lock_path(session_id), exclusive=True, blocking=True) as locked:
+            if not locked or self.is_deleted(session_id):
+                raise StorageError("会话已删除或无法获取日志写锁")
             manifest = self._manifest(session_id)
             if manifest is None:
                 try:

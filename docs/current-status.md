@@ -1,6 +1,6 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[7c340ce](https://github.com/MGter/xStreamGent/commit/7c340cec878dc1e4ed25587e64a3bc56604fa997)（v0.28.2，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52708120045)，[正式签名发行](https://github.com/MGter/xStreamGent/releases/tag/v0.28.2)）。当前代码版本为 v0.28.3（受管依赖安装的本机代理修复，官方新版本 CI 与签名发行另行核验）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
+> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[e0b4f30](https://github.com/MGter/xStreamGent/commit/e0b4f3030e3506ea7bf323efd8a0726c0255cc71)（v0.28.3，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52713974996)）。当前代码版本为 v0.29.0（Web 会话确认删除，官方新版本 CI 与签名发行另行核验）；最近正式签名发行仍为 [v0.28.2](https://github.com/MGter/xStreamGent/releases/tag/v0.28.2)。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
 
 ## 最新验证基准
 
@@ -188,3 +188,8 @@ token 与 comic 迁移、41-D/E/F 导入导出删除、分发与安全事务仍�
 ### v0.28.3 受管安装代理修订
 
 - 启动监督器的依赖准备进程仅继承已验证的无凭据数值回环 HTTP(S) 代理 URL，保持环境白名单和哈希锁定；其他代理、索引、认证字段、TLS 证书路径覆盖仍不继承。有效本机代理使用系统信任库而非关闭 TLS 验证；修订监督器在空缓存实际从代理下载 53 个锁定依赖，公开包 Web 升级/回滚通过。非受管/模型工具的网络策略不改变。已有 managed 安装的固定 bootstrap 不随 wheel 自动升级；参见 [0046 维护说明](designs/0046-release-distribution-and-self-update-PLAN.md#15-v0283-受管安装代理修订)。
+
+### v0.29.0 Web 会话确认删除
+
+- 普通/已归档/置顶独立会话的更多操作可二次确认删除聊天日志及封存段；不删除工作区、附件副本、工具留底及已导出审计。运行、待审批/提问、已知后台任务、暂存/排队、活动租约、定时任务及关联分支场景拒绝。
+- SessionStore 复用跨进程租约和日志写锁，空 tombstone 防复活；部分物理清理失败明确报错，允许同 ID 重试；跨客户端刷新和关闭缓存。此为会话历史删除而不是全量数据擦除、不隐式级联；其他独立进程中的后台命令须遵循租约与已有进程保护，不能声称全局发现所有外部写者。

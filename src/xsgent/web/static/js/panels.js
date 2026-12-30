@@ -632,13 +632,27 @@ function sessionRow(row, { pinnedSection = false, pinnedIds = new Set(), draggab
     const done = await attempt(api.call("session.archive", { session: row.id, archived: !row.archived }).then(() => true));
     if (done) toast(row.archived ? "已恢复到会话列表" : "已归档；可在“已归档”里查看和恢复");
   };
+  const remove = async () => {
+    if (!await confirmBox(`永久删除会话「${title}」？聊天记录和封存记录将被删除，不可撤销。工作区文件、上传附件副本、工具留底和已导出的审计文件将保留。`, "永久删除")) return;
+    const done = await attempt(api.call("session.delete", { session: row.id, confirmed: true }).then(() => true));
+    if (done) {
+      toast("会话已删除");
+      refreshSessions();
+    }
+  };
+  const more = iconButton("more", "更多操作", () => openMenu(more, [
+    { icon: "edit", label: "重命名", onclick: rename },
+    { icon: "layout", label: "在旁边打开", onclick: () => hooks.openBeside(row.id) },
+    { icon: "copy", label: "复制会话 ID", hint: row.id, onclick: () => copyText(row.id) },
+    { icon: "trash", label: "删除会话", onclick: remove },
+  ]));
   const isPinned = pinnedIds.has(row.id);
   const actions = [];
   if (pinnedSection) {
     actions.push(iconButton("down", "取消置顶", (event) => {
       event.stopPropagation();
       toggleSessionPin(row.id, false);
-    }, "session-unpin"));
+    }, "session-unpin"), more);
   } else {
     if (!row.archived) {
       actions.push(iconButton(
@@ -654,11 +668,6 @@ function sessionRow(row, { pinnedSection = false, pinnedIds = new Set(), draggab
     const archiveButton = row.archived
       ? iconButton("unarchive", "恢复", archive)
       : iconButton("archive", "归档", archive);
-    const more = iconButton("more", "更多操作", () => openMenu(more, [
-      { icon: "edit", label: "重命名", onclick: rename },
-      { icon: "layout", label: "在旁边打开", onclick: () => hooks.openBeside(row.id) },
-      { icon: "copy", label: "复制会话 ID", hint: row.id, onclick: () => copyText(row.id) },
-    ]));
     actions.push(archiveButton, more);
   }
   const where = row.id === state.meta?.id ? ".current" : hooks.openSessions().has(row.id) ? ".open" : "";

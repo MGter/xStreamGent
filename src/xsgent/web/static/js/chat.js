@@ -58,8 +58,16 @@ function refsMapForRoot(rootKey) {
 }
 
 /** 悬停预取会话快照：预热服务端 View 并缓存到前端，点击时可直接 0ms 瞬切。 */
-export function prefetchSession(id) {
+const deletedSessions = new Set();
+
+export function markSessionDeleted(id) {
   if (!id) return;
+  deletedSessions.add(id);
+  prefetchCache.delete(id);
+}
+
+export function prefetchSession(id) {
+  if (!id || deletedSessions.has(id)) return;
   const cached = prefetchCache.get(id);
   const now = performance.now();
   if (cached && now - cached.at < PREFETCH_FRESH_MS) return;
@@ -69,7 +77,7 @@ export function prefetchSession(id) {
     : { session: id };
   const req = api.call("session.prefetch", args)
     .then((res) => {
-      if (!res) return;
+      if (!res || deletedSessions.has(id)) return;
       if (res.unchanged && cached) {
         touchMapLimit(prefetchCache, id, {
           snapshot: { ...cached.snapshot, ...res, items: cached.snapshot.items },
@@ -1673,6 +1681,10 @@ export class ChatPane {
 
   /** 打开会话；命中本地 DOM 缓存或悬停预取时 0ms 瞬切并后台校验版本号，未命中则常规加载。 */
   async open(id, fallback = "") {
+    if (deletedSessions.has(id)) {
+      toast("会话已删除", "warning");
+      return;
+    }
     this._closePermissionPopover?.();
     this._closeEffortPopover?.();
     this._closeContextPopover?.();

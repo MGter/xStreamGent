@@ -150,9 +150,7 @@ def _parse_attachments(
         if not isinstance(raw, dict):
             continue
         try:
-            attachments.append(
-                attachment_from_dict(raw, uploads_dir=target_uploads, root=root)
-            )
+            attachments.append(attachment_from_dict(raw, uploads_dir=target_uploads, root=root))
             continue
         except (ValueError, OSError) as exc:
             # 上传文件丢失：仅当不是上传文件（无 uploadName）时尝试用本地路径/内联文本还原
@@ -300,9 +298,7 @@ class InboxStore:
         now = time.time()
         if staged_old.is_file():
             try:
-                old = sqlite3.connect(
-                    f"{staged_old.as_uri()}?mode=ro", uri=True, timeout=1.0
-                )
+                old = sqlite3.connect(f"{staged_old.as_uri()}?mode=ro", uri=True, timeout=1.0)
                 try:
                     tables = {
                         str(row[0])
@@ -345,9 +341,7 @@ class InboxStore:
                             continue
                         if not isinstance(parsed, list):
                             continue
-                        created = (
-                            float(updated_at) if isinstance(updated_at, int | float) else now
-                        )
+                        created = float(updated_at) if isinstance(updated_at, int | float) else now
                         for seq, raw in enumerate(parsed, start=1):
                             if not isinstance(raw, dict):
                                 continue
@@ -638,9 +632,7 @@ class InboxStore:
                 rows = conn.execute(sql, params).fetchall()
             except sqlite3.Error:
                 return []
-        return [
-            self._row_to_item(row, uploads_dir=uploads_dir, root=root) for row in rows
-        ]
+        return [self._row_to_item(row, uploads_dir=uploads_dir, root=root) for row in rows]
 
     def save_staged(self, session_id: str, items: Sequence[Any]) -> None:
         """整表保存会话当前 staged 列表（不影响 queued / claimed 条目）。"""
@@ -896,6 +888,25 @@ class InboxStore:
             except sqlite3.Error:
                 self._rollback_locked(conn)
                 return 0
+
+    def blocks_session_deletion(self, session_id: str) -> bool:
+        """Fail closed if pending inbox state cannot be checked."""
+        with self._lock:
+            if any(key[0] == session_id for key in self._in_flight):
+                return True
+            conn = self._ensure_conn_locked()
+            if conn is None:
+                return self._persist
+            try:
+                return (
+                    conn.execute(
+                        "SELECT 1 FROM inbox_items WHERE session_id = ? LIMIT 1",
+                        (session_id,),
+                    ).fetchone()
+                    is not None
+                )
+            except sqlite3.Error:
+                return True
 
     def delete_session(self, session_id: str) -> None:
         """删除会话的全部收件箱条目与幂等缓存。"""

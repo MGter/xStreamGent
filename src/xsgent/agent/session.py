@@ -2990,7 +2990,7 @@ class SessionStore:
             stamped["w"] = token
         try:
             result = self._log.append(session_id, stamped)
-        except OSError as exc:
+        except (OSError, StorageError) as exc:
             raise SessionError(f"无法写入会话文件 {path}：{exc}") from exc
 
         # 若无其他进程在期间插写，原地推进内存索引条目，免去下次列会话重读文件
@@ -3058,7 +3058,51 @@ class SessionStore:
         已被别的进程持有时抛 SessionBusyError，消息里说明是谁、从什么时候开始。
         进程退出时操作系统自动释放锁，不会留下死锁。
         """
-        return SessionLease.acquire(self.lease_path(session.id), activity)
+        lease = SessionLease.acquire(self.lease_path(session.id), activity)
+        if self.is_deleted(session.id):
+            lease.release()
+            raise SessionError("会话已删除")
+        return lease
+
+    def is_deleted(self, session_id: str) -> bool:
+        self._check_session_id(session_id)
+        return self._log.is_deleted(session_id)
+
+    def delete_session(self, session_id: str) -> None:
+        """Delete a standalone session log without touching its workspace."""
+        self._check_session_id(session_id)
+        with SessionLease.acquire(self.lease_path(session_id), "删除会话"):
+            try:
+                expected = self._log.fingerprint(session_id)
+                if not self.is_deleted(session_id):
+                    session = self.load(session_id)
+                    if session.parent_id or session.subagents or session.root_id:
+                        raise SessionError("暂不支持删除关联分支的会话")
+                    for other_id, _ in self._log.list_files(strict=True):
+                        if other_id == session_id:
+                            continue
+                        lines = self._log.iter_lines(other_id)
+                        try:
+                            first = json.loads(next(lines))
+                        finally:
+                            lines.close()
+                        if not isinstance(first, dict) or first.get("type") != "meta":
+                            raise SessionError("无法核查其他会话的分支关系")
+                        if (
+                            first.get("parent_id") == session_id
+                            or first.get("root_id") == session_id
+                        ):
+                            raise SessionError("暂不支持删除关联分支的会话")
+                self._log.delete_confirmed(session_id, expected)
+            except (OSError, StorageError, StopIteration, ValueError) as exc:
+                if self.is_deleted(session_id):
+                    raise SessionError(
+                        "会话已禁止打开，但日志物理清理未完成；可使用相同 ID 重试"
+                    ) from exc
+                raise SessionError(f"无法删除会话：{exc}") from exc
+            finally:
+                if self.is_deleted(session_id):
+                    self.invalidate_cache(session_id)
 
     def create(
         self,
@@ -3080,15 +3124,20 @@ class SessionStore:
             self.directory.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise SessionError(f"无法创建会话目录 {self.directory}：{exc}") from exc
+        if parent_id is not None and self.is_deleted(parent_id):
+            raise SessionError("父会话已删除")
         if (
             session_id is not None
             and SESSION_ID_PATTERN.fullmatch(session_id)
             and not self._log.exists(session_id)
+            and not self._log.is_deleted(session_id)
         ):
             resolved_id = session_id
         else:
             resolved_id = _new_session_id()
-            while self._log.exists(resolved_id):  # 极小概率撞 id，重新生成
+            while self._log.exists(resolved_id) or self._log.is_deleted(
+                resolved_id
+            ):  # 极小概率撞 id，重新生成
                 resolved_id = _new_session_id()
         session_id = resolved_id
         # 本地时区的 ISO 时间，带时区偏移

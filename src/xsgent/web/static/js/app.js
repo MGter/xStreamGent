@@ -7,7 +7,7 @@ import { currentSkin, getSkins, initInitialSkin, isCurrentComicVariant, onCatalo
 import { createAuditPanel } from "./audit.js";
 import { openAvatarDialog, setAvatars, syncIdentityNames } from "./avatars.js";
 import { openPresetManagerDialog } from "./preset_manager.js";
-import { ChatPane, invalidatePrefetch, prefetchSession } from "./chat.js";
+import { ChatPane, invalidatePrefetch, markSessionDeleted, prefetchSession } from "./chat.js";
 import { downloadPath } from "./download.js";
 import { addApproval, addAsk, dropApprovals, dropAsks, helpDialog, openVersionDialog, pickRemote, promptText, remoteDialog, removeApproval, removeAsk, setApprovals, setAsks, setPromptDockResolver, settingsDialog, showProgress } from "./dialogs.js";
 import { hintsOpen, isEditable, showHints } from "./hints.js";
@@ -1032,6 +1032,18 @@ api.addEventListener("event", ({ detail }) => {
   if (typeof detail?.type === "string" && detail.type.startsWith("privacy/")) {
     receivePrivacyEvent(detail);
     return;
+  }
+  if (detail.type === "closed" && detail.deleted === true) {
+    markSessionDeleted(detail.session);
+    privacyBySession.delete(detail.session);
+    for (const chat of chats()) {
+      if (pendingOpens.get(chat) === detail.session && chat.session !== detail.session) {
+        chat.openSeq++;
+        chat.hooks.opening?.(chat, "");
+      }
+      chat.sessionCache.get(detail.session)?.el?.remove();
+      chat.sessionCache.delete(detail.session);
+    }
   }
   if (Object.hasOwn(global, detail.type)) return global[detail.type](detail);
   const session = detail.from ?? detail.session;

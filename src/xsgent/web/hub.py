@@ -53,9 +53,11 @@ from xsgent.app import providers as provider_service
 from xsgent.app import scheduler as sched
 from xsgent.app.inbox import InboxState, InboxStore, max_staged_seq
 from xsgent.app.preferences import (
+    delete_web_panel,
     load_hidden_workspaces,
     load_tui_settings,
     merge_known_workspaces,
+    set_session_pinned,
     set_workspace_hidden,
 )
 from xsgent.app.turns import (
@@ -573,8 +575,57 @@ class Hub:
             raise HubError("会话还没打开，请刷新页面")
         return view
 
+    def _forget_deleted(self, session_id: str) -> None:
+        self.views.pop(session_id, None)
+        self.read_cache.invalidate_prefix("audit:")
+        for client in self.clients:
+            client.sessions.discard(session_id)
+            client.send(
+                {"type": "closed", "session": session_id, "text": "会话已删除", "deleted": True}
+            )
+        self._changed()
+
+    def delete_session(self, session_id: str) -> None:
+        from xsgent.agent.background import JOBS
+
+        view = self.views.get(session_id)
+        if session_id in self._open_inflight or (
+            view is not None
+            and (
+                view.busy
+                or view.active_inbox_item
+                or view.interjections
+                or (view.suggest_task is not None and not view.suggest_task.done())
+            )
+        ):
+            raise HubError("会话正在运行、等待输入或装载中，请先处理后再删除")
+        if any(
+            job.session_id == session_id and job.returncode is None for job in JOBS.jobs.values()
+        ):
+            raise HubError("会话有运行中的后台任务")
+        if self._inbox.blocks_session_deletion(session_id):
+            raise HubError("会话存在待处理收件箱消息或无法核查收件箱，请先处理")
+        with sched.schedules_lock():
+            tasks, _, valid = sched.read_schedules_snapshot()
+            if not valid:
+                raise HubError("无法核查定时任务绑定，暂不删除")
+            if any(task.session_id == session_id for task in tasks):
+                raise HubError("会话绑定了定时任务，请先解除绑定")
+            try:
+                self.store.delete_session(session_id)
+            finally:
+                if self.store.is_deleted(session_id):
+                    self._forget_deleted(session_id)
+        self._inbox.delete_session(session_id)
+        self._snapshot_cache.delete(session_id)
+        pinned, _ = set_session_pinned(session_id, False)
+        self.broadcast({"type": "pinnedSessions", "pinned": pinned})
+        delete_web_panel(session_id)
+
     async def get_view(self, session_id: str) -> View | None:
         """获取已打开会话的 View；若正处于冷快照异步装配阶段则等待装配完成。"""
+        if session_id and self.store.is_deleted(session_id):
+            return None
         view = self.views.get(session_id)
         if view is not None:
             return view
@@ -592,10 +643,14 @@ class Hub:
         return view
 
     def _loaded(self, session_id: str) -> Session:
+        if self.store.is_deleted(session_id):
+            raise HubError("会话已删除")
         view = self.views.get(session_id)
         return view.session if view is not None else self.store.load(session_id)
 
     async def _open(self, session_id: str, *, cache_snapshot: bool = True) -> View:
+        if self.store.is_deleted(session_id):
+            raise HubError("会话已删除")
         view = self.views.get(session_id)
         if view is not None:
             if not view.busy and view.file_size() > view.session.synced_offset:
@@ -629,6 +684,8 @@ class Hub:
                 return loaded, WebRenderer.build_replay_items(loaded), recovered
 
             session, prebuilt, recovered = await asyncio.to_thread(_load_bundle)
+            if self.store.is_deleted(session_id):
+                raise HubError("会话已删除")
             problem = workspace_problem(session)
             if problem is not None:
                 extra = {}
@@ -1067,6 +1124,8 @@ class Hub:
         ``args["leave"]`` 是发起操作的面板原来看的会话：页面上没有别的面板再看它时才会带上，
         这里停止推送，空白会话顺手删掉。普通切会话不改列表内容，不再广播 sessions 触发全量重扫。
         """
+        if self.store.is_deleted(view.session.id):
+            raise HubError("会话已删除")
         client.sessions.add(view.session.id)
         discarded = False
         leave = (args or {}).get("leave")
@@ -1208,6 +1267,8 @@ class Hub:
         *,
         request_id: str = "",
     ) -> dict[str, Any]:
+        if self.store.is_deleted(view.session.id):
+            raise HubError("会话已删除")
         self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
         command, _, argument = text.partition(" ")
         argument = argument.strip()
@@ -2300,6 +2361,9 @@ class Hub:
         while True:
             await asyncio.sleep(_EXTERNAL_POLL_SECONDS)
             for view in list(self.views.values()):
+                if self.store.is_deleted(view.session.id):
+                    self._forget_deleted(view.session.id)
+                    continue
                 if view.busy:
                     continue  # 本进程正在写：回合开始时已同步过，结束后再看
                 if view.file_size() <= view.session.synced_offset:
