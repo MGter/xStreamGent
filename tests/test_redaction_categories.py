@@ -204,3 +204,26 @@ def test_category_projection_aggregates_legacy_without_raw_labels() -> None:
     assert project_redaction_counts(counts) == expected
     event = safe_privacy_event({"type": "privacy/request_sent", "counts": counts})
     assert event is not None and event["counts"] == expected
+
+
+def test_generic_physical_address_label_redacts_without_technical_false_positives() -> None:
+    policy = RedactionPolicySnapshot(profile="strict", mask_ips=False, mask_macs=False)
+    for sample in (
+        "address: 123 Example Lane, Apt 4B",
+        "addr=456 Oak Street, Suite 200",
+        "地址：北京市朝阳区建国路 1 号",
+    ):
+        res = redact(sample, policy_snapshot=policy, scope=RedactionScope())
+        assert "address" in res.counts, sample
+        assert "<REDACTED:address>" in res.text, sample
+    for benign in (
+        "IP address: 10.12.13.14",
+        "MAC address: aa:bb:cc:dd:ee:ff",
+        "memory address: 0x7fff1234abcd",
+        "address: localhost:8080",
+        "bind address: 0.0.0.0:3000",
+        "email address: user@example.invalid",
+    ):
+        res = redact(benign, policy_snapshot=policy, scope=RedactionScope())
+        assert "address" not in res.counts, benign
+        assert "<REDACTED:address>" not in res.text, benign

@@ -212,6 +212,27 @@ _RE_LABELED_ADDRESS = re.compile(
     r"(?i)(?P<head>(?:\b(?:mailing\s+address|home\s+address|street\s+address|residential\s+address)|收货地址|联系地址|家庭住址|住址|籍贯|出生地)\s*[:=：]\s*[\"']?)"
     r"(?P<value>(?!<REDACTED:)[^\r\n\"';；，。]{4,160})"
 )
+_RE_GENERIC_LABELED_ADDRESS = re.compile(
+    r"(?i)(?P<head>(?:(?<![A-Za-z0-9_])\b(?:address|addr)|(?<![\w])地址)\s*[:=：]\s*[\"']?)"
+    r"(?P<value>(?!<REDACTED:)[^\r\n\"';；，。]{4,160})"
+)
+_RE_NON_PHYSICAL_ADDRESS_PREFIX = re.compile(
+    r"(?i)(?:\b(?:ip|ipv4|ipv6|mac|memory|mem|email|e-mail|base|return|ret|bind|listen|"
+    r"host|server|wallet|contract|url|web|network|net|hardware|hw|broadcast|gateway|"
+    r"loopback|remote|local|source|src|dest|destination|peer|socket|endpoint|dns|virtual|"
+    r"logical|bus|port|register|stack|heap|frame|callback|target|link|node|"
+    r"device|relay|proxy|redirect|origin|canonical|public|private|home|mailing|street|"
+    r"residential)\s+|(?:IP|MAC|内存|邮箱|邮件|监听|绑定|钱包|合约|网络|网关|远程|本地|源|目标|设备)\s*)$"
+)
+_RE_PHYSICAL_ADDRESS_VALUE = re.compile(
+    r"(?i)(?:"
+    r"\b\d{1,6}\s+[A-Za-z0-9.'-]+(?:\s+[A-Za-z0-9.'-]+){0,4}\s+"
+    r"(?:st|street|ave|avenue|rd|road|ln|lane|blvd|boulevard|dr|drive|ct|court|pl|place|"
+    r"way|pkwy|parkway|cir|circle|ter|terrace|sq|square|hwy|highway|trl|trail|loop|aly|alley)\b"
+    r"|\b(?:apt|apartment|suite|ste|unit|floor|fl|room|rm|po\s+box|p\.o\.\s+box)\s*#?\s*[A-Za-z0-9-]+"
+    r"|[一-龥]{2,}(?:省|市|区|县|镇|乡|路|街|道|巷|弄|号|室|栋|幢|楼|单元)"
+    r")"
+)
 _RE_LABELED_ID_CARD = re.compile(
     r"(?i)(?P<head>(?:\b(?:id[_\s-]?card|national[_\s-]?id|ssn|social[_\s-]?security)|身份证号|身份证|证件号)\s*[:=：]\s*[\"']?)"
     r"(?P<value>(?!<REDACTED:)[A-Za-z0-9-]{6,22})"
@@ -1052,6 +1073,28 @@ def _collect_labeled_pii_spans(
                         replacement=repl,
                     )
                 )
+    _check_deadline(deadline)
+    for m in _RE_GENERIC_LABELED_ADDRESS.finditer(text):
+        prefix_ctx = text[max(0, m.start("head") - 24) : m.start("head")]
+        if _RE_NON_PHYSICAL_ADDRESS_PREFIX.search(prefix_ctx):
+            continue
+        val = m.group("value").strip()
+        if not val or not _RE_PHYSICAL_ADDRESS_VALUE.search(val):
+            continue
+        start = m.start("value")
+        end = start + len(m.group("value").rstrip())
+        if end > start:
+            spans.append(
+                Span(
+                    start=start,
+                    end=end,
+                    kind="address",
+                    priority=95,
+                    reversible=False,
+                    source="builtin",
+                    replacement="<REDACTED:address>",
+                )
+            )
     return spans
 
 
