@@ -92,6 +92,8 @@ def test_install_env_does_not_inherit_credentials_indexes_or_other_proxies(
         "UV_INDEX_URL",
         "PIP_INDEX_URL",
         "UV_NATIVE_TLS",
+        "UV_SYSTEM_CERTS",
+        "UV_INSECURE_HOST",
         "SSL_CERT_FILE",
         "PIP_CERT",
         "OPENAI_API_KEY",
@@ -115,8 +117,11 @@ def test_install_env_does_not_inherit_credentials_indexes_or_other_proxies(
         "LANG",
         "HTTPS_PROXY",
         "https_proxy",
+        "UV_SYSTEM_CERTS",
+        "UV_NATIVE_TLS",
     }
     assert env["UV_NO_CONFIG"] == "1" and env["UV_PYTHON_DOWNLOADS"] == "never"
+    assert env["UV_SYSTEM_CERTS"] == env["UV_NATIVE_TLS"] == "true"
     assert "fixture-private-value" not in str(env)
 
 
@@ -125,6 +130,15 @@ def test_explicit_invalid_lowercase_not_overridden(supervisor, monkeypatch, tmp_
     monkeypatch.setenv("https_proxy", "http://remote.invalid:8080")
     env = supervisor.clean_install_env(tmp_path, tmp_path)
     assert "HTTPS_PROXY" not in env and "https_proxy" not in env
+
+
+def test_without_local_proxy_keeps_original_install_tls_defaults(supervisor, monkeypatch, tmp_path):
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("UV_SYSTEM_CERTS", "true")
+    monkeypatch.setenv("UV_NATIVE_TLS", "true")
+    env = supervisor.clean_install_env(tmp_path, tmp_path)
+    assert "UV_SYSTEM_CERTS" not in env and "UV_NATIVE_TLS" not in env
 
 
 def test_actual_uv_child_uses_local_connect_proxy_without_credentials(

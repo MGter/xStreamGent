@@ -224,6 +224,11 @@ def clean_install_env(root: Path, scratch: Path) -> dict[str, str]:
         proxy = _local_install_proxy(os.environ.get(name.lower(), os.environ.get(name, "")))
         if proxy is not None:
             env[name] = env[name.lower()] = proxy
+    if "HTTP_PROXY" in env or "HTTPS_PROXY" in env:
+        # Local enterprise proxies can use a CA installed in the host system
+        # store. Explicitly use that trust store, never an inherited CA path
+        # or an insecure-TLS switch. The second name supports older uv.
+        env["UV_SYSTEM_CERTS"] = env["UV_NATIVE_TLS"] = "true"
     return env
 
 

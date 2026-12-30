@@ -187,4 +187,4 @@ token 与 comic 迁移、41-D/E/F 导入导出删除、分发与安全事务仍�
 
 ### v0.28.3 受管安装代理修订
 
-- 启动监督器的依赖准备进程仅继承已验证的无凭据数值回环 HTTP(S) 代理 URL，保持环境白名单和哈希锁定；其他代理、索引、认证字段、TLS 覆盖仍不继承。非受管/模型工具的网络策略不改变。已有 managed 安装的固定 bootstrap 不随 wheel 自动升级；参见 [0046 维护说明](designs/0046-release-distribution-and-self-update-PLAN.md#15-v0283-受管安装代理修订)。
+- 启动监督器的依赖准备进程仅继承已验证的无凭据数值回环 HTTP(S) 代理 URL，保持环境白名单和哈希锁定；其他代理、索引、认证字段、TLS 证书路径覆盖仍不继承。有效本机代理使用系统信任库而非关闭 TLS 验证；修订监督器在空缓存实际从代理下载 53 个锁定依赖，公开包 Web 升级/回滚通过。非受管/模型工具的网络策略不改变。已有 managed 安装的固定 bootstrap 不随 wheel 自动升级；参见 [0046 维护说明](designs/0046-release-distribution-and-self-update-PLAN.md#15-v0283-受管安装代理修订)。
