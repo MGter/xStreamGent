@@ -409,8 +409,15 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     const skippedCount = Number(state.preview?.skipped_count || 0);
     const previewTruncated = Boolean(state.preview?.truncated);
     const previewSummaryParts = [`共找到 ${matchedSessions.length} 个会话，已选 ${state.selectedSessionIds.length} 个`];
+    if (state.contentMode === "full_text") {
+      previewSummaryParts.push(`已选正文 ${state.textSessionIds.length}/${state.selectedSessionIds.length} 个`);
+    }
     if (previewTruncated) previewSummaryParts.push("仅显示最近部分，可缩小时间范围");
     if (skippedCount > 0) previewSummaryParts.push(`已跳过 ${skippedCount} 个暂不可读或超限会话`);
+    const canSelectAllText = state.contentMode === "full_text" &&
+      state.selectedSessionIds.length > 0 &&
+      state.textSessionIds.length < state.selectedSessionIds.length;
+    const canClearAllText = state.contentMode === "full_text" && state.textSessionIds.length > 0;
     const sessionHeader = h("div.audit-export-list-head", {},
       h("span.dim", {}, state.loading === "preview"
         ? "正在加载会话…"
@@ -422,6 +429,12 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
       h("div.audit-export-actions", {},
         button("全选当前结果", () => dispatch({ type: "SELECT_ALL_SESSIONS", selected: true }), !state.preview || !matchedSessions.length),
         button("取消全选", () => dispatch({ type: "SELECT_ALL_SESSIONS", selected: false }), !state.preview || !state.selectedSessionIds.length),
+        state.contentMode === "full_text"
+          ? button("全选已选正文", () => dispatch({ type: "SELECT_ALL_TEXT_SESSIONS", selected: true }), !canSelectAllText)
+          : null,
+        state.contentMode === "full_text"
+          ? button("取消正文勾选", () => dispatch({ type: "SELECT_ALL_TEXT_SESSIONS", selected: false }), !canClearAllText)
+          : null,
       ),
     );
     const listing = h("div.audit-export-list");
@@ -467,8 +480,15 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
         })
       ),
       h("div.audit-export-extras", {},
-        check("包含脱敏对话正文（须逐会话勾选，可识别信息仍可能残留）", state.contentMode === "full_text",
+        check("包含脱敏对话正文（须显式勾选会话正文，可识别信息仍可能残留）", state.contentMode === "full_text",
           (e) => setContentMode(e.target.checked)),
+        state.contentMode === "full_text"
+          ? h("div.audit-export-actions", {},
+              button(`全选已选会话正文（${state.selectedSessionIds.length}）`, () => dispatch({ type: "SELECT_ALL_TEXT_SESSIONS", selected: true }), !canSelectAllText, "audit-export-chip"),
+              button("清空正文勾选", () => dispatch({ type: "SELECT_ALL_TEXT_SESSIONS", selected: false }), !canClearAllText, "audit-export-chip"),
+              h("span.dim", {}, `已选正文 ${state.textSessionIds.length}/${state.selectedSessionIds.length}`),
+            )
+          : null,
         check("包含已知费用估算（可能暴露实际支出，默认不导出）", state.includeCost,
           (e) => dispatch({ type: "SET_INCLUDE_COST", value: e.target.checked })),
       ),
@@ -599,8 +619,12 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     const statusCls = (error || state.error) ? "audit-export-status error" : "audit-export-status";
     const statusBanner = statusText ? h(`p.${statusCls}`, { role: "status" }, statusText) : null;
 
+    const prevList = root.querySelector(".audit-export-list");
+    const prevScrollTop = prevList ? prevList.scrollTop : 0;
     const nodes = activeTab === "export" ? renderExportTab(locked) : renderRulesTab(locked);
     root.replaceChildren(...[tabs, statusBanner, ...nodes].filter(Boolean));
+    const nextList = root.querySelector(".audit-export-list");
+    if (nextList && prevScrollTop > 0) nextList.scrollTop = prevScrollTop;
   }
 
   render();

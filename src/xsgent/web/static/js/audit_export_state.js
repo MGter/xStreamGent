@@ -238,6 +238,17 @@ export function auditExportReducer(state, action) {
       };
     }
 
+    case 'SELECT_ALL_TEXT_SESSIONS': {
+      if (state.contentMode !== 'full_text') return state;
+      return {
+        ...state,
+        textSessionIds: action.selected ? [...state.selectedSessionIds] : [],
+        activeRequestId: state.activeRequestId + 1,
+        loading: state.loading === 'preview' ? 'preview' : false,
+        dryRun: null,
+      };
+    }
+
     case 'DRY_RUN_SUCCESS': {
       if (action.requestId !== undefined && action.requestId !== state.activeRequestId) {
         return state;

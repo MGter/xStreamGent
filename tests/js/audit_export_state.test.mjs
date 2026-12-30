@@ -146,3 +146,29 @@ test('toggling export options does not cancel an in-flight preview request', () 
   assert.equal(state.preview?.sessions?.length, 1);
   assert.equal(state.preview?.skipped_count, 1);
 });
+
+test('SELECT_ALL_TEXT_SESSIONS selects and clears text sessions only for selected sessions in full_text mode', () => {
+  let state = createInitialAuditExportState('UTC');
+  state = auditExportReducer(state, {
+    type: 'PREVIEW_SUCCESS',
+    requestId: 0,
+    preview: { sessions: [{ session_id: 's1' }, { session_id: 's2' }, { session_id: 's3' }] },
+  });
+  state = auditExportReducer(state, { type: 'TOGGLE_SESSION', sessionId: 's1' });
+  state = auditExportReducer(state, { type: 'TOGGLE_SESSION', sessionId: 's3' });
+
+  // No-op when not in full_text mode
+  state = auditExportReducer(state, { type: 'SELECT_ALL_TEXT_SESSIONS', selected: true });
+  assert.deepEqual(state.textSessionIds, []);
+
+  // Enabling full_text never auto-selects textSessionIds
+  state = auditExportReducer(state, { type: 'SET_CONTENT_MODE', mode: 'full_text' });
+  assert.deepEqual(state.textSessionIds, []);
+
+  // Explicit select-all applies only to currently selected sessions
+  state = auditExportReducer(state, { type: 'SELECT_ALL_TEXT_SESSIONS', selected: true });
+  assert.deepEqual(state.textSessionIds, ['s1', 's3']);
+
+  state = auditExportReducer(state, { type: 'SELECT_ALL_TEXT_SESSIONS', selected: false });
+  assert.deepEqual(state.textSessionIds, []);
+});
