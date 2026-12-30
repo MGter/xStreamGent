@@ -62,7 +62,11 @@ def test_web_static_0018_ui_cleanup_and_at_ref_markers() -> None:
     # 顶栏去掉搜索按钮，新增右上角 help 图标；左下角去掉设置与快捷键按钮，保留环境条
     assert "const searchBtn =" not in app_js
     assert 'iconButton("help", labelled("help", "快捷键与命令")' in app_js
-    assert 'h("div.side-footer", {},\n  footerEnvBtn)' in app_js
+    # 0046：保留环境按钮，版本检查是并列且可键盘访问的独立按钮。
+    assert 'h("div.side-footer-version-row", {}, footerEnvBtn, footerVersion)' in app_js
+    assert 'h("button.env-version", {' in app_js
+    assert 'onclick: openVersionDialog' in app_js
+    assert '}, footerEnvDot, footerEnvText);' in app_js
     assert "quoteToInput(path)" in app_js
     assert "openFolder: openFolderInRight" in app_js
 
