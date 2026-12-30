@@ -512,3 +512,8 @@ PY
 - 生产实际通过的正式 Release 仍是 v0.30.0；不自动发布预览，也不自动发布正式版本。
 
 旧版全新安装收据可能没有 commit 字段，因此精确前序绑定的 Preview 必须先完成正式 Stable 更新；v0.31.0 起干净打包在已验签包内记录源码 SHA，新装收据随之保存。
+
+
+## 17. CLI / Web 统一更新中心（U5，待实施）
+
+详见 [0046-U5 CLI / Web 统一更新实施 PLAN](0046-cli-web-unified-update-PLAN.md)。先解决固定启动器对非 Web 命令持有 writer.lock 导致更新客户端自锁的问题；复用现有 RPC、鉴权、三渠道、事务与 supervisor，禁止另建更新器，未实施前继续使用现有 Web 更新入口。

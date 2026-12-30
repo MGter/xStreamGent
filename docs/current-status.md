@@ -12,6 +12,10 @@ v0.31.1：联合审计案例 AC-027–045 的已登记待修断言转为普通�
 
 v0.28.2：Linux 3196 passed / 25 skipped、Windows 485 passed / 21 skipped、Chromium 22 passed、JS 96 passed，五项 CI 全绿；签名发行序号 2，实际公开 Web 升级 v0.27.1 → v0.28.2 → v0.27.1，合成会话、配置及登录保留。云环境直连 PyPI DNS 失败时安全中止，预热带哈希依赖缓存后成功。
 
+v0.32.1 / [9e8c3fe CI 52758826938](https://github.com/MGter/xStreamGent/actions/runs/52758826938) 已通过 GitHub Actions 五项（Linux pytest、Windows pytest、web-e2e、eval-smoke、lint-and-type）；未发布正式 Release。
+
+[0046-U5 CLI / Web 统一更新 PLAN](designs/0046-cli-web-unified-update-PLAN.md)（待实施）：同一 Web RPC、控制面与监督器；先消除 CLI 长等待持有 writer.lock 的自锁，补齐本机鉴权、跨重启观察与终态验收。当前不代表 CLI 交互式更新已交付。
+
 [0048—0051 PLAN](designs/0048-evidence-first-roadmap-PLAN.md) 为下一阶段执行索引，真实模型 E1 优先、记忆/网络/生态适配有准入条件；计划不是已交付功能。
 
 [9e495fd / GitHub Actions 52541278236](https://github.com/MGter/xStreamGent/actions/runs/52541278236) 五项全绿：Linux 3000 passed / 25 skipped（4 collection warnings），Windows 440 passed / 17 skipped，Linux 原生严格 bwrap 1 passed，真实 Chromium 18 passed；Ruff、Pyright（0 errors）、JS 单测、局部 checkJs、协议生成及 eval fake/dry-run 均通过。实际 wheel 安装态验证见 41-E/F 记录。**不代表真实模型评测或 Windows Desktop 实机安装已完成。**
