@@ -19,6 +19,10 @@ on:
         options:
           - stable
           - beta
+      rollback_safe_to:
+        description: "Verified compatible predecessor version (initial release: same version)"
+        required: true
+        type: string
       release_sequence:
         description: "Strictly increasing integer release sequence number"
         required: true
@@ -47,11 +51,13 @@ jobs:
       RELEASE_SHA: ${{ inputs.target_sha }}
       RELEASE_CHANNEL: ${{ inputs.channel }}
       RELEASE_SEQUENCE: ${{ inputs.release_sequence }}
+      ROLLBACK_SAFE_TO: ${{ inputs.rollback_safe_to }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify ref and commit SHA
         env:
@@ -61,6 +67,7 @@ jobs:
           [[ "$GITHUB_REPOSITORY" == "MGter/xStreamGent" && "$GITHUB_REPOSITORY_ID" == 1511464444 ]]
           [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$ROLLBACK_SAFE_TO" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$RELEASE_SEQUENCE" =~ ^[1-9][0-9]*$ ]]
           [[ "$RELEASE_CHANNEL" == stable ]] || { echo "Beta 尚未验收"; exit 1; }
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
@@ -113,27 +120,38 @@ jobs:
         run: |
           jq -e '.repository_id == 1511464444 and any(.keys[]; .status == "active")' packaging/bootstrap/trusted_keys.json
 
-      - name: Build and Ed25519-sign release manifest
+      - name: Prepare locked signing tool
+        run: uv sync --locked --no-dev
+
+      - name: Build release manifest
         env:
-          XSGENT_RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.XSGENT_RELEASE_ED25519_PRIVATE_KEY }}
           XSGENT_RELEASE_KEY_ID: ${{ vars.XSGENT_RELEASE_KEY_ID || 'xsgent-release-2026-v1' }}
         run: |
           set -euo pipefail
-          uv run --no-project --with cryptography python scripts/release_manifest.py build \
+          .venv/bin/python scripts/release_manifest.py build \
             --version "${RELEASE_VERSION}" \
             --tag "v${RELEASE_VERSION}" \
             --commit "${RELEASE_SHA}" \
             --key-id "${XSGENT_RELEASE_KEY_ID}" \
+            --rollback-safe-to "${ROLLBACK_SAFE_TO}" \
             --release-sequence "${RELEASE_SEQUENCE}" \
             --repository "${GITHUB_REPOSITORY}" \
             --repository-id "${GITHUB_REPOSITORY_ID}" \
             --channel "${RELEASE_CHANNEL}" \
-            --asset "linux-bundle:dist/xsgent-${RELEASE_VERSION}.tar.gz:false" \
+            --asset "linux-bundle:dist/xsgent-${RELEASE_VERSION}.tar.gz:true" \
             --output dist/release-manifest.json
-          uv run --no-project --with cryptography python scripts/release_manifest.py sign \
+      - name: Sign release manifest
+        env:
+          XSGENT_RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.XSGENT_RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          .venv/bin/python scripts/release_manifest.py sign \
             --manifest dist/release-manifest.json \
             --output dist/release-manifest.json.sig
-          uv run --no-project --with cryptography python scripts/release_manifest.py verify \
+      - name: Verify release signature
+        run: |
+          set -euo pipefail
+          .venv/bin/python scripts/release_manifest.py verify \
             --manifest dist/release-manifest.json \
             --signature dist/release-manifest.json.sig \
             --trusted-keys packaging/bootstrap/trusted_keys.json \

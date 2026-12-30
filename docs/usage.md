@@ -37,13 +37,30 @@ scripts/package.sh --install    # 打包并装到本机
 打包安装的是代码快照，会替换上面的 `--editable` 安装：之后改源码要重新打包才生效，想换回来再执行一次
 `uv tool install --force --editable .`。
 
-### 0046 在线更新基础（实验阶段）
+### Linux Web 一键更新（0046）
 
-Web 页脚版本号可打开更新状态，CLI 可执行 `xsgent install-info`、`xsgent update status`、`xsgent update check`。
-正式发布公钥尚未配置，未验证的远端清单不会被接受，安装和回滚入口暂禁用；继续通过上述手动打包安装更新。
-`./install.sh --managed [cpp,langs]` 仅用于 Linux 独立全新安装测试（不覆盖现有程序或自动迁移），
-需要受信本地安装包、实际依赖轮子和 Python 3.12。旧安装保持默认 `--legacy` 行为。
-完整发布流程和上线门禁见 [0046 PLAN](designs/0046-release-distribution-and-self-update-PLAN.md)。
+安装器提供兼容安装（`--legacy`）和受管安装（`--managed`）。只有**通过受管启动器启动的 Linux Web**、本机已安装受信正式签名公钥且发布清单明确兼容当前版本时，才开放一键升级。无正式 Release、没有公钥、非托管运行或不兼容发行版时，仍只支持查询/手工更新。
+
+首次受管安装：
+
+```bash
+scripts/package.sh --managed web,cpp,langs
+xsgent web --host 127.0.0.1 --no-open
+```
+
+已有 uv tool 安装：先等所有任务/命令和终端结束，退出其他 CLI/TUI/Web 实例；如果使用 systemd，先 `systemctl --user stop xsgent-web`。然后显式迁移：
+
+```bash
+scripts/package.sh --managed --migrate web,cpp,langs
+# 之前配置了 systemd 用户服务，且 ExecStart 指向 ~/.local/bin/xsgent：
+systemctl --user start xsgent-web
+```
+
+迁移保留旧环境、原入口的符号链接记录以及用户数据，不自动卸载原 uv tool。自定义 systemd ExecStart 指向旧 venv 时需一次性改为稳定 launcher；不自动编辑服务文件。不确定是否还有旧版写者时停止迁移。
+如需从可信内网/HTTPS 上的已认证远端浏览器发起升级，安装时额外显式传入 `--allow-remote-update`（默认仅本机回环可以更新；远端仍可查询）。不要把管理界面暴露在不可信网络。
+
+Web 底部或设置中的版本号 → 检查更新 → 安装更新。受管 launcher 的父进程独立于 Web 子进程，进行有签名的发布清单和包摘要校验，准备独立候选环境，等待任务/终端退出、其他受管 CLI 写者释放后切换，重新启动相同监听参数的 Web；新版本探活失败则恢复上一完整程序。旧版和新版必须声明数据向后兼容。更新过程中不切换模型、不向发布源上传会话或凭据，数据根维持原址。
+本阶段以真实本地双版本安装包、合成签名密钥和测试下载源进行端到端验证；生产签名注册、真实在线 Release 发布与首次客户环境验收须独立完成。已有 v0.26.x managed 骨架需一次性升级 bootstrap，不可覆盖旧目录。Windows/macOS 仍手动升级。
 
 ### Windows 桌面端（exe 安装包）
 

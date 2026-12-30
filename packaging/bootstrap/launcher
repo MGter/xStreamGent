@@ -14,4 +14,4 @@ if [[ ! -x "$target" ]]; then
     exit 127
 fi
 
-exec "$target" -I -m xsgent "$@"
+exec "$target" -I "$managed_root/bootstrap/supervisor.py" --root "$managed_root" -- "$@"

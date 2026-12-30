@@ -177,6 +177,10 @@ def create_app(
     tickets = PairingTicketVerifier(token)
     instance = os.environ.pop("XSGENT_DESKTOP_INSTANCE", None)
     terminals = TerminalPool()
+    from xsgent.web.update_control import UpdateAdmission, UpdateControl
+
+    update_control = UpdateControl(hub, terminals)
+    hub.update_control = update_control
     office_pdfs = OfficePdfCache()
     new_file_mode = 0o666 & ~_umask()
 
@@ -294,23 +298,23 @@ def create_app(
                 "installMode": info.install_mode,
                 "updateSupported": info.update_supported,
                 "writable": not maint.active,
-                "readOnlyHealth": False,
+                "readOnlyHealth": update_control.health,
                 "maintenance": maint.to_dict(),
             }
         )
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        del app
         install_asyncio_handler(asyncio.get_running_loop(), echo=False)
         from xsgent.app.audit.scoped_export import cleanup_orphan_audit_temp_dirs
 
         with contextlib.suppress(OSError):
             await asyncio.to_thread(cleanup_orphan_audit_temp_dirs)
-        hub.start()
+        update_control.start(app)
         try:
             yield
         finally:
+            await update_control.close()
             office_pdfs.close()
             await terminals.aclose()
             await hub.aclose()
@@ -329,7 +333,8 @@ def create_app(
             *ws_routes,
             Mount("/static", StaticFiles(directory=STATIC_DIR)),
         ],
-        middleware=[Middleware(_IPAccessControl, policy=policy), Middleware(_SecurityHeaders)],
+        middleware=[Middleware(_IPAccessControl, policy=policy), Middleware(_SecurityHeaders),
+                    Middleware(UpdateAdmission, control=update_control)],
         lifespan=lifespan,
     )
 

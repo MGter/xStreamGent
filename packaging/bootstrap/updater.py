@@ -221,6 +221,8 @@ def validate_download_url(url: str, *, allow_file_scheme: bool = False) -> urlli
     if parsed.scheme != "https":
         raise UpdaterError(f"下载 URL 必须使用 https：{url}", code="invalid_url", exit_code=21)
     host = (parsed.hostname or "").lower()
+    if parsed.username or parsed.password or parsed.port not in (None, 443):
+        raise UpdaterError("下载 URL 不允许凭据或自定义端口", code="invalid_url")
     if not host:
         raise UpdaterError("下载 URL 缺少主机名", code="invalid_url", exit_code=21)
     # 拒绝直接 IP 字面量与内网地址
@@ -239,14 +241,15 @@ def validate_download_url(url: str, *, allow_file_scheme: bool = False) -> urlli
     # 若可解析，校验全部解析结果均非回环/私网/链路本地地址
     try:
         infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
-    except OSError:
-        infos = []
+    except OSError as exc:
+        raise UpdaterError("发布主机 DNS 解析失败", code="network_error") from exc
     for _, _, _, _, sockaddr in infos:
         addr = str(sockaddr[0])
         with contextlib.suppress(ValueError):
             resolved = ipaddress.ip_address(addr)
             if (
-                resolved.is_private
+                not resolved.is_global
+                or resolved.is_private
                 or resolved.is_loopback
                 or resolved.is_link_local
                 or resolved.is_multicast
@@ -370,14 +373,9 @@ def safe_extract_bundle(
     top_dirs: set[str] = set()
 
     with tarfile.open(archive_path, "r:gz") as tf:
-        members = tf.getmembers()
-        if len(members) > max_members:
-            raise UpdaterError(
-                f"归档成员数超过上限 ({len(members)} > {max_members})",
-                code="unsafe_archive",
-                exit_code=21,
-            )
-        for member in members:
+        for idx, member in enumerate(tf, 1):
+            if idx > max_members:
+                raise UpdaterError("归档成员数超过上限", code="unsafe_archive", exit_code=21)
             raw_name = member.name
             if not raw_name or raw_name.startswith("/") or raw_name.startswith("\\"):
                 raise UpdaterError(
@@ -419,7 +417,7 @@ def safe_extract_bundle(
             if len(parts) > 1:
                 rel_inside = "/".join(parts[1:])
                 if not any(
-                    rel_inside == prefix or rel_inside.startswith(prefix)
+                    rel_inside == prefix.rstrip("/") or rel_inside.startswith(prefix)
                     for prefix in ALLOWED_BUNDLE_RELATIVE_PREFIXES
                 ):
                     raise UpdaterError(
@@ -799,7 +797,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd != "status":
             raise UpdaterError(
                 "在线切换、回滚与清理尚待完整下载验签和原生生命周期验收；请手动更新。",
-                code="unsupported", exit_code=20,
+                code="unsupported",
+                exit_code=20,
             )
         if args.cmd == "status":
             tx = load_transaction(root)

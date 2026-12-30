@@ -8,13 +8,13 @@ import hashlib
 import ipaddress
 import json
 import os
-import shutil
-import subprocess
+import re
 import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -38,12 +38,6 @@ EXIT_RECOVERY_REQUIRED = 24
 
 UPDATER_PROTOCOL_VERSION = 1
 LATEST_RELEASE_API = "https://api.github.com/repos/MGter/xStreamGent/releases/latest"
-DEFAULT_RELEASE_MANIFEST_URL = (
-    "https://github.com/MGter/xStreamGent/releases/latest/download/release-manifest.json"
-)
-DEFAULT_RELEASE_SIG_URL = (
-    "https://github.com/MGter/xStreamGent/releases/latest/download/release-manifest.json.sig"
-)
 
 
 class UpdateError(RuntimeError):
@@ -263,6 +257,71 @@ def _latest_release_metadata() -> dict[str, Any] | None:
     return data
 
 
+class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        from urllib.parse import urlparse
+
+        p = urlparse(newurl)
+        if (
+            p.scheme != "https"
+            or p.hostname
+            not in {
+                "github.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com",
+            }
+            or p.username
+            or p.password
+            or p.port not in (None, 443)
+        ):
+            raise UpdateError("拒绝非受信发布地址", code="verify_failed")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _signed_metadata(tag: str) -> tuple[dict, dict]:
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        raise UpdateError("非法正式 tag", code="verify_failed")
+    base = f"https://github.com/MGter/xStreamGent/releases/download/{tag}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ReleaseRedirect())
+    try:
+        with opener.open(f"{base}/release-manifest.json", timeout=10) as response:
+            manifest = _read_bounded_json(response)
+        with opener.open(f"{base}/release-manifest.json.sig", timeout=10) as response:
+            signature = _read_bounded_json(response)
+    except (OSError, ValueError) as exc:
+        raise UpdateError("发布签名清单下载失败", code="network_error") from exc
+    if (
+        not isinstance(manifest, dict)
+        or not isinstance(signature, dict)
+        or manifest.get("tag") != tag
+    ):
+        raise UpdateError("发布签名清单不匹配", code="verify_failed")
+    return manifest, signature
+
+
+def _serialize_mutation(method):
+    @wraps(method)
+    def serialized(self, *args, **kwargs):
+        # The production supervisor and the RPC share the same filesystem lock.
+        # Unmanaged/read-only status performs no filesystem mutation.
+        if self.verified_lifecycle or not self.install_info().update_supported:
+            return method(self, *args, **kwargs)
+        import fcntl
+
+        path = self.root / "update/lock"
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise UpdateError("已有升级正在执行", code="busy", exit_code=EXIT_BUSY) from exc
+            return method(self, *args, **kwargs)
+        finally:
+            os.close(fd)
+
+    return serialized
+
+
 def _read_bounded_json(resp: Any) -> Any:
     limit = 1024 * 1024
     body = resp.read(limit + 1)
@@ -289,25 +348,6 @@ def _default_tx() -> dict[str, Any]:
         "candidate": None,
         "last_error": None,
     }
-
-
-def _trigger_systemd_updater() -> dict[str, Any]:
-    """调用固定无参 oneshot systemd unit `xsgent-updater.service`。"""
-    if not shutil.which("systemctl"):
-        return {"triggered": False, "mode": "manual", "reason": "未检测到 systemctl"}
-    proc = subprocess.run(
-        ["systemctl", "--user", "start", "xsgent-updater.service"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return {
-            "triggered": False,
-            "mode": "manual",
-            "reason": (proc.stderr or proc.stdout or f"systemctl exit={proc.returncode}").strip(),
-        }
-    return {"triggered": True, "mode": "systemd", "reason": ""}
 
 
 @dataclass
@@ -367,19 +407,23 @@ class UpdateService:
             "updatedAt": str(tx.get("updated_at") or ""),
         }
 
+    @_serialize_mutation
     def check(
         self,
         *,
         manifest: dict[str, Any] | None = None,
         signature: dict[str, Any] | None = None,
         trusted_keys: dict[str, Any] | None = None,
-        manifest_url: str = DEFAULT_RELEASE_MANIFEST_URL,
-        signature_url: str = DEFAULT_RELEASE_SIG_URL,
         client_ip: str = "127.0.0.1",
     ) -> dict[str, Any]:
         """检查最新版本并离线验签，把候选版本快照持久化进 transaction.json。"""
         info = self.install_info()
-        if manifest is None and signature is None and not self.verified_lifecycle:
+        if (
+            manifest is None
+            and signature is None
+            and not self.verified_lifecycle
+            and not info.update_supported
+        ):
             data = _latest_release_metadata()
             result = self.status(client_ip=client_ip)
             result["releaseFound"] = data is not None
@@ -406,15 +450,18 @@ class UpdateService:
             # informational metadata only; never create an install candidate receipt.
             return result
         if manifest is None or signature is None:
-            try:
-                with urllib.request.urlopen(manifest_url, timeout=10) as resp:
-                    manifest = _read_bounded_json(resp)
-                with urllib.request.urlopen(signature_url, timeout=10) as resp:
-                    signature = _read_bounded_json(resp)
-            except Exception as exc:
-                raise UpdateError(
-                    f"拉取发布清单失败：{exc}", code="network_error", exit_code=1
-                ) from exc
+            release = _latest_release_metadata()
+            if release is None:
+                return {
+                    **self.status(client_ip=client_ip),
+                    "releaseFound": False,
+                    "updateAvailable": False,
+                    "candidate": None,
+                }
+            tag = release.get("tag_name")
+            if not isinstance(tag, str):
+                raise UpdateError("发布 tag 无效", code="verify_failed")
+            manifest, signature = _signed_metadata(tag)
 
         if not isinstance(manifest, dict) or not isinstance(signature, dict):
             raise UpdateError(
@@ -454,6 +501,16 @@ class UpdateService:
                 "正式发布版本与 tag 不匹配", code="verify_failed", exit_code=EXIT_VERIFY_FAILED
             )
         update_available = candidate > current
+        if info.update_supported and not self.verified_lifecycle and update_available:
+            high = _read_json(self.root / "update/high-water.json") or {}
+            if int(manifest.get("release_sequence", 0)) <= int(high.get("sequence", 0)):
+                raise UpdateError("已回滚/已处理过该发行，请等待更新版本", code="downgrade_blocked")
+            compatibility = manifest.get("data_compatibility")
+            if (
+                not isinstance(compatibility, dict)
+                or compatibility.get("downgrade_safe_to") != info.version
+            ):
+                raise UpdateError("新版本未验证与当前版本的双向数据兼容", code="incompatible_data")
         candidate_snapshot = {
             "version": candidate_version,
             "tag": str(manifest["tag"]),
@@ -462,6 +519,7 @@ class UpdateService:
             "releaseSequence": int(manifest["release_sequence"]),
             "publishedAt": str(manifest["published_at"]),
             "keyId": str(manifest["key_id"]),
+            "verified": True,
             "assets": list(manifest.get("assets") or []),
             "checkedAt": _utc_now_iso(),
         }
@@ -472,6 +530,8 @@ class UpdateService:
             "rolled_back",
         ):
             tx["candidate"] = candidate_snapshot
+            tx["manifest"] = manifest
+            tx["signature"] = signature
             tx["state"] = "available" if update_available else "idle"
             tx["last_error"] = None
             self._save_tx(tx)
@@ -481,6 +541,7 @@ class UpdateService:
         result["candidate"] = candidate_snapshot
         return result
 
+    @_serialize_mutation
     def request_install(
         self,
         *,
@@ -490,7 +551,7 @@ class UpdateService:
         client_ip: str = "127.0.0.1",
         trigger_systemd: bool = True,
     ) -> dict[str, Any]:
-        """校验授权、CAS 与候选快照绑定后，写入待执行 install 事务并触发无参 systemd unit。"""
+        """校验授权、CAS 与候选快照绑定后，将安装事务交给监督器。"""
         info = self.install_info()
         if not info.update_supported:
             raise UpdateError(
@@ -519,7 +580,7 @@ class UpdateService:
                 exit_code=EXIT_BUSY,
             )
 
-        if tx.get("state") not in ("available", "staged"):
+        if tx.get("pending_action") or tx.get("state") not in ("available", "staged"):
             raise UpdateError(
                 f"当前状态 {tx.get('state')} 不允许发起安装",
                 code="invalid_state",
@@ -534,7 +595,10 @@ class UpdateService:
                 exit_code=EXIT_VERIFY_FAILED,
             )
 
+        if Version(str(candidate.get("version"))) <= Version(info.version):
+            raise UpdateError("目标不是更高的正式版本", code="verify_failed")
         tx["operation_id"] = op_id
+        tx["state"] = "checking"
         tx["from_version"] = info.version
         tx["target_version"] = str(candidate.get("version") or "")
         tx["target_tag"] = str(candidate.get("tag") or "")
@@ -546,14 +610,15 @@ class UpdateService:
         self._save_tx(tx)
 
         trigger_info = (
-            _trigger_systemd_updater()
-            if trigger_systemd
+            {"triggered": True, "mode": "supervisor", "reason": ""}
+            if trigger_systemd and not self.verified_lifecycle
             else {"triggered": False, "mode": "deferred", "reason": ""}
         )
         out = self.status(client_ip=client_ip)
         out["trigger"] = trigger_info
         return out
 
+    @_serialize_mutation
     def request_cancel(
         self,
         *,
@@ -579,6 +644,8 @@ class UpdateService:
                 code="revision_conflict",
                 exit_code=EXIT_BUSY,
             )
+        if not self.verified_lifecycle and tx.get("operation_id") != operation_id.strip():
+            raise UpdateError("取消请求与当前事务不匹配", code="revision_conflict")
         if tx.get("state") in ("switching", "starting", "health_check", "rollback"):
             raise UpdateError(
                 "更新已进入不可取消的切换/探活阶段", code="cannot_cancel", exit_code=EXIT_BUSY
@@ -590,6 +657,7 @@ class UpdateService:
         self._save_tx(tx)
         return self.status(client_ip=client_ip)
 
+    @_serialize_mutation
     def request_rollback(
         self,
         *,
@@ -598,7 +666,7 @@ class UpdateService:
         client_ip: str = "127.0.0.1",
         trigger_systemd: bool = True,
     ) -> dict[str, Any]:
-        """请求回滚到 previous 版本（同样遵循 CAS、幂等与无参 systemd 触发）。"""
+        """请求监督器回滚到 previous 版本。"""
         info = self.install_info()
         if not info.update_supported:
             raise UpdateError(
@@ -632,15 +700,17 @@ class UpdateService:
                 exit_code=EXIT_BUSY,
             )
 
+        if tx.get("pending_action"):
+            raise UpdateError("已有升级事务", code="busy", exit_code=EXIT_BUSY)
         tx["operation_id"] = op_id
         tx["pending_action"] = "rollback"
-        tx["state"] = "rollback"
+        tx["state"] = "checking"
         tx["last_error"] = None
         self._save_tx(tx)
 
         trigger_info = (
-            _trigger_systemd_updater()
-            if trigger_systemd
+            {"triggered": True, "mode": "supervisor", "reason": ""}
+            if trigger_systemd and not self.verified_lifecycle
             else {"triggered": False, "mode": "deferred", "reason": ""}
         )
         out = self.status(client_ip=client_ip)

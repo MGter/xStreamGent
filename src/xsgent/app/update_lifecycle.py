@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,17 +123,30 @@ def detect_install_info(
         exec_inside_managed = exec_inside_managed and current_real.parent == versions_dir
 
         if exec_inside_managed and owner_ok and updater_bin.is_file():
+            keys = _read_json(root / "bootstrap/trusted_keys.json") or {}
+            entries = keys.get("keys")
+            active_key = any(
+                isinstance(k, dict) and k.get("status") == "active"
+                for k in (entries if isinstance(entries, list) else [])
+            )
+            supervised = bool(
+                re.fullmatch(r"[0-9a-f]{32}", os.environ.get("XSGENT_UPDATE_SUPERVISOR", ""))
+            )
+            ready = verified_lifecycle or (
+                supervised
+                and active_key
+                and (root / "bootstrap/supervisor.py").is_file()
+                and bool(receipt.get("uv_path"))
+            )
             return InstallInfo(
                 install_mode="managed",
-                update_supported=verified_lifecycle,
+                update_supported=ready,
                 version=str(receipt.get("version") or __version__),
                 managed_root=str(root),
                 current_dir=str(current_real),
                 executable=str(resolved_exec),
                 channel=str(receipt.get("channel") or "stable"),
-                reason=""
-                if verified_lifecycle
-                else "在线安装与回滚尚待原生生命周期验收；请手动更新。",
+                reason="" if ready else "需启用受管 Web 启动器及正式签名公钥；请手动安装或迁移。",
             )
 
         reason = (

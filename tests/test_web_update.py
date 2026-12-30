@@ -243,9 +243,9 @@ def test_production_install_and_rollback_remain_blocked_until_lifecycle_is_verif
     status = svc.status(client_ip="127.0.0.1")
     assert status["install"]["installMode"] == "managed"
     assert status["canMutate"] is False
-    with pytest.raises(UpdateError, match="生命周期验收"):
+    with pytest.raises(UpdateError, match="签名公钥"):
         svc.request_install(target_tag="v0.26.0", expected_revision=0, operation_id="no")
-    with pytest.raises(UpdateError, match="生命周期验收"):
+    with pytest.raises(UpdateError, match="签名公钥"):
         svc.request_rollback(expected_revision=0, operation_id="no")
     assert not (root / "update" / "transaction.json").exists()
 

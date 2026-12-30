@@ -211,6 +211,7 @@ class Hub:
             # 默认根沿用构造注入的扩展运行时（测试可注入假实现）
             self._extensions_by_root[default_key] = (extensions, self.settings)
         self._tasks: set[asyncio.Task[Any]] = set()
+        self.update_control: Any = None
         self._pending_remote: RemoteWorkspace | None = None  # 已连上、还没选工作区
         self._remote_lock = asyncio.Lock()
         self.schedules, self._schedules_sig, _ = sched.read_schedules_snapshot()
@@ -362,6 +363,18 @@ class Hub:
 
     async def handle(self, client: Client, op: str, args: dict[str, Any]) -> Any:
         """统一入口：查 OpRouter -> Pydantic 校验请求 -> 调域处理器 -> 序列化响应。"""
+        control = self.update_control
+        if control and control.enabled:
+            if not control.allow_rpc(op):
+                raise HubError("正在安全更新，请稍后再试。")
+            control.rpc_inflight += 1
+            try:
+                return await self._handle_registered(client, op, args)
+            finally:
+                control.rpc_inflight -= 1
+        return await self._handle_registered(client, op, args)
+
+    async def _handle_registered(self, client: Client, op: str, args: dict[str, Any]) -> Any:
         registration = self._registry.get(op)
         if registration is None:
             raise HubError(f"未知操作：{op}")
@@ -2581,6 +2594,9 @@ class Hub:
     async def _watch_schedules(self) -> None:
         while True:
             try:
+                if self.update_control and self.update_control.draining():
+                    await asyncio.sleep(0.2)
+                    continue
                 self._sync_schedules_from_disk(force_broadcast=True)
                 now = time.time()
                 due = [
@@ -2601,6 +2617,8 @@ class Hub:
                 await asyncio.sleep(2)
 
     async def _run_schedule(self, task_id: str, *, manual: bool) -> None:
+        if self.update_control and self.update_control.draining():
+            return
         if task_id in self._running_schedules:
             from xsgent.agent.trace_audit import append_global_trace
 

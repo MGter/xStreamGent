@@ -366,7 +366,12 @@ def _cmd_generate_keypair(args: argparse.Namespace) -> int:
     if args.trusted_out:
         out_pub = Path(args.trusted_out)
         out_pub.parent.mkdir(parents=True, exist_ok=True)
-        doc = {"schema_version": SCHEMA_VERSION, "keys": [entry]}
+        doc = {
+            "schema_version": SCHEMA_VERSION,
+            "repository": DEFAULT_REPOSITORY,
+            "repository_id": 1511464444,
+            "keys": [entry],
+        }
         out_pub.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if not args.private_out and not args.trusted_out:
         print(json.dumps({"private_key_b64": priv_b64, "trusted_key": entry}, indent=2))
@@ -408,6 +413,11 @@ def _cmd_build(args: argparse.Namespace) -> int:
         repository_id=args.repository_id,
         channel=args.channel,
         published_at=args.published_at,
+        data_compatibility={
+            "sessions_schema": 1,
+            "settings_schema": 1,
+            "downgrade_safe_to": args.rollback_safe_to or args.version,
+        },
     )
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -481,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--channel", default=DEFAULT_CHANNEL)
     p_build.add_argument("--published-at", default=None)
     p_build.add_argument("--asset", action="append", required=True)
+    p_build.add_argument("--rollback-safe-to", default="", help="经过验证的上一兼容版本")
     p_build.add_argument("--allow-sdist", action="append", default=[])
     p_build.add_argument("--output", required=True)
     p_build.set_defaults(func=_cmd_build)

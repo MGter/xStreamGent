@@ -1345,3 +1345,64 @@ def test_web_e2e_version_dialog_is_read_only_until_update_lifecycle_ready(
             browser.close()
     finally:
         server.stop()
+
+def test_web_e2e_update_click_polls_real_rpc_progress(
+    tmp_path: Path, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Actual Chromium UI and Web RPC; synthetic worker response, no external requests."""
+    from xsgent.app import update
+
+    del isolated_home
+    calls: list[str] = []
+
+    def fake_status(_svc, **_):
+        phase = "committed" if calls else "available"
+        return {
+            "install": {
+                "version": "99.0.0" if calls else "0.27.0",
+                "installMode": "managed",
+                "updateSupported": True,
+            },
+            "state": phase,
+            "stateRevision": 2 if calls else 1,
+            "canMutate": True,
+            "candidate": {"version": "99.0.0", "tag": "v99.0.0", "verified": True},
+            "updateAvailable": not calls,
+            "pendingAction": "",
+            "hasPrevious": bool(calls),
+        }
+
+    def fake_install(svc, **args):
+        assert args["target_tag"] == "v99.0.0"
+        assert args["expected_revision"] == 1
+        calls.append(args["operation_id"])
+        result = fake_status(svc)
+        result.update(
+            state="checking",
+            stateRevision=1,
+            pendingAction="install",
+            install={"version": "0.27.0", "installMode": "managed", "updateSupported": True},
+        )
+        return result
+
+    monkeypatch.setattr(update.UpdateService, "status", fake_status)
+    monkeypatch.setattr(update.UpdateService, "request_install", fake_install)
+    server = LiveWebE2EServer(tmp_path)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            errors, page_errors, _ = _login_and_wait_hello(page, server.base_url, server.token)
+            page.locator("button.env-version").click()
+            dialog = page.get_by_role("dialog").filter(has_text="版本与在线更新")
+            dialog.get_by_role("button", name="安装更新").click()
+            dialog.get_by_text("更新已完成", exact=True).wait_for()
+            assert len(calls) == 1
+            assert dialog.get_by_role("button", name="回滚上一版本").is_enabled()
+            assert errors == [] and page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()

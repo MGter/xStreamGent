@@ -77,3 +77,32 @@ def test_maintenance_gate_starts_read_only_and_promotes_in_place_without_restart
     finally:
         gate.close()
     assert upd.probe_writer_idle(root) is True
+
+
+def test_managed_web_gate_blocks_busy_views_and_new_operations(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from xsgent.web.update_control import UpdateControl
+
+    root = tmp_path / "managed"
+    (root / "update").mkdir(parents=True)
+    monkeypatch.setenv("XSGENT_MANAGED_ROOT", str(root))
+    monkeypatch.setenv("XSGENT_UPDATE_SUPERVISOR", "a" * 32)
+    view = SimpleNamespace(busy=True, subagents=[], session=SimpleNamespace(subagents={}))
+    hub = SimpleNamespace(views={"s": view}, running_schedules=set(), _tasks=set())
+    terminals = SimpleNamespace(has_live=lambda: False)
+    gate = UpdateControl(hub, terminals)
+    assert gate.allow_rpc("input")
+    upd = _load_updater_module()
+    upd.write_maintenance(root, operation_id="test-drain", reason="draining")
+    assert not gate.allow_rpc("input")
+    assert gate.allow_rpc("approve")
+    assert gate.allow_rpc("update.status")
+    assert not gate.is_idle()
+    view.busy = False
+    assert gate.is_idle()
+    gate.rpc_inflight = 1
+    assert not gate.is_idle()
+    gate.rpc_inflight = 0
+    terminals.has_live = lambda: True
+    assert not gate.is_idle()

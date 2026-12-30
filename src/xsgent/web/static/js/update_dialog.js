@@ -12,6 +12,8 @@ import {
 export function createUpdateDialog({ rpc, toast, getHello, modal }) {
   let state = createInitialUpdateState(getHello?.());
   let overlay = null;
+  let pollTimer = null;
+  let polling = false;
 
   function render() {
     if (!overlay) return;
@@ -100,6 +102,23 @@ export function createUpdateDialog({ rpc, toast, getHello, modal }) {
     body.replaceChildren(listEl, ...noticeParts, actions);
   }
 
+  async function pollProgress() {
+    const box = overlay;
+    if (!box || polling || state.loading || state.busy) return;
+    polling = true;
+    try {
+      const data = await rpc("update.status", {});
+      if (box === overlay) {
+        state = reduceUpdateAction(state, { type: "status", payload: data });
+        render();
+      }
+    } catch (_) {
+      // The old Web process is expected to disconnect during activation.
+    } finally {
+      polling = false;
+    }
+  }
+
   async function refresh() {
     state = reduceUpdateAction(state, { type: "begin_loading" });
     render();
@@ -166,6 +185,7 @@ export function createUpdateDialog({ rpc, toast, getHello, modal }) {
   }
 
   function close() {
+    if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
     if (overlay) {
       const box = overlay;
       overlay = null;
@@ -179,9 +199,10 @@ export function createUpdateDialog({ rpc, toast, getHello, modal }) {
     const body = h("div.update-dialog-body");
     const box = modal("版本与在线更新", [body], {
       className: "small",
-      onclose: () => { if (overlay === box) overlay = null; },
+      onclose: () => { if (overlay === box) { overlay = null; clearInterval(pollTimer); pollTimer = null; } },
     });
     overlay = box;
+    pollTimer = setInterval(() => { if (state.pendingAction || deriveUpdateButtons(state).inFlight) void pollProgress(); }, 1000);
     render();
     void refresh();
   }

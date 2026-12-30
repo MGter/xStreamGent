@@ -103,7 +103,13 @@ def test_install_sh_managed_offline_check_preserves_xsgent_home(tmp_path: Path) 
     (bundle / "bootstrap").mkdir(parents=True)
     (bundle / "xsgent-0.26.0-py3-none-any.whl").write_bytes(b"fake-wheel")
     (bundle / "requirements-base.txt").write_text("", encoding="utf-8")
-    for fname in ("launcher", "updater.py", "trusted_keys.json", "xsgent-updater.service"):
+    for fname in (
+        "launcher",
+        "updater.py",
+        "supervisor.py",
+        "trusted_keys.json",
+        "xsgent-updater.service",
+    ):
         src = REPO_ROOT / "packaging" / "bootstrap" / fname
         (bundle / "bootstrap" / fname).write_bytes(src.read_bytes())
     install_sh = bundle / "install.sh"

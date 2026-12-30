@@ -47,6 +47,7 @@ export function applyUpdateStatusPayload(prev, payload) {
   if (!payload || typeof payload !== "object") {
     return { ...base, loading: false, busy: false };
   }
+  if (Number.isInteger(payload.stateRevision) && payload.stateRevision < base.stateRevision) return base;
   const install = payload.install && typeof payload.install === "object" ? payload.install : {};
   const maint = payload.maintenance && typeof payload.maintenance === "object" ? payload.maintenance : {};
   const candidate = payload.candidate && typeof payload.candidate === "object" ? payload.candidate : null;
@@ -109,6 +110,7 @@ export function formatUpdatePhaseLabel(state) {
 export function deriveUpdateButtons(viewState) {
   const s = viewState || createInitialUpdateState();
   const inFlight = [
+    "checking",
     "downloading",
     "verifying",
     "preparing",

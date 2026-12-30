@@ -509,6 +509,9 @@ class TerminalPool:
             self._terminals[spec.key] = terminal
         return terminal
 
+    def has_live(self) -> bool:
+        return any(not terminal.closed for terminal in self._terminals.values())
+
     async def aclose(self) -> None:
         terminals = list(self._terminals.values())
         self._terminals.clear()

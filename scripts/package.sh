@@ -13,6 +13,7 @@ case "${1:-}" in
     --managed) install_mode="managed" ;;
     *) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
+if [[ -n "$install_mode" ]]; then shift; fi
 
 version="$(uv version --short)"
 name="xsgent-${version}"
@@ -41,6 +42,7 @@ if [[ -d packaging/bootstrap ]]; then
     mkdir -p "$bundle/bootstrap"
     install -m 755 packaging/bootstrap/launcher "$bundle/bootstrap/launcher"
     install -m 755 packaging/bootstrap/updater.py "$bundle/bootstrap/updater.py"
+    install -m 755 packaging/bootstrap/supervisor.py "$bundle/bootstrap/supervisor.py"
     install -m 644 packaging/bootstrap/trusted_keys.json "$bundle/bootstrap/trusted_keys.json"
     install -m 644 packaging/bootstrap/xsgent-updater.service "$bundle/bootstrap/xsgent-updater.service"
 fi
@@ -58,9 +60,9 @@ tar -C "$work" -czf "dist/$name.tar.gz" "$name"
 echo "已生成 dist/$name.tar.gz"
 
 if [[ "$install_mode" == "legacy" ]]; then
-    "$bundle/install.sh" --legacy "${2:-}"
+    "$bundle/install.sh" --legacy "$@"
 elif [[ "$install_mode" == "managed" ]]; then
-    "$bundle/install.sh" --managed "${2:-}"
+    "$bundle/install.sh" --managed "$@"
 else
     echo "安装：tar xzf $name.tar.gz && ./$name/install.sh"
 fi
