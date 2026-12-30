@@ -499,3 +499,8 @@ uv run pytest -q
 - 自定义敏感词在路径中签发为 `{{TERM_...}}` 时，文件工具路径字段与 `run_command(argv=...)` 路径片段支持在本地安全还原：强制校验本次请求已签发、单路径段无分隔符/盘符/`..`/控制字符，并校验还原后的规范路径及已有符号链接均落在已授权工作区边界（`workspace_root` 与冻结 `policy.workspaces`）之内，越界抛出 `PRIVACY_PATH_OUT_OF_BOUNDS`。
 - `todo_write` 等 `Agent` 环内本地工具不再因未注册在 `ToolRegistry` 而误判为远端外发（`PRIVACY_EGRESS_BLOCKED`）；其中 `todo_write` 作为纯本地展示状态透传保留脱敏别名（不还原原文），其他未声明策略的本地工具明确返回 `PRIVACY_TOOL_UNSUPPORTED`。
 - 优化零原文错误恢复提示，明确引导模型在含别名场景优先使用 `read_file`/`list_dir`/`glob`/`grep` 或规范 `argv`，不放松 `PROJECT` 短码、L1 不可逆占位符、脚本解释器或非断网外发限制。
+
+
+## 0047-RC 通用规则审查（待审）
+
+[通用脱敏规则契约](0047-privacy-rule-contract-REVIEW.md) 区分在线排障和审计分享、IPv4/IPv6 私有地址保留与可选 MAC 厂商信息；标准/严格模式凭据统一强制保护。当前为评审稿，不代表代码已实施。
