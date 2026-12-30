@@ -1,220 +1,222 @@
-# 0047-RC v2 本机操作系统用户级统一脱敏与在线增量隐私代理 — 完整实施设计稿
+# 0047-RC v2.2 FINAL 本机 OS 用户级统一脱敏、LLM 友好型短码契约与在线增量隐私代理 — 完整实施设计稿
 
-**状态：待审 / 可直接实施 PLAN。** 基线 v0.33.0 本地代码，脱敏核心来自 v0.32.1；不代表新的生产规则已交付。取代旧 0047-RC-v1 和后续零散修订。
+**状态：最终实施 PLAN / 功能尚未实施。** 设计基线为本地 v0.33.0（0046-U5 已合并；脱敏核心仍为 v0.32.1），9e8c3fe 是此前已核验的远端基准。48 个合成 canary 中 30 项通过、18 项 strict xfail 待修，另有语料契约测试。本文取代旧 RC-v1 / v2 / v2.1；不是生产交付、CI 全绿或新 Release 的声明。
 
-关联：[0047 原设计](../../designs/0047-unified-redaction-engine-and-llm-privacy-proxy-PLAN.md)、[RP-01～08 审计回归](1230-strict-sharing-canaries-PLAN.md)、[48 个合成 canary](../../../tests/fixtures/privacy/strict-sharing-canaries.json)。现有 30 个普通样本已通过、18 个 strict xfail 未修复；额外样本契约通过。
+关联：[0047 原设计](../../designs/0047-unified-redaction-engine-and-llm-privacy-proxy-PLAN.md)、[RP-01～08 审计回归](1230-strict-sharing-canaries-PLAN.md)、[48 个合成 canary](../../../tests/fixtures/privacy/strict-sharing-canaries.json)、[既有回归](../../../tests/test_strict_sharing_canaries.py)。
 
-**最终决定**：在线隐私代理默认关闭；开启诊断时默认保留内网 IPv4 和私用 IPv6、独立分类和设置；MAC 保留可选公开厂商信息但不披露设备尾部；同机同一 OS 用户的所有 Session / Fork / 模型 / provider 使用统一稳定短码；root 与普通用户严格隔离，正常重启不改变；LLM 仅增量脱敏已验证上下文，审计分享独立完整扫描。凭据始终不可逆，获准使用的在线别名只在当前本地可信上下文和实际接受请求里还原。历史明文不能因为曾经发送过而跳过保护。
+**核心设计总原则（同步写入 `AGENTS.md` 架构红线与核心设计规范）**：
+> **模型可见接口以 LLM 的理解与执行为出发点**：脱敏短码、工具 schema/返回、错误提示、上下文快照、协议反馈使用可验证的清晰语义、保留安全的语法骨架，优化 token 与工具参数复述准确率，而非人类缩写习惯。**隐私、安全权限、协议合法性及 Core 确定性是不允许为模型便利而破坏的前置约束。** 将本条同步到仓库 AGENTS.md 的架构红线；不为不可观测的内部实现机械改名。
 
-不新增隐私服务/数据库，不上传实际审计或设备身份，不引入在线厂商查询，不在用户审批前启用生产功能。
+**最终核心决策**：
+1. **本机 OS 用户级持久 HMAC 密钥与域隔离盐**：在线隐私代理默认关闭；启用后，同机同一 OS 用户的所有 Session / Fork / 模型 / provider 及正常重启统一使用本机 `0600` 独立随机密钥文件 + 真实 OS Principal（UID/SID）域隔离派生稳定短码。不碰 `~/.ssh`，不做跨机加密封装，root 与普通用户严格隔离。
+2. **LLM 视角优先的 Key 与语法骨架契约**：短码前缀采用完整、无歧义的英文语义词（淘汰 `WS`/`TERM`/`KEY` 等易误读缩写），保留外部协议/端口/掩码/算法骨架，短码后缀保持 **60-bit / 12 字符 Base32**（控制表示长度，兼顾工具参数复述；实际 token 与准确率另行实测），L1 凭据与 PII 使用形态正交、语义细分的不可逆 `<REDACTED:...>` 标签。
+3. **身份与授权解耦 + 在线增量缓存**：本机密钥只管“同实体同短码”，`ReceiverGrant` 独立管控单次请求/接收方使用授权；在线通道通过有界内存增量缓存加速，审计分享继续使用单包独立作用域完整扫描。
+
+不新增隐私服务或全机明文数据库，不上传真实日志或设备身份，不建立碰撞登记数据库，不引入在线 MAC 厂商查询，不在用户确认前改动生产默认规则。
 
 ### 总体数据路径
 
 ```text
-本地可信消息、工具结果、Schema
-   -> 冻结 policy + 字段/上下文识别 + L1 强制仲裁
-   -> 统一 RedactionEngine + 本机用户密钥与 OS principal 域隔离派生代号
-      |-- 在线：已有安全段复用 / 增量处理 -> RequestView -> protocol guard -> LLM
-      |                               -> 实际接受后授予本次 alias 使用权
-      |-- 审计：独立导出 scope -> 全量检查/统计 -> 暂存 -> 校验/压缩 -> ZIP
-   -> 本地展示精确还原 / 工具参数受控还原，不绕过批准、路径或沙箱
+本地可信消息、工具结果、Tool Schema
+   -> 冻结 policy + 结构/字段识别 + L1 强制仲裁
+   -> 统一 RedactionEngine + 本机 OS 用户持久密钥与 Principal 域隔离
+      |-- 在线：已有安全段增量复用 / 新增段扫描 -> RequestView -> protocol guard -> LLM
+      |                                        -> 实际接受后由 ReceiverGrant 授予本次 alias 权限
+      |-- 审计：单包独立临时 scope -> 全量检查/统计 -> 先脱敏后截断 -> 暂存/校验/压缩 -> ZIP
+   -> 本地展示精确流式还原 / 工具参数受控还原（不绕过审批、路径根或无网络沙箱）
 ```
 
-## 1. 当前代码真实行为与已验证缺陷
+## 1. 现状盘点与本轮必须关闭的缺口
 
-| 项目 | 已实现行为 / 现状 | 本轮发现 |
+| 模块 / 文件 | 现行行为 | 本轮设计修复点 |
 |---|---|---|
-| LLM 隐私代理 | 全局默认关闭；开启后按配置的 provider 作用域执行；默认 profile=strict，mask_secrets 强制 true | 不能把 ZIP 的 strict 设置误认为模型在线已启用；关闭时不能保证模型请求经过该代理 |
-| 共同引擎 | redact_engine.py，识别 span、优先级仲裁、局部稳定短码；L1 不可逆，其他类别按策略别名 | 只修改共同识别核心，不另造脱敏服务 |
-| standard | L1 + Project/自定义词；不进入普通 URL 和基础设施扫描 | **新确认 P0**：`GET https://fixture.invalid/query?key=SYNTHETIC_QUERY_CANARY&mode=1` 在当前 standard 出站转换器命中 0，strict 才完整遮盖。L1 URL 凭据应与 profile 解耦 |
-| strict | URL、SSH、IP、路径、邮箱、主机名、项目、自定义词及凭据规则共同仲裁 | 不代表 100% 匿名；已有 8 组已复现边界缺陷 |
-| IP | 独立 IPv4/CIDR 标记 private_ip/public_ip、IPv6 标记 ipv6；输出同为 IP 别名。在线默认 mask_ips=true，严格导出默认同样遮盖 | 无独立保留 RFC1918/ULA 开关；IPv4.port、部分多段 SSH 目标漏掉；现有版本/回环/文档例外需保留 |
-| MAC/SSH 指纹 | strict 导出按 ips/identifiers 开关启用冒号 MAC 和 SSH 身份规则；LLM PrivacyPolicySnapshot.to_redaction_policy 未启用 mask_macs / mask_ssh_identities | 在线存在独立覆盖差距；连字符 MAC 两条线路均需修复 |
-| 个人资料 | 邮箱识别已存在，电话/籍贯等上下文规则未完善；profile 与路径边界影响覆盖 | 不能把所有 11 位数或所有地名一刀切 |
-| URL | strict 下整个非公开文档 URL 可替换别名；含 userinfo password、敏感 query 的完整 URL 整体不可逆。公开文档域名有白名单 | 相对 URI、转义换行、紧贴方法关键字、standard 的 L1 query 必须补齐 |
-| 路径与项目 | 工作区根、HOME、用户段、项目标题、关键词分别别名，L1 冲突优先；在线按配置启用 | Unicode、截断、路径内邮箱、短主机名需修复；不能回写真实路径到模型请求 |
-| 本地还原 | 模型出站前生成 RequestView，实际发送并接受的别名才授予当前接收方；文本流展示可精确还原；工具参数按允许字段和权限/沙箱校验 | 未知/过期/跨接收方别名不得还原，L1 永不还原；保持工具网络边界，不把别名还原等同工具授权 |
-| 审计导出 | stats_only 是白名单投影；strict/full_text 保留脱敏后的原文与统计；按导出作用域生成别名 | strict 并非内容保密保证，不能直接把私有全文视为公开素材 |
+| `src/xsgent/redact_engine.py` | 统一 span 扫描、优先级仲裁、局部稳定短码 | 1) `standard`/`strict` 解耦 L1 URL/相对 URI 凭据；2) 新增标签化 PII、Path 型 Webhook URL、生态固定前缀 Token；3) 语义化 L1 与 LLM 友好前缀；4) IPv4/IPv6 独立开关、点分端口、映射地址、MAC 分类与 SSH/URL 结构拆解 |
+| `src/xsgent/privacy_identity.py`（新增） | 无（现行按 session/receiver 随机密钥） | 本机 OS 用户独立 `0600` 密钥文件 + POSIX UID / Windows SID 域隔离派生；fail-closed 权限/损坏校验；显式轮换接口 |
+| `src/xsgent/privacy_proxy.py` | `PrivacyScope.partition` 同时管密钥派生与接收方授权；全量重扫历史 | 1) 拆离 `MachineAliasIdentity`、`LocalSessionMapping`、`ReceiverGrant`；2) 在线 `strict` 默认覆盖 MAC 与 SSH 身份；3) 有界内存增量安全段缓存与 known-secret 失效 |
+| `src/xsgent/agent/privacy_execution.py` | `_TYPES` 硬编码旧集合（缺 `IPV4`/`IPV6`/`MAC`/新前缀） | 与引擎/代理/前端四端同步新前缀与旧前缀只读兼容；保持路径根白名单与无网络沙箱不变 |
+| `src/xsgent/app/audit/redact.py` & `config.py` | 审计导出与在线配置缺少细粒度子网开关；部分路径/截断边界待收口 | 同步细粒度策略字段（存量 `mask_ips=True` 不静默放宽）；严格执行先脱敏、后截断、再序列化 |
+| `src/xsgent/web/static/js/redact_preview_state.js` & `redaction_categories.js` | 前端高亮与类别表未覆盖新前缀和细分不可逆标签 | 同步 `ALIAS_PATTERN`、`IRREVERSIBLE_PATTERN` 与类别映射，保持 `tests/test_redaction_categories.py` 跨语言契约 100% 通过 |
 
-不修改原始会话、工作区或本地日志。第三方 LLM 实际接收的是转换后的消息；本地 UI 还原后的文字不等于对外发送了原文。应用自身调用模型所需 Authorization header 不属于向模型展示的 prompt，不应删除真实传输认证；严禁把它复制到消息/日志/遥测。
+## 2. LLM 友好型 Key 与占位符设计规范
 
-## 2. 通用原则：识别与动作分开
+设计出发点不是“人类打字短”，而是让模型能够明确识别对象类型、稳定引用已经出现的代号并保持必要的诊断语义。BPE 碎片化、复述成功率和缓存命中必须通过实际测量评估，不能用推断代替数据。
 
-同一实体分类跨 LLM/审计使用一个识别器。每种实体由冻结 policy 决定：PRESERVE（保留）、ALIAS（作用域内稳定代号）、IRREVERSIBLE（不可逆遮盖）、BLOCK（无法安全处理时阻止）。禁止先用正则分批修改原串后再重复扫描而导致半遮盖、重复计数或偏移错误。
+### 2.1 四条 LLM-Native 硬约束
 
-| 等级 | 数据 | 动作 |
-|---|---|---|
-| L1 真实凭据 | 密码、私钥、API Key、PAT、JWT、Cookie、用户传入的授权头、带认证 URI/敏感 query、已知凭据值 | 在**任何已启用脱敏的模式**强制不可逆；不进入别名表，不恢复；显式保留配置也不能覆盖。未知或无法可靠拆解的认证串保守整体遮盖 |
-| L2 身份/基础设施 | 用户、邮箱、主机/URL、网络地址、MAC、SSH 公钥/指纹 | 默认按作用域采取别名或不可逆；在线排障保留指定网络数据，strict 审计默认更收敛 |
-| L3 项目/路径 | 项目名、工作区、本地主目录、用户段、远端路径与文件名中的敏感词 | 最小必要区段别名，保留后续目录结构和扩展名；整合路径解析与用户自定义规则 |
-| L4 用户声明 | 自定义敏感词/安全自定义 pattern | 精确/边界匹配优先，不重构真实值；允许针对原本可保留的 IP、端口或公开域名显式指定保护；不能降低 L1 |
-| 技术证据 | PTS/DTS/时间戳、版本号、端口、错误码、协议名、数值指标、公开文档地址 | 默认保留；根据明确上下文分类，不能单纯按长度或字符格式覆盖 |
+1. **完整无歧义英文前缀，淘汰高歧义缩写**：
+   - `WS` 在后端语料中默认指 WebSocket → 改为 `WORKSPACE`；
+   - `TERM` 默认指终端环境变量（`TERM=xterm-256color`）→ 改为 `CUSTOM_TERM`；
+   - `KEY` 混杂字典键/私钥/API Key/SSH 公钥/指纹 → 拆为 `SSH_PUBKEY` 与 `SSH_FINGERPRINT`。
+2. **短码后缀保持 12 字符（60-bit Base32 `[a-z2-7]{12}`）**：
+   - 用户已定稿 12 字符／60-bit。类别前缀独立，现实单机用户的独立敏感实体有限；不引入加长代号、全机碰撞登记表或附加数据库。
+   - 保留既有当前映射的冲突拒绝保护：若同一型别名映射到两个不同规范实体，立即 fail-closed，不能错误还原。有限短码不宣称数学上全局绝对唯一。对 12/20 字符的真实 tokenizer 及工具复述差异可做非阻塞基准，禁止未经测量宣称固定 token 数或确定的准确率增益。
+3. **保留外部语法骨架，只替换敏感载体**：
+   - 优先保留协议名、端口、CIDR 掩码、算法名、摘要头以及确认无敏感信息的路径；L1 或结构不明时允许整体遮盖。文本占位符不是有效 IP/URI/路径字面值，必须由受控工具解析/恢复，不能声称替换后的任意配置天然可执行。
+4. **可逆与不可逆形态正交**：
+   - 可逆别名统一 `{{TYPE_<12>}}`（`Project_<12>` 保持标题兼容）；不可逆 L1 与 PII 统一 `<REDACTED:semantic_kind>`（无状态、不带短码、绝不保留明文前后缀或真实长度）。LLM 在注意力层可一眼区分“可传回工具由系统还原”与“已销毁、不可传回工具”。
 
-**仲裁原则**：已知 L1 值及完整认证容器 > 用户明确配置的保护/身份完整区段 > URL/SSH/EMAIL 结构 > 路径/主机/地址/项目/普通自定义词（实际优先级需保护最长包含及重叠边界）> 普通技术文本。重叠跨界不确定时保守遮盖。明确保护的内网 IP 不能因诊断保留策略而绕过用户自定义敏感词；普通标准保留值同样不能绕过 credential 容器。
+### 2.2 可逆短码前缀规范表（全链路四端统一）
 
-## 3. 建议默认规则表（用户审定后实施）
-
-| 对象 | LLM 在线（开启代理，诊断模式） | 审计 strict/full_text（分享） | 原因 |
+| 新标准前缀 | 替换示例（含保留的外部语法骨架） | LLM 获得的推理信号 | 兼容旧前缀（只读识别） |
 |---|---|---|---|
-| 密码、API Key、认证值、私钥 | 不可逆 `<REDACTED:secret>` 等 | 不可逆 | 防止有效凭据外发 |
-| Project、客户/项目自定义词 | `{{Project_...}}` / `{{TERM_...}}`，可按现有开关关闭 | 默认稳定别名 | 保持实体一致性 |
-| 工作区、OS 账号、邮箱 | `{{WS_...}}`、`{{USER_...}}`、`{{EMAIL_...}}` | 同类独立 scope | 不破坏相对路径与文件扩展名 |
-| 普通主机名、远端域名 | `{{HOST_...}}`（短名/IPv6 bracket/SSH 目标语境正确识别） | 默认遮盖 | 真实主机名拓扑可能敏感 |
-| 带标签手机号、籍贯、住址等 PII | 默认不可逆，按确定的字段上下文保护 | 默认不可逆 | 此类数据通常不需要工具还原；禁止误判 PTS/DTS |
-| 公网 IPv4 | `{{IPV4_...}}` | `{{IPV4_...}}` | 避免公开目标身份，同时表明协议族 |
-| RFC1918 IPv4 | **默认保留**；独立开关可遮盖 | 默认按 IPv4 别名遮盖 | 保留真实子网、路由、拓扑 |
-| 公网 IPv6 / 非 ULA 全局地址 | `{{IPV6_...}}` | `{{IPV6_...}}` | IPv6 与 IPv4 区别明确 |
-| IPv6 ULA (fc00::/7) | **默认保留**；独立开关可遮盖 | 默认按 IPv6 别名遮盖 | 同类诊断，但独立控制 |
-| IPv4 169.254/16、IPv6 fe80::/10 链路本地 | 单独保留选项；建议默认遮盖，尤其 IPv6 地址可能编码 EUI-64/设备身份 | 默认遮盖 | 不把所有 ipaddress.is_private 的特殊网段误当 RFC1918/ULA |
-| IPv4 100.64.0.0/10 CGNAT | 不因“内网保留”自动放行，可由高级策略显式保留 | 默认遮盖 | 运营商共享空间并非 RFC1918 |
-| 回环、unspecified、RFC5737/3849 文档地址 | 默认保留（原契约）；命中 L1/用户显式敏感词仍保护 | 默认保留 | 协议与教学样本语义 |
-| CIDR 前缀、端口 | 在不是 L1 容器时保留真实数字，遮盖的地址旁可展示协议/掩码 | 默认保留，另有可选端口隐私范围 | 不损毁 TCP/UDP 路由分析；不捏造可计算公网位段 |
-| MAC 有厂商注册信息 | `{{MAC_...}}` 与可选明确的 public vendor 元数据；设备识别号不可直接给模型 | 默认整个 MAC 稳定别名，默认不披露厂商 | 公司识别价值不等于设备唯一身份 |
-| 随机/本地管理 MAC | `{{MAC_...}}`、标识 locally-administered，厂商 unknown | 默认别名 | 不把前三字节猜成真实硬件制造商 |
-| SSH public key / fingerprint | 默认遮盖，保留算法名称（RSA/ED25519 等） | 默认遮盖 | 公钥不是私钥，但可关联真实主机/用户 |
-| 日期、时间、时区、版本、媒体时间戳、错误码 | 保留 | 日期/时区可选保护，默认保留诊断时序 | 不能同手机号或 IP 混淆 |
-| 价格、原始全文 | 依用户任务，禁止未经授权新增出站内容 | stats_only 优先；费用显式 include_cost；全文仍需审查 | 文本语义不可能仅靠确定性规则完全匿名 |
+| `WORKSPACE` | `{{WORKSPACE_ab2cd3ef4gh5}}/src/app.py` | 工作区根路径，不与 WebSocket 混淆 | `WS` |
+| `HOME` / `PATH` | `{{HOME_ab2cd3ef4gh5}}/.ssh/config`、`{{PATH_ab2cd3ef4gh5}}` | 本地家目录 / UNC 或系统路径 | `PATH` |
+| `USER` | `/Users/{{USER_ab2cd3ef4gh5}}/work` | OS 账号或 SSH 登录用户名 | `USER` |
+| `Project` | `Project_ab2cd3ef4gh5` / `{{Project_ab2cd3ef4gh5}}` | 项目展示标题 | `Project` |
+| `IPV4` | `{{IPV4_ab2cd3ef4gh5}}/24`、`{{IPV4_ab2cd3ef4gh5}}:443`、`{{IPV4_ab2cd3ef4gh5}}.12345` | IPv4 地址；CIDR、端口、tcpdump 点分端口完整保留 | `IP` |
+| `IPV6` | `[{{IPV6_ab2cd3ef4gh5}}]:443`、`{{IPV6_ab2cd3ef4gh5}}%eth0` | IPv6（含 IPv4-mapped IPv6）；括号、端口、zone ID 保留 | `IP` |
+| `MAC` | `{{MAC_ab2cd3ef4gh5}}`（可选附 `vendor=...`） | 二层 48-bit MAC（冒号/连字符归一化为同一短码） | `HOST`（旧） |
+| `HOST` | `https://{{HOST_ab2cd3ef4gh5}}:8443/api/v2/status`、`HostName {{HOST_ab2cd3ef4gh5}}` | 域名 / 内网主机名 / 短主机名 | `HOST` |
+| `SSH_PUBKEY` | `ssh-ed25519 {{SSH_PUBKEY_ab2cd3ef4gh5}}` | SSH 公钥内容，算法保留在括号外 | `KEY` |
+| `SSH_FINGERPRINT` | `SHA256:{{SSH_FINGERPRINT_ab2cd3ef4gh5}}`、`MD5:{{SSH_FINGERPRINT_ab2cd3ef4gh5}}` | SSH 主机/密钥指纹，摘要算法保留在外 | `KEY` |
+| `EMAIL` | `{{EMAIL_ab2cd3ef4gh5}}` | 邮箱整体（不拆 `USER@HOST`，防审计关联同域） | `EMAIL` |
+| `URL` | `{{URL_ab2cd3ef4gh5}}`（仅无法安全拆解的兜底非凭据 URL） | 完整 URL 兜底 | `URL` |
+| `CUSTOM_TERM` | `{{CUSTOM_TERM_ab2cd3ef4gh5}}` | 用户自定义敏感词，不与 `TERM` 环境变量混淆 | `TERM` |
 
-内网地址保留的安全边界：这会向所选 LLM 服务暴露内部网络拓扑，因此 UI 应当明确提示；不是“内网地址不敏感”。仅在用户启用在线代理的诊断模式后独立生效，**不自动放宽审计分享**。对于已经保存过旧 mask_ips=true 的配置，可保留原严格语义并让用户明确选择新诊断 preset（避免升级偷偷放宽）；新启用默认诊断 preset 的规则按上表。用户可明确选用全地址遮盖。单独的开关可以为 IPv4/IPv6 设置不同值；原 mask_ips 保持向后兼容总控。
+表内短码仅展示合法字符与格式，非真实 HMAC 运算结果；不同类别实际派生值独立。
 
-## 4. IPv4/IPv6 识别与语义保持
+**统一类型注册表与完整前缀解析（P0）**：在 L0 公共模块（复用 `redaction_categories.py` 或独立小型 `privacy_alias.py`，禁止跨层反向 import）定义允许的 typed prefixes、新旧兼容集合、后缀长度、可逆性与字段允许类别；Python 转换器、`privacy_execution`、流式还原、JS 预览/生成脚本以同一契约为真源。当前 `_alias_kind(token).split('_', 1)` 会把 `CUSTOM_TERM`/`SSH_FINGERPRINT` 截为 CUSTOM/SSH，必须改为完整锚定匹配注册表并分离最后 12 字符；拒绝未知/截断/伪造前缀。流式缓冲最大长度从注册类型计算，按所有合法前缀的任意 chunk split 测试。旧 `WS`/`TERM`/`KEY`/`IP`/`SSH` 只读解析不是授权；没有可信源映射及本请求 grant 就拒绝恢复。不得使用同类别的新旧格式混淆授权。
 
-1. 使用解析器识别合法地址和前缀位数，而不是删除尾部正则边界；RFC1918 只包括 10/8、172.16/12、192.168/16，IPv6 ULA 是 fc00::/7。IPv4-mapped IPv6 要按其表示族标注，同时避免其中嵌入的 IPv4 被二次无序拆分；是否按映射地址范围保留需明确测试。IPv6 zone ID（%eth0）也是单独语义，接口名按自定义词/主机策略处理。
-2. 输出区分 `IPV4_` / `IPV6_`，旧 `IP_` 仍可识别并按现有作用域精确校验；不能因此接受其他接收方的历史别名。更新 engine、proxy、execution 唯一的别名/分类契约及 JS/统计消费者。
-3. tcpdump `10.20.30.40.12345 > ...` 先解析地址和十进制端口；非法五段 SSH 目标整体保护，而 v1.2.3.4、数字版本、媒体输出保留。不能一刀切将最后一段当端口。
-4. URL 和 SSH 复合对象：用户名/秘密字段仍保护。对于无凭据的内部 URI，目标是能显示内部主机地址但其私有 path/query 可被遮盖；先按结构拆解，保留 scheme/host/port 及必要分隔符。URI 含敏感参数时完整 L1 优先，绝不因内网白名单保留 token。旧整段 URL 规则若尚未安全分解，应宁可整体遮盖。
-5. 示例（**拟定输出，不是当前已部署效果**）：`10.20.30.40:443` 原样，`fd12:3456::7` 原样；公网为 `{{IPV4_abcdefabcdef}}:443` 与 `[{{IPV6_abcdefabcdef}}]:443`，CIDR 如 `{{IPV4_abcdefabcdef}}/24`。代号不是可路由地址，不得在模型侧当作真实地址执行 CIDR 位运算。需要公网拓扑时用安全的相等/组关系，不能伪造数值。
+- **复合结构拆解规则**：
+  - SSH 目标：`alice@10.20.30.40:2222` → 拆为 `{{USER_...}}@10.20.30.40:2222`（在线诊断保留 RFC1918 时）或 `{{USER_...}}@{{IPV4_...}}:2222`（全脱敏时），不再整段糊成 `{{SSH_...}}`（旧 `SSH` 前缀保留只读兼容）。
+  - 非凭据 URL：`https://api.fixture.internal:8443/v2/jobs?page=2` → `https://{{HOST_...}}:8443/v2/jobs?page=2`，前提是路径/query/fragment 经结构解析和 L1、PII、自定义词检查。含密码 DSN 示例 `postgres://canaryuser:CANARY_PASSWORD@10.0.0.5:5432/orders?sslmode=require` → `postgres://{{USER_...}}:<REDACTED:url_password>@10.0.0.5:5432/orders?sslmode=require` 仅在能证明剩余部分不含凭据的情况下允许。审计 strict 分享中含认证值的 URI 一律整体 MASK。若同时含敏感 query、Webhook 路径凭据、未知签名、解析/百分号编码歧义或不可靠片段，整段不可逆 `<REDACTED:url_secret>` 或 `<REDACTED:webhook_url>`。绝不把完整含 secret 的 URL/DSN 放入可逆映射；含 L1 占位的工具参数继续阻断，不能凭密码占位构造可执行命令。
+- **反例（明确不拆的前缀）**：不在前缀里区分 `PRIV_IPV4` / `PUB_IPV4` / `CGNAT_IPV4` 或 `INTERNAL_HOST` / `PUBLIC_HOST`，避免在 strict 审计分享时额外泄露网络拓扑属性。
 
-## 5. MAC 厂商信息：可保留公司，不保留设备唯一号
+### 2.3 不可逆 L1 凭据与 PII 语义标签表
 
-IEEE 注册机构分配 MA-L、MA-M、MA-S，分别涉及 24/28/36 bit 的地址块标识；所以前三字节 OUI 通常是 24 bit 注册组织信息，但并非对所有分配的精确厂商定位。公司归属是注册块 assignee（可能为网卡、虚拟化厂商、OEM 或组织），**不能证明设备品牌，更不能证明所在公司、用户、设备所有者身份**。
-
-建议处理：
-
-- 解析 colon、hyphen 和必要的受限结构化格式，同一 48-bit MAC 在同一 scope 输出一致设备代号，保持是否同一设备的信息；展示恢复只在有效本地受控 scope。不要在生产 wire 中发送完整 MAC 尾部。
-- 区分 I/G 位（unicast/group）和 U/L 位（universally/locally administered）。全零/广播、协议已知组播值在明确 allowlist 下保留，不把随机/本地管理地址 lookup 成厂商。
-- 对 globally administered unicast 可本地查表，按最长注册前缀匹配 MA-S(36)、MA-M(28)、MA-L(24)。数据库应离线随安装或手动更新、写清来源/版本；无数据库/无命中/私有注册不能反查时输出 unknown，不推断。
-- 可选择仅保留公开厂商名称（如 `MAC={{MAC_...}} vendor=<registry-assignee>`），或需要协议诊断时保留对应注册前缀、用代号替换设备位；**默认推荐名称 + 全设备别名**。审计分享默认不输出厂商信息，可独立开启。厂商名称本身也可能命中用户自定义词，此时按词规则保护。
-- 不调用第三方在线 OUI 查询服务发送完整设备地址，不在 LLM 规则中依靠猜测厂商。现在没有经验证的本地数据库，暂不引入运行时网络依赖，先实现正确分类与别名再评估本地表。
-
-官方资料：[IEEE MAC Address Blocks](https://standards.ieee.org/products-programs/regauth/mac/)、[IEEE RA EUI/OUI/CID Guidelines](https://standards.ieee.org/wp-content/uploads/import/documents/tutorials/eui.pdf)、[Public Listing](https://regauth.standards.ieee.org/standards-ra-web/pub/view.html)。
-
-## 6. 本机 OS 用户级持久短码、Fork、换模与授权
-
-**规则决定：在线发往任何 LLM 的同一类别、同一原值，在**同一台机器、同一实际 OS 用户**下均使用独立持久密钥 + OS 用户 principal 确定性派生同一短码；root 与其他用户不共用。不得绑定 session_id、分支、模型名、provider、endpoint、credential 或协议。** 用户需要不同 Session/Fork/模型对彼此继承的上下文保持语义一致。当前实现会因接收方/会话改变而换别名，属于待修设计问题。审计导出不改变：单包独立作用域（除非用户另行明确选择已有 recipient_scope），不复用在线机器 key。
-
-### 6.1 本机短码与身份
-
-- 本机用户身份指本机实际运行 xsgent 的 OS 安全主体（POSIX 有效 UID、Windows 当前进程 token 的用户 SID），不是 Web 浏览器昵称、模型账号、环境变量 USER 或固定用户名字符串。首次启用时为该主体生成 CSPRNG 256-bit 随机密钥，使用该用户现有私有数据根独立受保护文件或 OS 密钥存储持久化。密钥不能由机器号、MAC、用户名、Session、模型或 API Key 直接派生；真实 UID/SID 额外进入 HMAC 的长度前缀域隔离输入（用户盐，不是密钥）。同一个操作系统用户重命名不改变稳定 principal；sudo 后按实际有效用户区分 root，不能使用 SUDO_USER/USER 等可伪造变量代替。Windows 如无法安全获得 SID 或约束 ACL 则 fail-closed。不同用户、安装/机器各有 key；即使意外复制相同 key 给 root 与普通账号，principal 不同也应产生不同码。默认不复制密钥，不包含于配置同步、审计、普通导出、Release 或公开仓库。
-- POSIX 文件 0600、实际属主、regular file、拒绝符号/硬链接与不安全权限、跨进程排他初始化并原子提交/fsync；Windows 使用用户可访问的受限 ACL，能力无法核验时 fail-closed。密钥缺失时区分首次创建/既有状态损坏，不能在解析或读取失败后静默换 key；明确安全重置由用户确认，重置使所有旧短码及缓存失效。
-- 公式示例：`base32(truncate(HMAC-SHA256(K_local_user, LP("xsgent-llm-alias-v2") || LP(os_principal) || LP(category) || LP(canonical_value))))`。LP 为长度前缀编码，避免 principal/类别/原值组合歧义；key 和原始 UID/SID 永不出站，类别/值的匹配与大小写、Unicode/IP 格式规范集中定义。相同本机、OS 用户、安全密钥、类别/规范化值必为同一码，类别不同必需分别派生。现有 60bit/12 字符可兼容旧格式，但机器级生命周期更长，**建议新协议 96bit／20 字符**，待用户取舍；识别旧别名不代表允许恢复。有限哈希不能数学上保证绝无碰撞，检测出碰撞必须 fail-closed，不重编号或错误还原；不为极低概率另建全机明文数据库。若要证明跨独立会话全局唯一，另评估最小化无明文 full-digest 冲突登记，不默认维护。
-- 对不同文本形态（例如 DNS 大小写、IPv6 展开/压缩）是否归为同一实体必须显式定义；保留型信息不进入短码派生。需要精确执行值时优先保持原本格式和受控字段，不把多个不同原值无条件合并为不可精确复原的值。
-- L1 密钥、密码、私钥、Token 不生成可反查机器代号，始终只做不可逆遮盖。
-
-### 6.2 区分全机身份和操作权限
-
-| 所属对象 | 唯一职责 | 状态边界 |
-| --- | --- | --- |
-| MachineAliasIdentity（复用 RedactionScope HMAC 实现，加载本机 key） | 唯一、稳定地计算 typed alias，不依赖 session/model/receiver | 本机用户持久 key、可信 OS principal 和版本；不能持有可任意反查的全机明文表 |
-| Local mappings（内存中的当前上下文） | 从当前本地可信原始消息、工具结果、显式继承的 Fork 历史建立 alias ↔ 原值，检测冲突 | 仅保留完成当前会话和展示/工具恢复所需的明文映射；不用持久化全机明文索引，不授权访问其他会话 |
-| ReceiverGrant（复用现有 partition 的权限部分） | 过去实际接受的已签发别名集合、发包回执、协议思考块状态及 CallPrivacyBinding | 按实际 request/session/receiver/generation 检验使用授权；**不能参加短码计算**，不因知道另一个会话里同一码而具备读取其原文的权限 |
-| Immutable RequestView | 以当前 policy、可信本地内容生成本请求 wire，确定本请求合法 aliases 集 | 只有真实发送并接受才授予；未发送、被拒绝或不在本次快照中的别名不得恢复 |
-
-同机同 OS 用户跨会话/跨供应商同一别名允许外部接收方关联这些匿名标识，这是用户为 Fork 与长期排障连续性接受的取舍，不向外部宣称跨会话不可关联。不要错误地把本机稳定短码等同于可从 HMAC 逆算的加密密文：恢复依赖当前本地可信映射及授权，不是对短码解密。
-
-### 6.3 切换模型、Fork、重启与增量
-
-1. 同一个 OS 用户的 Session A 与 B、Fork、任意模型均读取同一个本机用户 key、使用相同 principal。新生成的类型别名无需复制旧 session grant；从本会话可信本地内容或用户明确 Fork 的历史重新签发相同别名。
-2. 换模型建立新接收方 grant，使用同一机器 alias 编码安全构造实际消息。已存在短码只在有当前可信原值映射及有效来源时允许再次授予；伪造/无权短码不能因为机器 key 相同而获得恢复。
-3. 实际发送并成功接受后，仅交集授予本次允许的别名；工具字段恢复遵循现有审批、沙箱与网络边界。若后来识别某值为 L1，把旧别名替换不可逆占位、撤销该值授权，接受前缀缓存失效。
-4. 正常重启加载同一安全 key，短码重算相同。映射从本地有权限的原始材料重建；无法找到可信原文的旧别名不自动解密。把本机持久 key 与短暂的可逆表分开；不能为跨重启体验保存全机明文密码映射。
-5. 增量脱敏结果按内容指纹、完整规则/已知秘密集合、本机用户 key generation/OS principal、实际 receiver/协议的授权快照复用，不能缓存明文或跨会话未经校验复用 grant。模型端 KV cache 仍由各服务自行管理，换供应商不保证命中同一物理缓存。
-6. 当前策略只适用于启用隐私代理的在线请求，未纳入 privacy 的 provider 不得让自动换模悄然外发原文；提醒使用者明确选择。严格审计分享完整扫描，独立命名空间/密钥。
-
-### 6.4 必测案例
-
-- 本机同一 OS 用户、同一原值：A(模型一) → B(其他 provider/账号/协议) → A，Session S1→S2、S1 Fork→S3、服务重启后，均输出完全一致类型短码；机器 key 不变、应用 version 更新不得造成非显式轮换。
-- 不同机器、不同 OS 用户（root 与非 root、Windows 不同 SID）、以及独立安装 key，同一原值输出不同；即使测试注入同一 key，只改变可信 UID/SID，也必须输出不同。伪造 USER/USERNAME/SUDO_USER、Web 昵称不得改变身份。复制 key 不应发生在普通安装同步或审计/发布。缺失损坏/不安全权限/并发首次启动失败闭环；显式轮换才新码。
-- 未发送、未被接受、伪造、来自其他会话但不存在当前有权限原值、过期或 L1 的别名全部拒绝恢复。Fork 经当前可信历史重新签发后，同一码可在新 receiver 本次请求内恢复。不能仅通过机器级确定性访问其他会话明文。
-- 同一类别/同一规范化值多次派生一致，不同类别不混，模拟截断冲突拒绝；保持旧格式只读识别与新格式长度守卫。L1 永不进映射。
-- 同一 receiver 增量添加消息，已脱敏前缀与工具 schema 逐字节不变；在重启加载同机 key / Fork 中相同原值短码不变，密钥/权限/规则改变必须重新核验。测本地 processing_ms 和 provider cache usage，不能将二者混同。
-- 不允许出站、日志、配置审计、错误、遥测中出现 key 或可逆表；严格 ZIP 不输出 machine alias 映射或机器 key。
-
-本节规定最终在线身份契约：**身份稳定性仅与本机用户密钥、真实 OS principal 和类别/原值有关；授权仍与当前请求及会话/接收方有关。** 现行生产代码尚未实施此修订。
-
-## 7. 在线与审计的开关、生命周期和顺序
-
-建议一套字段定义，多 profile 默认值，而不是两个实现：现有 `enabled`、`profile`、`providers`、`mask_ips`、`mask_project_titles`、`mask_custom_terms` 继续保留。拟新字段 `mask_private_ipv4`、`mask_private_ipv6`（诊断默认 false、strict 共享 true），`mask_link_local`（建议 true），`mask_macs`、`mask_ssh_identities`（启用 strict 在线建议 true），`show_mac_vendor`（诊断可选、strict 分享默认 false），L1 不可关闭。时间和费用继续使用明确的导出选项。仅显示常用独立开关，其余放高级设置；不是新增独立子系统。
-
-- 先识别结构字段/容器，再按原始文本偏移匹配；保留工具签名、协议 ID、enum、required 字段，不能为了替换破坏协议。敏感结构无法处理就 fail-closed。二进制等未支持输入保持现有阻断语义。
-- 先脱敏、后截断、再序列化/压缩/下载；文件名、JSON key/value、文本投影、附件预览使用一致策略，Unicode/CRLF 保真。规则加载和覆盖有界；扫描失败不可发送未处理请求或发布未检查档案。
-- **目标语义（用户最终修订）：在线 LLM 使用本机 OS 用户身份的统一持久短码命名空间，Session、模型、接收方均不参加短码派生。** 同一类别、同一原值跨 Session、Fork、provider/账号换模及正常重启保持同一短码；不同机器/OS 用户/安装身份默认独立。接收方仅用于使用授权，当前实现须按第 6 节修订。统计只记录类别/数量/耗时，无明文、真实映射或原始 secret。policy 改动必须同步至新请求快照，已有已发送的别名不能因此自动泄露。
-- 本地展示精确还原；工具调用仅现有白名单，不能将地址、MAC、SSH 或 URL 别名的恢复当作网络访问授权。L1 或未知、伪造、跨 scope、过期别名永不恢复。
-- stats_only 通过白名单不输出正文，full_text 即便全规则通过仍是相对保护而非匿名保证；对外分享单独确认。
-
-
-## 8. LLM 增量脱敏与模型缓存（性能基准与优化约束）
-
-在 v0.32.1 源码的真实 `transform_outbound_request` 上，以约 4 KiB/条的合成技术消息、一个工具 schema、同一接收方 scope、3 次重复跑 strict；未请求模型、未网络传输。以下为开发环境耗时中位数（非实际模型 SLA、非 token 换算）：
-
-| 原文本体积 | 低命中日志（仅 schema 命中 2） | 混合敏感日志 |
-|---|---:|---:|
-| 约 35 KiB | 70.7 ms | 81.1 ms |
-| 约 130 KiB | 297.0 ms | 248.1 ms |
-| 约 513 KiB | 868.4 ms | 1,143.8 ms |
-| 约 1 MiB | 2,730.6 ms | 2,401.1 ms |
-
-本机样本说明重复扫描完整消息的成本比短码命中数更值得测量；实际工具数量、语言、敏感词规则、消息分布、CPU 与上下文长度均影响结果。不能把 256K tokens 固定换算成字节或宣称真实用户延迟等于此基准。
-
-建议安全增量优化：保留已脱敏的稳定历史段/工具 schema 结果和精确的依赖标记，新增/变更段按规则扫描。缓存键纳入内容身份、完整 policy/规则 revision、已知凭据值集合的私有指纹、provider+credential+endpoint+protocol+session、scope generation；已知秘密扩展或规则/作用域变化必须使相关缓存失效，并且完成请求级 L1 确认及受控别名授予。优先复用现有上下文快照，缓存有界、不落盘明文、不保存凭据映射、无内容时序漂移，不改变真实发包才计量的口径。增量与全量对同输入做逐字节差异测试，分开记录扫描、HMAC/仲裁、序列化和还原耗时。MAC 厂商查询使用本地索引，不增加网络路径。先用现有 privacy/request_checked.processing_ms 采集 P50/P95，测出缓存收益后才决定是否上线；不可为提速放松 L1 或跳过变化后的重新校验。
-
-模型侧 prompt/KV cache 与本地脱敏计算缓存是两回事。启用/关闭代理、规则改变已发送的历史、切换 provider/credential/endpoint/protocol、scope 重置或 Web 重启，都会因前缀 token 变化可能触发模型冷缓存；已经外发的明文不会被事后开关撤回。当前正常绑定会话的同一 receiver/generation 稳定别名可以保留后续未变前缀；目标改为本机级稳定短码，接收方使用授权独立，缓存仍按 receiver 与 policy 隔离。无显式会话上下文的独立请求不会保证跨请求相同 scope。优先新会话起手固定策略，如需修改安全策略必须接受缓存损失；不能为 cache 保留敏感明文。测试应比较相同策略新增消息前后的精确 wire 前缀、工具 schema 与 provider usage 的可用观测，分别测本地 processing_ms 和服务端缓存命中率，禁止把本地缓存命中当成模型缓存命中。
-
-
-
-## 9. 实施批次与验收
-
-1. **P0**：standard/strict 全部 L1 URL 参数保护（包括相对 URI、重复/百分号编码/转义/粘连），结构化凭据回归；带标签的手机号/籍贯。不可将在线恢复链路用作密码恢复。
-2. **P1**：复用 RP-02/03/05 实施 IPv4/IPv6 分类、内网独立开关、点分端口和 MAC 两种分隔符；覆盖在线和审计，先设备别名与 I/G/U/L 分类，厂商本地数据库单独可选；不增加远程查询。
-3. **P1**：路径/Email/Unicode 与短主机、脱敏后截断；同一复合对象保持诊断结构。全链路跨 Windows/Linux、协议请求/响应、真实浏览器导出。
-4. **门禁**：现有 48 个合成样本（18 strict xfail）按修复组转为普通通过；新增分别运行 LLM 出站和 strict ZIP 的配对样本，证明 private IP 在线保留/分享遮盖、IPv4/IPv6 不混、MAC vendor 不能推测、凭据不可恢复、技术数字不误伤。Mock 真实模型协议请求及模拟响应，不需要付费模型或明文用户日志。公开仓库只提交虚构 canary 与机制；已知用户日志继续私有。
-
-审查需要确认的三处产品取舍：
-- 现有在线启用者迁移保留旧严格行为，还是统一切换到保留 RFC1918/ULA 的诊断默认？我建议前者，避免升级无声放宽；
-- IPv4/IPv6 链路本地、CGNAT 是否需要各自保留选项？我建议高级可选、默认遮盖；
-- MAC 厂商是否显示真实公开注册组织名称？我建议在线可选开启、strict 分享关闭，优先全设备别名 + 厂商名称，而非直接暴露 MAC 前缀。
-
-本稿只供审查：尚未改变生产脱敏规则或配置、未发布。
-
-
-
-### 9.1 可直接开发的最小批切（不重写现有 Harness）
-
-| 批次 | 主要改动文件 | 验收与停止条件 |
+| 标签 | 覆盖对象 | 说明 |
 |---|---|---|
-| RC-A P0 | L1 识别，RP-01/04/08 的 credential 容器：src/xsgent/redact_engine.py、redaction_categories.py；standard/strict 共用 URL 敏感 query 解析、标签化 PII，协议消费者同步 | 相对/绝对 URL、重复/编码值、认证头、Cookie、密码、手机号/籍贯合成 canary；L1 不入映射，技术数字不误伤 |
-| RC-B P0 | 本机持久短码 key loader、RedactionScope、PrivacyScope.partition、CallPrivacyBinding；src/xsgent/privacy_proxy.py、app/privacy.py、llm.py、agent/privacy_execution.py；接收方 partition 只控制使用授权，machine identity 由本机密钥决定 | A→B→跨供应商 C→A、跨 Session、Fork、重启同码；独立 key 不同码；未知/跨会话未授予/旧代际拒绝，安全文件初始化及碰撞处理通过 |
-| RC-C P1 | RP-02/03/05/06/07/08：redact_engine.py、app/audit/redact.py、config.py；IPv4/IPv6 alias 类型、私网独立开关、点分端口、MAC 分类/离线厂商、短主机、路径邮箱和 Unicode；先脱敏后截断；Web 设置 CAS | 在线 private 保留、审计遮盖；公开 IP 类型正确、port/CIDR 与 PTS/DTS 保真；MAC 分隔符一致、local vendor unknown；旧规则/前后端协议类别测试通过 |
-| RC-D P1 | 复用 RequestView、现有上下文快照；privacy_proxy.py 增量安全段缓存和 L1 known secret 集合失效，llm.py 真实发包绑定和计量；不得创造新持久库 | 全量/增量对同一输入 wire 逐字节相同；追加新内容尾部处理，规则/secret set 变化触发重新核验；有界内存，取消/重启安全；性能配对测试证实收益 |
-| RC-E 验收 | tests/test_strict_sharing_canaries.py、test_0047_privacy_outbound.py、test_0047_privacy_execution.py、test_0047_privacy_local_text.py、test_redaction_categories.py、test_audit_export_scope.py 等；新增 key/Fork/cache 专项；Web/browser 与 native CI | 18 个 xfail 修成真正 pass；所有旧正例/反例守卫、真实模拟 wire 与 ZIP E2E；实际用户重导出私有复验，不上传真实日志。未经证明的功能保持禁用 |
+| `<REDACTED:private_key>` | PEM 私钥块、`kubeconfig` 中 `client-key-data` | 真实非对称私钥 |
+| `<REDACTED:jwt>` | `eyJ...` 三段式 JWT | 让 LLM 知道应排查 `exp`/`iss`/签名 |
+| `<REDACTED:bearer_token>` | `Authorization: Bearer ...` 与独立 `Bearer ...` | 区分于普通 KV secret |
+| `<REDACTED:cookie>` | `Cookie:` / `Set-Cookie:` 头值 | 区分会话 Cookie 与 API Token |
+| `<REDACTED:url_password>` | `scheme://user:pass@host` 中的密码段 | 保留 URL/DSN 结构上下文 |
+| `<REDACTED:url_secret>` | 含敏感 query 参数的绝对 URL 与相对 URI（`standard`/`strict` 共用） | 含重复参数、百分号编码、方法粘连、转义 `\n` 边界 |
+| `<REDACTED:webhook_url>` | Path 型密钥 Webhook（企微/钉钉/飞书/Slack/Discord） | 密钥在路径段而非 query，必须按 L1 整段遮盖 |
+| `<REDACTED:api_key_sk>` / `<REDACTED:github_token>` / `<REDACTED:slack_token>` / `<REDACTED:google_api_key>` / `<REDACTED:aws_key>` | 既有固定前缀云/平台密钥 | 保持既有标签兼容 |
+| `<REDACTED:gitlab_token>` / `<REDACTED:hf_token>` / `<REDACTED:npm_token>` / `<REDACTED:pypi_token>` / `<REDACTED:tailscale_key>` / `<REDACTED:stripe_key>` | 新增生态固定前缀（`glpat-`、`hf_`、`npm_`、`pypi-AgEI`、`tskey-auth-`/`tskey-api-`、`sk_live_`/`rk_live_`） | 根据已验证格式/长度/字段识别；必须配正反样本，不假设零误报。格式识别不代表 token 有效 |
+| `<REDACTED:secret>` | 其余 KV 凭据、已知凭据值全局匹配、含 L1 的重叠合并 | 通用兜底 |
+| `<REDACTED:phone>` / `<REDACTED:address>` / `<REDACTED:id_card>` / `<REDACTED:passport>` | 带显式字段标签/结构化字段的手机号、籍贯/住址、身份证/护照号 | 不可逆；号码格式识别必须有上下文，不因裸 11/18 位数字或技术 ID 命中，截断/格式不完整的显式证件字段仍保守保护 |
 
-### 9.2 增量处理具体算法
+**L1 扫描优先级**：凭据字段、已知秘密集合、认证 header、结构化 URL 请求目标及已知 Webhook 服务的路径型凭据，在 standard/strict 两种模式下统一不可逆检查；有明确登录/secret 语境而难以识别具体类型时用通用 `<REDACTED:secret>`。保留 provider 实际传输认证，但绝不能把它加入 prompt、schema 或日志。不要为了语义细分把原值、数值后缀或真实长度留给模型。新标签写入前后端唯一类别源及测试。
 
-1. 冻结 policy / local_user_key_generation / os_principal / protocol / receiver / 可信 session revision。
-2. 遍历当前不可变消息与工具定义，检查稳定内容指纹；新/改变项提取结构化已知凭据，其余复用先前安全依赖摘要。在请求范围聚合有效 known-secret 集合，不能忽略新增凭据曾出现在历史中的风险。
-3. 如果 known-secret 集合、policy、key generation 或规则类型发生改变，失效相关旧段；无法证明影响范围时全量重扫。其余已成功处理且内容未变的稳定段直接复用脱敏文本、类型与安全计数。不得以“过去明文已经发出”为依据复用明文前缀。
-4. 新/变化段走相同确定性引擎；合并成不可变 RequestView，在协议边界做 L1 与结构检查、当前合法别名合集。实际响应已接受才授予当前请求所包含的合法别名。不得用缓存命中替代授权或协议校验。
-5. 缓存按内容指纹/完整策略/已知凭据集私有指纹/本机用户 key generation/OS principal/实际接收方协议与授权快照校验，使用现有上下文 owner；限制内存与清理生命周期，不保存明文凭据映射，不新增跨会话全局反查库。
-6. Session / Fork / 供应商切换可重算同一码，但切换接收方授权必须按实际 wire 更新；重启 key 同一，缓存可冷启动，未知老别名不擅自恢复。审计导出完整独立 scan。
+## 3. 识别与动作分离：默认策略矩阵
 
-### 9.3 执行命令与交付条件
+同一实体识别器跨在线 LLM 与审计导出共享；动作由冻结 `RedactionPolicySnapshot` 决定（`PRESERVE` / `ALIAS` / `IRREVERSIBLE` / `BLOCK`）。**`PRESERVE` 策略不生成占位 span**，保证 L4 用户自定义词仍可显式覆盖默认保留的内网地址。
+
+| 对象 | 在线 LLM（新启用诊断模式） | 审计 `strict` / `full_text` 分享 | 存量 `mask_ips=true` 迁移 |
+|---|---|---|---|
+| L1 真实凭据、URL 敏感 query、Webhook URL | 强制 `IRREVERSIBLE`（不可关闭） | 强制 `IRREVERSIBLE` | 强制 `IRREVERSIBLE` |
+| 带标签 PII（手机/住址/证件） | 默认 `IRREVERSIBLE`（独立开关 `mask_labeled_pii`） | 默认 `IRREVERSIBLE` | 默认 `IRREVERSIBLE` |
+| 公网 IPv4 / 非 ULA 全局 IPv6 | `ALIAS`（`IPV4` / `IPV6`） | `ALIAS`（`IPV4` / `IPV6`） | `ALIAS` |
+| RFC1918 IPv4（`10/8`, `172.16/12`, `192.168/16`） | **默认 `PRESERVE`**（独立开关 `mask_private_ipv4=False`） | 默认 `ALIAS`（`True`） | **保持 `True`（零静默放宽）** |
+| IPv6 ULA（`fc00::/7`） | **默认 `PRESERVE`**（独立开关 `mask_private_ipv6=False`） | 默认 `ALIAS`（`True`） | **保持 `True`（零静默放宽）** |
+| 链路本地（`169.254/16`, `fe80::/10`）与 CGNAT（`100.64/10`） | 高级可选，**默认 `ALIAS`**（防 EUI-64 与运营商共享段误放行） | 默认 `ALIAS` | 默认 `ALIAS` |
+| 回环、unspecified、RFC5737/3849 文档地址 | 默认 `PRESERVE`（L1/L4 仍优先） | 默认 `PRESERVE` | 默认 `PRESERVE` |
+| MAC（全局单播 vs 本地管理/随机） | 默认 `ALIAS`（`MAC`）；可选 `show_mac_vendor`（本地表，无表时 `unknown`；随机/本地管理固定 `unknown`） | 默认 `ALIAS`，`show_mac_vendor=False` | 在线 `strict` 默认开启 `mask_macs=True` |
+| 全零 / 广播 / 明确列入固定公开标准地址白名单的组播 MAC（如特定 STP/LLDP） | `PRESERVE` | `PRESERVE` | `PRESERVE`；未知组播默认遮盖，不 blanket 放行全部 IPv4/IPv6 multicast |
+| SSH 公钥 / 指纹 | 在线 `strict` 默认 `ALIAS`（`SSH_PUBKEY` / `SSH_FINGERPRINT`） | 默认 `ALIAS` | 在线 `strict` 默认开启 `mask_ssh_identities=True` |
+| Project / CUSTOM_TERM / WORKSPACE / HOME / PATH / USER / EMAIL | 按既有独立开关 `ALIAS`，路径后缀/必要诊断语义保留 | 默认独立导出 scope `ALIAS`；邮箱整体、未知路径保守保护 | 保留各项旧开关行为 |
+| 主机、绝对/相对 URI 非 L1部分 | typed alias 或确认安全的结构片段保留；公开文档白名单 | 更严格，默认掩码 | 不放宽已有全 URL 隐藏 |
+| CIDR 前缀、端口、时间戳、`PTS`/`DTS`、版本号、UUID、错误码 | `PRESERVE`（非 L1 容器内，显式 L4 仍覆盖） | `PRESERVE`，日期/时区和端口可由用户另选隐藏 | `PRESERVE` |
+| 费用与内容级私有信息 | 仅任务需要的文本/计量；无授权不新增外发 | stats_only 优先，include_cost 显式控制；full_text 不保证匿名 | null 不等于零，不误报内容保密 |
+
+- **总开关真值表**：`mask_ips=False` 只关闭 IP 识别类别的默认 ALIAS，不关闭凭据、URL/SSH/WORKSPACE、自定义词等保护；相关容器仍可能整体遮盖。`mask_ips=True` 且子开关为 `None` 时旧配置继承 `True`（零静默放宽）；新启用诊断 preset 则明确写入 `mask_private_ipv4=False`/`mask_private_ipv6=False`，不是将缺省 `None` 错当 false。用现有设置 CAS/持久策略版本区分旧配置与新 preset，确保证重启后不变；严格导出自有独立开关，不受在线保留影响。
+- `IPv4.port` 只在明确 tcpdump/endpoint 上下文解析有效四段地址+0–65535 端口；五段畸形 SSH 目标保守整体保护，版本号/数字日志不裁断。IPv4-mapped IPv6 按表示族标为 IPV6 并明确映射地址的内部/公网判定；zone ID 可保留安全的协议接口信息，但私人接口名仍受配置规则保护。
+- MAC 本地表使用 IEEE MA-S/MA-M/MA-L（36/28/24 bit）最长前缀；I/G 区分单播/组播，U/L 区分本地/全球管理。随机、局部管理或无有效表项为 unknown，不能猜测厂牌。厂商是公开注册组织而非设备所有者、型号或真实制造商；默认不向 strict 分享曝光公司。IP/MAC 的标准化身份不能混淆真实工具执行原文。只在用户启用时使用经过验证的本地厂商表，版本/来源明确，无表不请求外网。参考 [IEEE 注册机构地址块](https://standards.ieee.org/products-programs/regauth/mac/) 与 [公共登记列表](https://regauth.standards.ieee.org/standards-ra-web/pub/view.html)。
+
+## 4. 本机 OS 用户级持久短码与三权分立
+
+### 4.1 密钥文件与 Principal 域隔离（`src/xsgent/privacy_identity.py`）
+
+- **唯一用途**：本机该 OS 用户的持久 HMAC 密钥（秘密随机 key，不是公开 salt）；真实 UID/SID 作为额外域隔离字段。避免外部仅凭公开 hash 字典反推，保证同机同用户跨 Session、Fork、模型、provider、正常重启的短码稳定；相同 key 被复制到不同机器/相同 principal 可能同码，因此禁止自动同步密钥。不声称 HMAC 可以反向解密，恢复依靠上下文映射。
+- **真实 OS Principal**：
+  - POSIX：`f"posix-euid:{os.geteuid()}"`（严禁读取 `USER`/`USERNAME`/`SUDO_USER`/`LOGNAME`）。
+  - Windows：通过 `OpenProcessToken` + `GetTokenInformation(TokenUser)` 获取当前进程 SID 字符串 `f"win-sid:{sid}"`；无法安全获取 SID 或校验 ACL 时 fail-closed。
+- **安全落地**：路径 `xsgent_home() / "privacy_master.key"`（32 字节 CSPRNG 原始密钥 + 版本/代际元数据，绝不写入 `config.toml`、审计包、导出或日志）。
+  - POSIX 强校验：可信用户私有父目录（权限、属主；不可由其他用户改写、不跟随不受信符号链接），`O_NOFOLLOW` 打开、`fstat` 必须为普通文件、`st_uid == os.geteuid()`、`stat.S_IMODE(st_mode) == 0o600`、`st_nlink == 1`；排他锁自身也需验证，初始化采用 O_EXCL/可信锁+临时文件 `fsync` + 原子提交（同根 fsync），竞争进程重读获胜 key。Windows 采用实际 token SID 及可验证的私有 ACL，不能把 POSIX 0600 作为 Windows 权限证明。
+  - 采用一个版本化原子 key record + 已初始化标记或现有可信安装/profile 元数据区分真正首次缺失与已有 key 被删除/损坏/权限异常。半完成初始化有明确定义的恢复，不丢弃已经使用过的 key；旧 key 损坏、不安全权限、原本已初始化却缺失均 fail-closed，不自动生成新 key。正常 CLI / Web / 用户级常驻服务必须使用同一实际 principal 与同一配置根；刻意独立 profile 可以独立 key。临时 UID 服务（例如 DynamicUser）不是稳定用户，未显式设计前不宣称支持。
+  - 显式重置接口 `rotate_local_user_key()`：需用户确认，轮换密钥、递增 `key_generation` 并失效全部旧缓存与授权。
+- **派生公式**：
+  $$\text{code} = \text{base32\_lower}\big(\text{HMAC-SHA256}(K_{\text{local\_user}},\ \text{LP}(\text{"xsgent-llm-alias-v2"}) \parallel \text{LP}(\text{os\_principal}) \parallel \text{LP}(\text{category}) \parallel \text{LP}(\text{canonical\_value}))[:8]\big)[:12]$$
+  （截取 HMAC 前 60 bit：标准 Base32 对前 8 字节编码后截取前 12 个字符并小写，不把 64 bit 说成 60 bit。`HOST` 小写、`MAC` 小写冒号、`IPV6` 规范压缩、必要时 `IPV4` 规范十进制后参与派生；规则版本固定，不能随普通软件升级而重置。值和 principal 均不进入日志或 telemetry。
+
+### 4.2 身份、局部映射与接收方授权解耦
+
+| 对象 | 职责 | 状态与安全红线 |
+|---|---|---|
+| `MachineAliasIdentity` | 加载本机用户 key 与 OS principal，确定性派生 typed alias | 不绑定 session/model/receiver；不持有全机明文反查表 |
+| `LocalSessionMapping` | 仅在内存中基于当前会话可信原文、工具结果、显式 Fork 历史构建 `alias ↔ raw` | 检测截断碰撞立即 fail-closed；重启后仅从本地有权限会话历史重建，找不到可信原文的老短码拒绝恢复 |
+| `ReceiverGrant` | 改造 `PrivacyScope.partition`，维护单 `(session_id, provider, endpoint, credential, protocol)` 的已接受 `confirmed_aliases`、思考块状态与 `CallPrivacyBinding` | **不参与短码计算**；仅在请求实际发送并被接受后授出本次交集别名；跨会话、未发送、伪造、过期或 L1 别名一律拒绝恢复 |
+
+**规范化与精确恢复必须区分（P0）**：同一规范实体的多种原始表示属于同一 alias（例 `02:1a:2b:3c:4d:5e` 与 `02-1A-2B-3C-4D-5E`），当前 `RedactionScope.alias_for` 的碰撞检验对非 HOST 原始字串不同即报错，合成实测确认。改为比较明确的 `canonical_entity`，不把等价格式误判为冲突：实体表保存可验证规范值，展示需要原始格式时使用当前 occurrence 的可信表示；执行字段若要求精确原字串，使用当前已授权的 occurrence 或该字段允许的规范格式，不确定则拒绝恢复。`IPV6` 规范化不吞 zone ID/端口，不把 public/private 或不同网段/对象错误归并。真正不同 canonical entity 同一码继续 fail-closed；不新增全机碰撞表。
+
+跨模型/Session/Fork：从当前有权的本地原文或明确继承历史重建映射，在实际接受的新请求内重新授予相同短码；若用户把 provider 加入排除名单或自动换模至不受保护接收方，先按现有明确用户授权判定并展示未保护状态，不允许自动路由悄然将受保护历史原文外发；不能把旧 receiver 的 grant 自动复制给新 receiver。非同一 OS 用户不共享代号。重启仍加载同一 key，无可信原文的旧别名拒绝，不能反向解密。用户接受同机同用户的外部相关性。自动模型换到不受隐私策略保护的 provider 时，必须明确告知/按既定用户策略阻断，不能悄悄发送原文。
+
+审计导出继续独立：单包临时随机密钥 `RedactionScope(purpose="export")`，绝不读取 `privacy_master.key`；stats_only 白名单投影，full_text 逐成员完整扫描，先脱敏后截断和压缩。原始会话不被改写，不把成功计数当作全面匿名保证。
+
+## 5. 在线增量脱敏缓存与失效协议
+
+**用户决定：只对新增或变化的 LLM 上下文增量脱敏，复用已经安全处理的历史段。** 不能因旧明文曾经外发而重新原样发送；启用/变更隐私策略时须安全重建受影响前缀。独立的 strict 审计仍完整扫描。
+
+### 5.1 双层缓存：内容转换与出站授权分开
+
+| 层 | 作用、键及边界 |
+|---|---|
+| A：已脱敏内容段缓存 | 现有 session/context owner 下的有界、纯内存 LRU。键 = `H(item_content_digest, complete_policy_digest, known_secrets_fingerprint, key_generation, os_principal_hash, canonical_schema_revision)`；完整 policy 包含 profile、全部开关、规则、工作区/Project、已知 secret 集合等，不只看自定义规则 revision。指纹用有域隔离的 keyed digest，绝不对外暴露或以未加 key 的秘密哈希作遥测。**不绑定 receiver、模型、endpoint 或协议**，如内容/规则适用同样则换模可复用。保存安全转换、计数、受控本地映射引用及候选 alias，不持久化明文凭据/全机反查表。 |
+| B：接收方协议及授权 | 依现有 receiver/session/request/attempt/协议处理 schema 适配、thinking/opaque 字段、序列化、真实出站前 guard、`aliases_in_wire` 与实际接受后的 `confirm_issued`。receiver/protocol 变化要刷新 B 并重新校验一致性，不因 receiver 变化自动丢弃仍安全的 A。切换后的实际有效 policy / secret set 若变化仍失效 A。 |
+
+### 5.2 请求与失效流程
+
+1. 冻结本机 key generation、真实 OS principal、完整 policy、可信本地消息与接收方协议；识别新增/变更 item，不能仅相信客户端 message ID。
+2. 结构化已知凭据在请求范围内聚合，以可验证的安全依赖摘要复用未变 item 的提取结果。新增/移除的凭据可能在旧历史以无标签出现，known-secret 集合变化时失效受影响旧段；无法证明范围时全量重扫。L1 不能因 A 命中而绕过。
+3. policy/key/规范化版本/可信原文 revision 更新、历史压缩/重排/修改、附件/Schema 实际变化，重新处理相关段。新增内容只走统一引擎；A 命中复用安全文本、类型计数、当前合法映射引用，保持前缀逐字节一致，缓存错误/超限采用完整安全扫描或 BLOCK。
+4. 组装不可变 RequestView；B 无条件完成本请求协议和 L1 边界检查（不能直接送缓存好的完整 wire），实际被接受的 wire 交集才授予当前 receiver/request 的 alias。失败、取消、未发包不得确认授权。缓存撤销无需要恢复权限的副作用。
+5. 纯内存有界管理、关闭/Fork/重连/轮换按现有 ownership 清理。Fork 可从明确继承的可信历史重算同一代号，不未经校验复用对端 grant。正常重启本机 key 不变，A/B 冷启动允许但短码仍稳定。不新增明文持久缓存。
+
+### 5.3 已测性能与门禁
+
+现有 v0.32.1 合成日志、真实 outbound transform（约 4KiB/条、同一作用域重复三次、1 个工具 schema、无网络）实测中位数：
+
+| 输入原文 | 低命中 | 混合敏感值 |
+|---|---:|---:|
+| ~35 KiB | 70.7ms | 81.1ms |
+| ~130 KiB | 297.0ms | 248.1ms |
+| ~513 KiB | 868.4ms | 1143.8ms |
+| ~1 MiB | 2730.6ms | 2401.1ms |
+
+样本说明完整扫描而非 HMAC 更可能是瓶颈，不是用户实机 SLA。以同一个实现跑全量与增量逐字节对照，分别记录 32/128/512/1024KiB，0/高敏感值密度，1/20/53 个 schema，追加/编辑/换模/压缩/known-secret 变化。要测**完整出站转换**（含凭据聚合、protocol guard、实际接受记账），不是只测 regexp/HMAC。目标是重复追加时 P50/P95 明显改善且安全结果不退化；没有收益就不扩大缓存机制。
+
+本地 `privacy/request_checked` 记录安全段命中/失效、扫描字节/耗时、L1 重新验证及阶段计数，读取远端实际 provider prompt cache usage 分开呈现。**本地安全段缓存不代表远端 KV cache 命中**；同供应商同策略的旧脱敏 prefix 必须逐字节稳定，跨供应商可能冷启动，策略/key/L1 变化必须接受一次安全前缀重建，不能为了命中率保留明文。
+## 6. 最小实施批次（RC-A → RC-E）与验收门禁
+
+| 批次 | 核心改动文件 | 验收与停止条件 |
+|---|---|---|
+| **RC-A (P0)** | `AGENTS.md`、`redact_engine.py`、`redaction_categories.py`、`web/static/js/redact_preview_state.js`、`web/static/js/redaction_categories.js` | `standard`/`strict` 共用 L1 URL/相对 URI 敏感 query、Webhook URL、固定前缀生态 Token、语义化 L1 标签与标签化 PII（`phone`/`address`/`id_card`）；L1 永不入映射，技术数字零误伤 |
+| **RC-B (P0)** | 新增小型 `privacy_identity.py`；公共 alias 类型注册表；修改 `privacy_proxy.py`、`app/privacy.py`、`llm.py`、`agent/privacy_execution.py` | 本机 OS 用户持久密钥 + UID/SID 域隔离；三权分离；多段前缀完整解析与旧 12 字符识别；MAC/IPv6 规范实体与 occurrence 区分；跨 Session/Fork/换模/受管 CLI/Web/重启/更新回滚同码，root 与普通用户隔离，未授予/L1 拒绝恢复 |
+| **RC-C (P1)** | `redact_engine.py`、`app/audit/redact.py`、`config.py`、Web 设置项 | IPv4/IPv6 独立前缀与私网/链路本地/CGNAT 开关（存量 `mask_ips=True` 不静默放宽）；点分端口、映射 IPv6、zone ID；MAC 冒号/连字符归一化与 I/G+U/L 分类；SSH 目标与非凭据 URL/DSN 结构拆解；路径内邮箱、短主机、先脱敏后截断 |
+| **RC-D (P1)** | `privacy_proxy.py`、`llm.py` | 有界内存 A 内容段 / B 当前请求授权分开；known-secret/完整 policy/key revision 失效；全量 vs 增量逐字节一致及完整 outbound 基准；真实接受记账和协议检查不可绕过 |
+| **RC-E (验收)** | `tests/test_0047_rc_rule_contract.py`、既有 `tests/test_0047_*.py`、`tests/test_redaction_categories.py`、`tests/test_audit_*.py`（及 v0.33.0 `test_strict_sharing_canaries.py`） | 全量正则/配对在线与审计测试、跨会话/Fork/换模/重启/缓存专项、18 个 strict xfail 归零 |
+
+### RC-B / RC-D 必过补充用例（验收不留歧义）
+
+| 编号 | 真实入口或合成路径 | 断言 |
+|---|---|---|
+| B01 | 同一 OS user：Session A → Fork/Session B → 同/跨 provider 换模 → A → 重启 | 每种类型同值短码保持一致；不同实际 euid/SID（包括相同测试 key）必异；伪造 USER/SUDO_USER/Web 昵称不改变主体 |
+| B02 | Linux 实际 managed launcher 的 CLI 与受管 Web child、同一用户服务无交互登录、更新/回滚到同 alias protocol 两个合成版本 | 同一 profile/key/principal 的实际 outbound alias 一致，程序版本切换不动 key；实际不同 root/普通用户隔离；临时 UID 或独立其他 profile 明确边界，不声称跨平台真实验收已过 |
+| B03 | 真正碰撞注入 vs 规范化变体（冒号/连字符 MAC，多种 IPv6、大小写 DNS）、多段前缀所有 chunk split | 规范实体同码不误拒；真实不同实体同码拒绝；旧 `IP/WS/SSH/KEY/TERM` 可以识别但无受信来源不还原；`a1...` 非法 base32 拒绝；`SSH_FINGERPRINT`/`CUSTOM_TERM` 不截断 |
+| B04 | 无授权旧短码、其他会话/接收方、失败发包、过期、用户明确 Fork 的可信历史 | 只授予实际接受请求的合法别名交集；已获准继承可重新签发，与键稳定性无关；L1 永不还原/离线误猜不允许 |
+| B05 | 并发首次创建、错误文件权限/owner/symlink/hardlink、损坏/删除、显式轮换 | 原子唯一 key，错误 fail-closed，不泄漏 key，不自动轮换；轮换撤销缓存和旧 grant |
+| D01 | 增量 append、消息编辑、schema 变化、规则/新已知凭据、压缩/切模型/重启 | 安全转换等价全量，旧安全前缀逐字节不变；secret set 变化必须重扫相关段；receiver 只刷新 B，未变 A 复用；实际协议有差别仍逐次 guard |
+| D02 | 审计导出各成员、在线完整 request/response、结构化字段/流式恢复、PII/数字误报 | 同一识别而独立 scope；原始记录不改写，L1 不可逆；严格 ZIP 全量 canary 扫描与 CRC/SHA/JSONL 正常 |
+
+### 执行验证门禁
 
 ```bash
-uv run pytest -q tests/test_strict_sharing_canaries.py tests/test_audit_1230_privacy_regressions.py \
-  tests/test_0047_redact_engine.py tests/test_0047_privacy_outbound.py \
-  tests/test_0047_privacy_execution.py tests/test_0047_privacy_local_text.py \
-  tests/test_0047_privacy_ui_stats.py tests/test_audit_redaction_contract.py \
-  tests/test_audit_export_scope.py tests/test_redaction_categories.py \
+uv run pytest -q tests/test_0047_*.py tests/test_redaction_categories.py \
+  tests/test_strict_sharing_canaries.py tests/test_audit_1230_privacy_regressions.py \
+  tests/test_audit_redaction_contract.py tests/test_audit_export_scope.py \
+  tests/test_managed_install.py tests/test_cli_web_update_e2e.py \
   tests/test_layering.py tests/test_architecture_contracts.py
 uv run ruff check .
 uv run pyright
@@ -223,10 +225,15 @@ node --test tests/js/*.test.mjs
 uv lock --check
 ```
 
-以上需另加本机 key / 跨会话模型 / 增量缓存 / 实际导出成员专项；实际 Linux/Windows/Chromium CI 必须运行。记录 P50/P95、受控缓存命中/失效原因、输入字节数，远端缓存使用按实际 provider usage 分开报告。任何 P0 没验收都不能宣称隐私模式修好，平台跳过不得算通过。
+### 交付检查清单
 
-- [ ] 同机安装 key 下 Session/Fork/任意模型与重启别名不变；不同安装默认独立；L1 凭据不反查，receiver 权限不参加短码派生。
-- [ ] IPv4/IPv6 独立；诊断保留 RFC1918/ULA，审计默认保护，MAC 设备尾部保护且 vendor 无查表时 unknown。
-- [ ] LLM 只对新增/变更消息增量扫描，同时 known-secret/policy/授权变化正确失效；已脱敏前缀稳定，不声称可保留先前发送的明文。
-- [ ] 48 个既有合成样本及新增专项通过，18 个已知 xfail 归零；原有正确保留内容未受破坏，实际 ZIP 及模拟 wire 验收。
-- [ ] 代码修订、签名发行、CI 与实际更新验证区分，不提前更新 README 宣称已实现。待用户确认此稿后实施。
+- [ ] 已在 `AGENTS.md`（`## 架构红线与改动对应表`）写入“内部实现以 LLM 的理解与执行方向出发”核心原则，并在实施完成后按约定同步更新 `README.md` 与 `docs/current-status.md`。
+- [ ] 本机同一 OS 用户下跨 Session / Fork / 换模型 / 换 provider / 正常重启短码 100% 一致；root 与普通用户严格隔离；`ReceiverGrant` 不参与短码派生。
+- [ ] 全链路四端采用 LLM 友好型无歧义前缀（`WORKSPACE` / `CUSTOM_TERM` / `SSH_PUBKEY` / `SSH_FINGERPRINT` / `IPV4` / `IPV6` / `MAC`）与 12 字符短码，保留外部语法骨架并只读兼容旧前缀。
+- [ ] L1 与 PII 标签语义化且不可逆（含 `bearer_token`、`cookie`、`url_password`、`webhook_url`、`phone`、`address`、`id_card`），技术数字/UUID/时间戳零误伤。
+- [ ] 在线诊断模式默认保留 RFC1918/ULA、存量配置不静默放宽、strict 审计默认遮盖；`PRESERVE` 不遮蔽 L4 自定义词。
+- [ ] 在线增量缓存与全量扫描逐字节一致，known-secret / policy / key 变化正确失效，本地耗时与远端 provider cache 指标分开记录。
+
+### 发布约束
+
+五阶段可独立 PR；RC-A/B 的安全门禁不通过不启用新路径。真实 Linux/Windows CI、Web/CLI 部署场景与导出 E2E 实际运行，环境跳过不得算通过。新增测试只用虚构的 canary 与模拟 provider，真实审计包通过用户授权私下复验，不进入 Git。18 strict xfail 必须修复并转为普通通过；未修复分支不得宣称成功。最终按用户要求递增版本并更新 README/current-status，待另行指示 push/发布。本稿尚未实施生产代码。
