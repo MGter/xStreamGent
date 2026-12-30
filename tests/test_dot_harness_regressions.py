@@ -258,7 +258,8 @@ def test_context_pipeline_reports_irreducible_overflow() -> None:
     assert result.messages[-1]["content"] == "x" * 9000
 
 
-async def test_budget_is_shared_between_real_model_clients() -> None:
+@pytest.mark.parametrize("parallelism", [2, 4])
+async def test_budget_is_shared_between_real_model_clients(parallelism: int) -> None:
     from xsgent.agent.cost import calculate_cost
     from xsgent.llm import ACTIVE_SPEND_BUDGET, BudgetLimitError, SpendBudget
 
@@ -288,18 +289,19 @@ async def test_budget_is_shared_between_real_model_clients() -> None:
     )
     price = ModelPrice(model="test-model", input_per_million=10, output_per_million=20)
     settings = Settings(api_key=SecretStr("test"), model="test-model", pricing=(price,))
-    first, second = LLM(settings, client), LLM(settings, client)
+    clients = [LLM(settings, client) for _ in range(parallelism)]
     ledger = SpendBudget(0.15, lambda usage, p: calculate_cost(usage, p).total_cost, price)
     token = ACTIVE_SPEND_BUDGET.set(ledger)
     try:
-        # 两个并发请求共同使用一个账本；先结算的请求令后续准入失败。
+        # 多个并发请求共同使用一个账本；在没有真实输出上限和逐次计价证据时，
+        # 不得用任意估算预留替代串行准入。先结算的请求令其余全部拒绝。
         async def run(llm: LLM):
             return [event async for event in llm.stream_turn([])]
 
-        results = await asyncio.gather(run(first), run(second), return_exceptions=True)
+        results = await asyncio.gather(*(run(llm) for llm in clients), return_exceptions=True)
         assert len(calls) == 1
         assert ledger.spent == pytest.approx(0.2)
-        assert sum(isinstance(result, BudgetLimitError) for result in results) == 1
+        assert sum(isinstance(result, BudgetLimitError) for result in results) == parallelism - 1
     finally:
         ACTIVE_SPEND_BUDGET.reset(token)
 
