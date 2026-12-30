@@ -440,15 +440,29 @@ def test_preview_skips_oversized_or_corrupt_sessions_and_explicit_still_fails_cl
 
     preview = preview_export_selection(
         store,
-        ExportSelection(time_from="2026-12-30", time_to="2026-12-30", timezone_name="UTC"),
+        ExportSelection(
+            time_from="2026-12-30",
+            time_to="2026-12-30",
+            timezone_name="UTC",
+            max_read_bytes=1_000_000,
+        ),
     )
     assert [c.session_id for c in preview.sessions] == [good_sid]
     assert preview.skipped_count == 2
     assert preview.truncated is False
 
-    # Explicit selection of bad/oversized sessions still fails closed.
+    unlimited = preview_export_selection(
+        store,
+        ExportSelection(time_from="2026-12-30", time_to="2026-12-30", timezone_name="UTC"),
+    )
+    assert {c.session_id for c in unlimited.sessions} == {good_sid, oversized_sid}
+    assert unlimited.skipped_count == 1
+
+    # Explicit programmatic budgets still fail closed for oversized sessions.
     with pytest.raises(ExportLimitError) as exc_info:
-        preview_export_selection(store, ExportSelection(session_ids=[oversized_sid]))
+        preview_export_selection(
+            store, ExportSelection(session_ids=[oversized_sid], max_read_bytes=1_000_000)
+        )
     assert exc_info.value.code == "SESSION_LINE_TOO_LARGE"
     with pytest.raises(ExportSelectionError):
         preview_export_selection(store, ExportSelection(session_ids=[broken_sid]))

@@ -385,9 +385,25 @@ export function buildExportPayload(state) {
     payload.archetypes = [state.filters.archetype];
   }
   if (state.preview !== null) {
-    payload.session_ids = [...state.selectedSessionIds];
+    const candidates = Array.isArray(state.preview.sessions) ? state.preview.sessions : [];
+    const selected = new Set(state.selectedSessionIds);
+    // Compact, explicit all-selection of the frozen preview so even very large
+    // selections do not require transmitting thousands of duplicate IDs.
+    if (candidates.length > 0 && selected.size === candidates.length &&
+        candidates.every((row) => selected.has(row.session_id))) {
+      payload.select_all = true;
+    } else {
+      payload.session_ids = [...state.selectedSessionIds];
+    }
     payload.previewId = state.preview.previewId;
-    if (state.contentMode === "full_text") payload.text_session_ids = [...state.textSessionIds];
+    if (state.contentMode === "full_text") {
+      const text = new Set(state.textSessionIds);
+      if (selected.size > 0 && text.size === selected.size && [...selected].every((id) => text.has(id))) {
+        payload.text_select_all = true;
+      } else {
+        payload.text_session_ids = [...state.textSessionIds];
+      }
+    }
   }
   return payload;
 }
@@ -408,4 +424,33 @@ export function buildSaveRulesPayload(state, operationId) {
       ...(kw.note ? { note: kw.note } : {}),
     })),
   };
+}
+
+/** Validated, stage-specific counters from the actual export worker. */
+export function describeExportProgress(progress) {
+  const phase = progress?.phase;
+  const total = progress?.total;
+  const processed = progress?.processed;
+  if (!Number.isSafeInteger(total) || !Number.isSafeInteger(processed)
+      || processed < 0 || total < 0 || processed > total) {
+    return { text: "正在准备…", total: 0, processed: 0, determinate: false };
+  }
+  const suffix = total
+    ? phase === "packaging"
+      ? ` · 已压缩 ${processed}/${total} 个文件`
+      : ` · 已完成 ${processed}/${total} 个会话${(phase === "scanning" || phase === "redacting") && processed < total ? `（第 ${processed + 1} 个处理中）` : ""}`
+    : "";
+  const labels = {
+    starting: "正在准备…",
+    scanning: "正在读取会话",
+    redacting: "脱敏中",
+    summarizing: "正在汇总审计统计",
+    packaging: "正在压缩 ZIP",
+    downloading: "正在下载 ZIP",
+    committing: "正在保存导出档案",
+    cancelling: "正在取消导出并清理暂存",
+    reconnecting: "连接中断，正在重新连接导出任务",
+  };
+  const text = (labels[phase] || labels.starting) + suffix;
+  return { text, total, processed, determinate: total > 0 && (phase === "scanning" || phase === "redacting" || phase === "packaging") };
 }

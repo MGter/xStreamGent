@@ -1,5 +1,5 @@
 // Dedicated audit export workspace (two-stage dry-run -> download, plus single-session quick export).
-import { auditExportReducer, buildExportPayload, createInitialAuditExportState } from "./audit_export_state.js";
+import { auditExportReducer, buildExportPayload, createInitialAuditExportState, describeExportProgress } from "./audit_export_state.js";
 import { h, icon, makeDialogDraggable } from "./util.js";
 import { mountRedactPreview } from "./redact_preview.js";
 
@@ -19,9 +19,12 @@ async function auditRequest(path, payload, method = "POST") {
   });
   if (!res.ok) {
     const error = await res.json().catch(() => ({}));
-    throw new Error(error.code === "EXPORT_STALE" ? "范围或词库已变化，请重新刷新并检查" :
+    const failure = new Error(error.code === "EXPORT_STALE" ? "范围或词库已变化，请重新刷新并脱敏" :
       error.code === "REDACT_RULES_CONFLICT" ? "其他客户端已修改词库，请重新读取" :
       error.error || "请求失败");
+    failure.status = res.status;
+    failure.code = error.code;
+    throw failure;
   }
   return res;
 }
@@ -68,13 +71,22 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
 
   const root = h("div.audit-export-view", { "aria-label": "审计导出中心" });
   let disposed = false;
-  let activeTab = "export"; // "export" | "rules"
+  let activeTab = "export"; // "export" | "archives" | "rules"
   let quickRedact = "standard";
   let quickSessionId = "";
   let downloading = false;
   let error = "";
   let notice = "";
   let confirmation = false;
+  let activeProgressId = null;
+  let progressTimer = null;
+  let exportProgress = null;
+  let archiveRows = null;
+  let archiveUnavailable = [];
+  let archiveBusy = false;
+  let archiveMessage = "";
+  let archiveError = false;
+  let currentJob = false;
   let rules = null;
   let rulesTerms = "";
   let rulesBusy = false;
@@ -203,15 +215,128 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     dispatch({ type: "SET_CONTENT_MODE", mode });
   }
 
+  function redrawProgress() {
+    const label = root.querySelector(".audit-export-progress-label");
+    const bar = root.querySelector(".audit-export-progress-bar");
+    if (!label || !bar || !exportProgress) return;
+    const cancel = root.querySelector(".audit-export-cancel");
+    if (cancel) {
+      cancel.textContent = exportProgress.phase === "cancelling" ? "取消中…" : "取消导出";
+      cancel.disabled = ["cancelling", "committing"].includes(exportProgress.phase);
+    }
+    const view = describeExportProgress(exportProgress);
+    if (label.textContent !== view.text) label.textContent = view.text;
+    if (view.determinate) {
+      bar.max = view.total;
+      bar.value = view.processed;
+    } else {
+      bar.removeAttribute("value");
+    }
+  }
+
+  function stopProgress(progressId) {
+    if (activeProgressId !== progressId) return;
+    activeProgressId = null;
+    if (progressTimer !== null) clearTimeout(progressTimer);
+    progressTimer = null;
+    exportProgress = null;
+  }
+
+  const EXPORT_JOB_KEY = "xsgent.audit.active-export-job";
+
+  function savedJob() {
+    try {
+      const id = localStorage.getItem(EXPORT_JOB_KEY);
+      return /^[0-9a-f]{32}$/.test(id || "") ? id : null;
+    } catch { return null; }
+  }
+
+  function saveJob(id) {
+    try { localStorage.setItem(EXPORT_JOB_KEY, id); } catch { /* private mode */ }
+  }
+
+  function forgetJob(id) {
+    try {
+      if (savedJob() === id) localStorage.removeItem(EXPORT_JOB_KEY);
+    } catch { /* private mode */ }
+  }
+
+  function finishJob(progressId, result) {
+    if (activeProgressId !== progressId) return;
+    stopProgress(progressId);
+    currentJob = false;
+    confirmation = false;
+    if (result.state === "ready" && result.result?.archiveId) {
+      state = { ...state, loading: false, error: null,
+        contentMode: result.result.content_mode, dryRun: result.result };
+      notice = "脱敏完成，ZIP 已保存到导出记录。";
+      error = "";
+    } else {
+      forgetJob(progressId);
+      state = { ...state, loading: false, dryRun: null, error: null };
+      error = result.error || "上次导出未完成，请刷新列表后重新开始。";
+      notice = "";
+    }
+    if (!disposed) {
+      render();
+      if (activeTab === "archives" && result.state === "ready") void loadArchives();
+    }
+  }
+
+  function startProgress(total = 0, { background = false, resumeId = null } = {}) {
+    stopProgress(activeProgressId);
+    const progressId = resumeId || Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      (v) => v.toString(16).padStart(2, "0")).join("");
+    activeProgressId = progressId;
+    currentJob = background;
+    if (background) saveJob(progressId);
+    exportProgress = { phase: "starting", processed: 0, total };
+    let missing = 0;
+    async function poll() {
+      if (disposed || activeProgressId !== progressId) return;
+      try {
+        const data = await (await auditRequest("/api/audit/export/progress", { progressId })).json();
+        if (disposed || activeProgressId !== progressId || data.progressId !== progressId) return;
+        missing = 0;
+        if (background && ["ready", "failed", "cancelled"].includes(data.state)) {
+          finishJob(progressId, data);
+          return;
+        }
+        exportProgress = data.state === "cancelling" ? { ...data, phase: "cancelling" } : data;
+        // Update the native progress element without recreating the list or
+        // stealing focus/scroll position from a user reading the footer.
+        redrawProgress();
+      } catch (err) {
+        if (disposed || activeProgressId !== progressId || !background) return;
+        if (err.status === 404 && ++missing >= 5) {
+          finishJob(progressId, { state: "failed",
+            error: "上次导出任务不存在或服务已重启。已完成的 ZIP 仍可在导出记录中下载；未完成请重新导出。" });
+          return;
+        }
+        if (!err.status) {
+          exportProgress = { phase: "reconnecting", processed: 0, total: 0 };
+          redrawProgress();
+        }
+      } finally {
+        if (!disposed && activeProgressId === progressId) {
+          progressTimer = setTimeout(poll, 400);
+        }
+      }
+    }
+    void poll();
+    return progressId;
+  }
+
   async function preview() {
     if (disposed) return;
     const id = (state.previewRequestId ?? state.activeRequestId) + 1;
     const payload = buildExportPayload({ ...state, preview: null });
     const unfilteredWs = !state.filters.workspace;
     const unfilteredModel = !state.filters.model;
+    const progressId = startProgress();
     dispatch({ type: "PREVIEW_START", requestId: id });
     try {
-      const data = await (await auditRequest("/api/audit/export/preview", payload)).json();
+      const data = await (await auditRequest("/api/audit/export/preview", { ...payload, progressId })).json();
       if (disposed || id !== (state.previewRequestId ?? state.activeRequestId)) return;
       const counts = data?.hierarchy_counts || {};
       if (unfilteredWs && counts.by_workspace && typeof counts.by_workspace === "object") {
@@ -224,29 +349,60 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
       } else if (counts.by_model) {
         windowModels = { ...windowModels, ...counts.by_model };
       }
+      stopProgress(progressId);
       dispatch({ type: "PREVIEW_SUCCESS", requestId: id, preview: data });
     } catch (err) {
       if (disposed || id !== (state.previewRequestId ?? state.activeRequestId)) return;
+      stopProgress(progressId);
       dispatch({ type: "PREVIEW_ERROR", requestId: id, error: err.message });
+    } finally {
+      stopProgress(progressId);
     }
   }
 
   async function preflight() {
     const id = state.activeRequestId + 1;
     const payload = buildExportPayload(state);
+    const progressId = startProgress(state.selectedSessionIds.length, { background: true });
     dispatch({ type: "DRY_RUN_START", requestId: id });
     try {
-      const data = await (await auditRequest("/api/audit/export/dry-run", payload)).json();
-      if (disposed || id !== state.activeRequestId) return;
-      dispatch({ type: "DRY_RUN_SUCCESS", requestId: id, dryRun: data });
+      await auditRequest("/api/audit/export/job", { ...payload, progressId });
+      // The worker now lives independently of the browser. Polling is the
+      // authoritative completion path, including after a reload.
     } catch (err) {
-      if (disposed || id !== state.activeRequestId) return;
-      dispatch({ type: "DRY_RUN_ERROR", requestId: id, error: err.message });
+      if (disposed || activeProgressId !== progressId) return;
+      if (err.status) finishJob(progressId, { state: "failed", error: err.message });
+      // Transport failure may mean the job was accepted before disconnect.
+      // Keep the persisted capability and reconnect instead of resubmitting.
     }
+  }
+
+  async function cancelExport() {
+    if (!activeProgressId || !currentJob) return;
+    try {
+      await auditRequest("/api/audit/export/cancel", { progressId: activeProgressId });
+      exportProgress = { phase: "cancelling", total: 0, processed: 0 };
+      redrawProgress();
+    } catch (err) {
+      error = err.message;
+      render();
+    }
+  }
+
+  async function saveZip(response) {
+    const blob = await response.blob();
+    if (disposed) return;
+    const url = URL.createObjectURL(blob);
+    const anchor = h("a", { href: url, download: "xsgent-audit.zip" });
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   async function download() {
     if (disposed || downloading || state.loading || !state.dryRun || (state.contentMode === "full_text" && !confirmation)) return;
+    const archiveId = state.dryRun.archiveId;
     const planId = state.dryRun.planId;
     const confirmText = confirmation;
     downloading = true;
@@ -254,26 +410,89 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     notice = "";
     render();
     try {
-      const res = await auditRequest("/api/audit/export/bundle", {
-        planId,
-        operationId: Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) => v.toString(16).padStart(2, "0")).join(""),
-        confirmText,
-      });
-      const blob = await res.blob();
-      if (disposed) return;
-      const url = URL.createObjectURL(blob);
-      const anchor = h("a", { href: url, download: "xsgent-audit.zip" });
-      document.body.append(anchor);
-      anchor.click();
-      anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      notice = "已收到脱敏 ZIP，请在分享前自行检查。";
+      const res = archiveId
+        ? await auditRequest("/api/audit/export/archive/download", { archiveId, confirmText })
+        : await auditRequest("/api/audit/export/bundle", { planId,
+          operationId: Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) => v.toString(16).padStart(2, "0")).join(""),
+          confirmText });
+      await saveZip(res);
+      if (archiveId) forgetJob(archiveId);
+      notice = archiveId ? "下载完成。ZIP 仍在导出记录中，可重复下载或手动删除。" :
+        "已收到脱敏 ZIP，请在分享前自行检查。";
     } catch (err) {
-      error = `${err.message}；需重新检查，不自动重试。`;
+      error = archiveId ? err.message : `${err.message}；请重新开始脱敏，不自动重试。`;
     } finally {
       downloading = false;
-      state = { ...state, dryRun: null };
+      if (!archiveId) state = { ...state, dryRun: null };
       confirmation = false;
+      if (!disposed) render();
+    }
+  }
+
+  async function loadArchives() {
+    archiveBusy = true;
+    archiveMessage = "";
+    archiveError = false;
+    render();
+    try {
+      const data = await (await auditRequest("/api/audit/export/archives", {})).json();
+      archiveRows = Array.isArray(data.archives) ? data.archives : [];
+      archiveUnavailable = Array.isArray(data.unavailable) ? data.unavailable : [];
+    } catch (err) {
+      archiveMessage = err.message;
+      archiveError = true;
+    } finally {
+      archiveBusy = false;
+      if (!disposed) render();
+    }
+  }
+
+  async function downloadArchive(row) {
+    if (archiveBusy || !window.confirm(
+      row.content_mode === "full_text"
+        ? "档案含脱敏正文，使用生成时的规则，仍可能存在敏感信息。确认下载？"
+        : "这是按生成时规则脱敏的旧档案，确认下载？"
+    )) return;
+    archiveBusy = true;
+    archiveError = false;
+    archiveMessage = "正在校验并下载档案…";
+    render();
+    try {
+      await saveZip(await auditRequest("/api/audit/export/archive/download", {
+        archiveId: row.archiveId, confirmText: true, confirmOldRules: true,
+      }));
+      archiveMessage = "下载完成，档案仍保留在本机。";
+    } catch (err) {
+      archiveMessage = err.message;
+      archiveError = true;
+    } finally {
+      archiveBusy = false;
+      if (!disposed) render();
+    }
+  }
+
+  async function deleteArchive(row) {
+    if (archiveBusy || !window.confirm(row.status === "unreadable"
+      ? "删除此不可读取的导出档案？此操作不可撤销，不会删除原始会话。"
+      : `删除此导出档案（${formatBytes(row.size_bytes)}）？此操作不可撤销，不会删除原始会话。`)) return;
+    archiveBusy = true;
+    archiveError = false;
+    archiveMessage = "";
+    render();
+    try {
+      await auditRequest("/api/audit/export/archive/delete", {
+        archiveId: row.archiveId, confirmDelete: true,
+      });
+      archiveRows = (archiveRows || []).filter((item) => item.archiveId !== row.archiveId);
+      archiveUnavailable = archiveUnavailable.filter((item) => item.archiveId !== row.archiveId);
+      forgetJob(row.archiveId);
+      if (state.dryRun?.archiveId === row.archiveId) state = { ...state, dryRun: null };
+      archiveMessage = "已删除该导出档案，原始会话未受影响。";
+    } catch (err) {
+      archiveMessage = err.message;
+      archiveError = true;
+    } finally {
+      archiveBusy = false;
       if (!disposed) render();
     }
   }
@@ -413,7 +632,7 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
       previewSummaryParts.push(`已选正文 ${state.textSessionIds.length}/${state.selectedSessionIds.length} 个`);
     }
     if (previewTruncated) previewSummaryParts.push("仅显示最近部分，可缩小时间范围");
-    if (skippedCount > 0) previewSummaryParts.push(`已跳过 ${skippedCount} 个暂不可读或超限会话`);
+    if (skippedCount > 0) previewSummaryParts.push(`已跳过 ${skippedCount} 个暂不可安全读取的会话`);
     const canSelectAllText = state.contentMode === "full_text" &&
       state.selectedSessionIds.length > 0 &&
       state.textSessionIds.length < state.selectedSessionIds.length;
@@ -495,14 +714,14 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
       h("div.audit-export-filter-grid", {},
         h("label.audit-export-field", {}, h("span.audit-export-label", {}, "脱敏档位"), h("select.audit-export-select", {
           value: state.redactProfile, onchange: (e) => dispatch({ type: "SET_REDACT_PROFILE", profile: e.target.value }),
-        }, h("option", { value: "strict", selected: state.redactProfile === "strict" }, "严格（推荐对外分享）"),
+        }, h("option", { value: "strict", selected: state.redactProfile === "strict" }, "严格（对外分享仍须检查）"),
         h("option", { value: "standard", selected: state.redactProfile === "standard" }, "标准"))),
       ),
       h("details.audit-export-subdetails", {
         open: adhocOpen || state.adhocKeywords.length > 0,
         ontoggle: (e) => { adhocOpen = e.currentTarget.open; },
       },
-        h("summary", {}, `本次临时屏蔽词（${state.adhocKeywords.length} 项，仅本次有效）`),
+        h("summary", {}, `本次额外脱敏词（${state.adhocKeywords.length} 项，仅本次有效）`),
         h("label.audit-export-field", {}, h("span.audit-export-label", {}, "一行一词"),
           h("textarea", {
             rows: 3, value: state.adhocKeywords.join("\n"),
@@ -537,28 +756,80 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     } else if (state.contentMode === "full_text" && !state.textSessionIds.length) {
       hint = "已开启正文导出，请至少勾选 1 个会话的「包含本会话脱敏正文」";
     } else if (!state.dryRun) {
-      hint = "点击「检查脱敏与大小」确认命中数与体积后即可下载";
+      hint = "点击「开始脱敏」，完成后可下载 ZIP。";
     } else if (state.contentMode === "full_text" && !confirmation) {
-      hint = "请先勾选下方正文下载确认";
+      hint = "请先确认正文下载风险。";
     }
 
+    const footerStatus = error || state.error || notice || "";
+    const isWorking = state.loading || downloading;
+    const progressView = exportProgress ? describeExportProgress(exportProgress) :
+      { text: downloading ? "正在下载 ZIP…" : "正在准备…", determinate: false };
     const footer = h("div.audit-export-footer", {},
+      h("strong.audit-export-footer-title", {}, "3. 脱敏并下载"),
+      skippedCount > 0
+        ? h("p.audit-export-status.error", { role: "status" },
+            `有 ${skippedCount} 个会话暂不可安全读取，未加入本次列表；修复日志或结束正在写入的会话后可刷新重试。`)
+        : null,
+      footerStatus
+        ? h("p.audit-export-status" + (error || state.error ? ".error" : ""), { role: "status" }, footerStatus)
+        : null,
+      isWorking ? h("div.audit-export-progress", {},
+        h("span.audit-export-progress-label", { role: "status", "aria-live": "polite" }, progressView.text),
+        h("progress.audit-export-progress-bar", {
+          "aria-label": "导出进度",
+          max: progressView.determinate ? progressView.total : 1,
+          value: progressView.determinate ? progressView.processed : null,
+        }),
+      ) : null,
       state.dryRun
         ? h("div.audit-export-summary", {},
-            `检查通过：${state.dryRun.session_count} 个会话 · 约 ${formatBytes(state.dryRun.estimated_bytes)} · 脱敏命中 ${state.dryRun.redaction?.hits || 0} 处 · 仅供分析，非原始备份`)
-        : (hint ? h("div.dim.audit-export-hint", {}, hint) : null),
+            `脱敏完成：${state.dryRun.session_count} 个会话 · ZIP ${formatBytes(state.dryRun.estimated_bytes)} · 脱敏命中 ${state.dryRun.redaction?.hits || 0} 处 · 仅供分析`)
+        : (hint && !isWorking ? h("div.dim.audit-export-hint", {}, hint) : null),
       state.dryRun && state.contentMode === "full_text"
         ? check("我确认下载所选脱敏正文，理解仍可能有敏感信息",
             confirmation, (e) => { confirmation = e.target.checked; render(); })
         : null,
       h("div.audit-export-footer-actions", {},
-        button("检查脱敏与大小", preflight, !canPreflight),
-        button("确认下载 ZIP", download, !canDownload, "primary"),
+        button(state.loading === "dry_run" ? "脱敏中…" : "开始脱敏", preflight, !canPreflight),
+        button(downloading ? "下载中…" : "下载 ZIP", download, !canDownload, "primary"),
+        currentJob && state.loading === "dry_run"
+          ? button(exportProgress?.phase === "cancelling" ? "取消中…" : "取消导出", cancelExport,
+              exportProgress?.phase === "cancelling" || exportProgress?.phase === "committing", "audit-export-cancel")
+          : null,
       ),
     );
 
     const quickCard = renderQuickCurrentCard();
     return [...(quickCard ? [quickCard] : []), filterSection, contentSection, footer];
+  }
+
+  function renderArchivesTab() {
+    const rows = archiveRows || [];
+    const total = rows.reduce((sum, row) => sum + Number(row.size_bytes || 0), 0);
+    return [
+      h("div.audit-export-footer", {},
+        h("strong.audit-export-footer-title", {}, "已完成的导出档案"),
+        h("div.dim", {}, `${rows.length} 个档案 · 共 ${formatBytes(total)}，不会自动删除。`),
+        h("div.audit-export-actions", {},
+          button(archiveBusy ? "处理中…" : "刷新记录", loadArchives, archiveBusy)),
+        archiveUnavailable.length ? h("p.audit-export-status.error", { role: "status" },
+          `另有 ${archiveUnavailable.length} 个不可读取档案，已保留，未自动删除。`) : null,
+        ...archiveUnavailable.map((row) => h("div.audit-export-row", {},
+          h("strong", {}, `不可读取的档案 · ${row.archiveId.slice(0, 8)}`),
+          button("删除不可读档案", () => deleteArchive(row), archiveBusy),
+        )),
+        archiveMessage ? h("p.audit-export-status" + (archiveError ? ".error" : ""), { role: "status" }, archiveMessage) : null,
+        ...rows.map((row) => h("div.audit-export-row", {},
+          h("strong", {}, `脱敏 ZIP · ${row.session_count} 个会话`),
+          h("span.dim", {}, `${formatLocalDate(new Date(row.createdAt))} ${new Date(row.createdAt).toLocaleTimeString()} · ${formatBytes(row.size_bytes)} · ${row.content_mode === "full_text" ? "含正文" : "仅统计"} · ${row.redact_profile === "strict" ? "严格" : "标准"}`),
+          h("div.audit-export-actions", {},
+            button("下载档案", () => downloadArchive(row), archiveBusy),
+            button("删除档案", () => deleteArchive(row), archiveBusy)),
+        )),
+        !rows.length && !archiveBusy ? h("p.dim", {}, "暂无导出记录。") : null,
+      ),
+    ];
   }
 
   function renderRulesTab(locked) {
@@ -602,6 +873,10 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
           type: "button",
           onclick: () => { activeTab = "export"; render(); },
         }, "导出日志"),
+        h("button" + (activeTab === "archives" ? ".active" : ""), {
+          type: "button",
+          onclick: () => { activeTab = "archives"; render(); void loadArchives(); },
+        }, "导出记录"),
         h("button" + (activeTab === "rules" ? ".active" : ""), {
           type: "button",
           onclick: () => { activeTab = "rules"; render(); },
@@ -612,23 +887,31 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     const statusText = downloading
       ? "正在接收脱敏 ZIP…"
       : state.loading === "dry_run"
-        ? "正在检查脱敏与估算大小…"
+        ? "脱敏中…"
         : state.loading === "preview"
           ? "正在加载会话列表…"
           : error || state.error || notice || "";
     const statusCls = (error || state.error) ? "audit-export-status error" : "audit-export-status";
-    const statusBanner = statusText ? h(`p.${statusCls}`, { role: "status" }, statusText) : null;
+    const statusBanner = activeTab === "rules" && statusText
+      ? h(`p.${statusCls}`, { role: "status" }, statusText) : null;
 
     const prevList = root.querySelector(".audit-export-list");
     const prevScrollTop = prevList ? prevList.scrollTop : 0;
-    const nodes = activeTab === "export" ? renderExportTab(locked) : renderRulesTab(locked);
+    const nodes = activeTab === "export" ? renderExportTab(locked) : activeTab === "archives" ? renderArchivesTab() : renderRulesTab(locked);
     root.replaceChildren(...[tabs, statusBanner, ...nodes].filter(Boolean));
     const nextList = root.querySelector(".audit-export-list");
     if (nextList && prevScrollTop > 0) nextList.scrollTop = prevScrollTop;
   }
 
-  render();
-  void preview();
+  const resumeJobId = savedJob();
+  if (resumeJobId) {
+    state = { ...state, loading: "dry_run" };
+    startProgress(0, { background: true, resumeId: resumeJobId });
+    render();
+  } else {
+    render();
+    void preview();
+  }
 
   return {
     el: root,
@@ -639,6 +922,7 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     },
     dispose: () => {
       disposed = true;
+      stopProgress(activeProgressId);
       invalidateRuleTest();
       testSample.value = "";
     },

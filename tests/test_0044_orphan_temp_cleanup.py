@@ -135,7 +135,9 @@ def test_cross_process_lease_blocks_concurrent_recovery(tmp_path: Path) -> None:
     )
     worker = subprocess.Popen(
         [sys.executable, "-c", code, str(root)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
     )
     try:
         assert worker.stdout is not None
@@ -147,3 +149,24 @@ def test_cross_process_lease_blocks_concurrent_recovery(tmp_path: Path) -> None:
         worker.communicate(timeout=15)
     assert leases.cleanup_orphan_audit_temp_dirs(root) == 1
     assert not path.exists()
+
+
+@linux_only
+def test_orphan_cleanup_removes_owned_redacted_staging_only(tmp_path: Path) -> None:
+    root = tmp_path / "leases"
+    code = (
+        "import os,sys; from pathlib import Path; "
+        "from xsgent.app.audit.temp_lease import AuditTempLease; "
+        "lease=AuditTempLease(Path(sys.argv[1])); "
+        "stage=Path(lease.name)/'.audit-redacted-synthetic'; "
+        "stage.mkdir(mode=0o700); (stage/'0').write_bytes(b'synthetic redacted member'); "
+        "print(lease.name,flush=True); os._exit(0)"
+    )
+    dead = Path(subprocess.check_output([sys.executable, "-c", code, str(root)], text=True).strip())
+    archive_root = tmp_path / "audit-archives-v1"
+    archive_root.mkdir()
+    completed = archive_root / "keep.zip"
+    completed.write_bytes(b"completed synthetic archive")
+    assert leases.cleanup_orphan_audit_temp_dirs(root) == 1
+    assert not dead.exists()
+    assert completed.read_bytes() == b"completed synthetic archive"

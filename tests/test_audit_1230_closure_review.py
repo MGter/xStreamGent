@@ -281,3 +281,18 @@ async def test_rule_loader_failure_releases_claimed_download(
             await client.post("/api/audit/export/bundle", json={"planId": dry.json()["planId"]})
         ).status_code == 409
         assert (await client.post("/api/audit/export/preview", json={})).status_code == 200
+
+
+def test_legacy_mirrored_filter_measurements_preserve_source_multiplicity() -> None:
+    base = {
+        "type": "context/filtered", "session_id": "synthetic",
+        "at": "2020-01-01T00:00:00Z", "chars_saved": 10,
+    }
+    result = build_lifecycle_traces_audit(
+        session_events=[dict(base, turn_id="t1"), dict(base, turn_id="t2")],
+        global_events=[dict(base), dict(base), dict(base, chars_saved=3)],
+        choice_events=[],
+    )["truncation"]
+    assert result["output_filtered_count"] == 3
+    assert result["chars_saved"] == 23
+    assert result["chars_saved_observed"] == 3

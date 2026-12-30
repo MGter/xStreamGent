@@ -6,7 +6,8 @@
 2. ``dry_run_scoped_export``：在不落盘、不输出明文前提下执行完整脱敏预审与体量估算；
 3. ``build_scoped_export_bundle``：构建层级 ZIP 审计包（``summary/`` + ``hierarchy/``），
    严格区分 ``stats_only``（白名单聚合统计，零原文）与 ``full_text``（脱敏全文与事件流），
-   并强制执行会话数、读取字节、压缩包字节与超时限制。
+   默认不限会话数、累计字节和处理时间；按会话构建脱敏临时成员，再流式压缩 ZIP，
+   保留显式预算与记录结构校验。
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import stat
 import tempfile
 import time
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
@@ -48,6 +49,8 @@ from xsgent.app.audit.temp_lease import cleanup_orphan_audit_temp_dirs
 from xsgent.config import ModelPrice
 
 ContentMode = Literal["stats_only", "full_text"]
+ExportProgress = Callable[[str, int, int], None]
+ExportCancelled = Callable[[], bool]
 VALID_EXPORT_SECTIONS: tuple[str, ...] = ("model", "harness", "user", "rsi")
 
 MAX_EXPORT_SESSIONS = 200
@@ -67,8 +70,39 @@ _SINGLE_SESSION_SKIP_CODES = frozenset(
     }
 )
 
+# Only these event families feed the lifecycle aggregate. Messages, model
+# responses and unfiltered tool results never enter the cross-session buffer.
+_LIFECYCLE_TYPES = frozenset(
+    {
+        "compaction/completed",
+        "context/filtered",
+        "read/budget_capped",
+        "tool/executed",
+        "harness/effort_policy",
+        "effort/adjusted",
+        "mcp/discovery",
+        "session/recovered",
+        "recovery/attempted",
+        "schedule/triggered",
+        "schedule/completed",
+        "schedule/skipped",
+        "schedule/failed",
+        "remote/connect",
+        "sandbox/init",
+    }
+)
+
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+class ExportCancelledError(Exception):
+    """Cooperative cancellation: never publish an incomplete export."""
+
+
+def _check_cancelled(cancelled: ExportCancelled | None) -> None:
+    if cancelled is not None and cancelled():
+        raise ExportCancelledError()
 
 
 class ExportSelectionError(ValueError):
@@ -103,10 +137,10 @@ class ExportSelection:
     text_session_ids: list[str] | None = None
     adhoc_keywords: Sequence[str | KeywordRule] = field(default_factory=list)
     allow_unredacted: bool = False
-    max_sessions: int = MAX_EXPORT_SESSIONS
-    max_read_bytes: int = MAX_READ_BYTES
-    max_zip_bytes: int = MAX_ZIP_BYTES
-    deadline_seconds: float = DEFAULT_DEADLINE_SECONDS
+    max_sessions: int | None = None
+    max_read_bytes: int | None = None
+    max_zip_bytes: int | None = None
+    deadline_seconds: float | None = None
 
 
 @dataclass
@@ -316,7 +350,12 @@ def _in_window(ts: float | None, start_ts: float | None, end_ts: float | None) -
 
 
 def _read_snapshot(
-    store: SessionStore, sid: str, *, remaining: int, deadline: float
+    store: SessionStore,
+    sid: str,
+    *,
+    remaining: int | None,
+    deadline: float,
+    cancelled: ExportCancelled | None = None,
 ) -> tuple[list[dict[str, Any]], str, int]:
     """Bound logical reads, reject malformed lines, and hash complete logical events.
 
@@ -325,14 +364,15 @@ def _read_snapshot(
     """
     from xsgent.agent.storage.types import StorageError
 
+    _check_cancelled(cancelled)
     before = store.fingerprint(sid)
     if before is None:
         raise ExportSelectionError("选中会话不存在")
     try:
         size = store.logical_size(sid)
-        if size > MAX_SESSION_READ_BYTES:
+        if remaining is not None and size > MAX_SESSION_READ_BYTES:
             raise ExportLimitError("单会话逻辑大小超限", code="SESSION_TOO_LARGE")
-        if size > remaining:
+        if remaining is not None and size > remaining:
             raise ExportLimitError("逻辑读取超限", code="MAX_READ_BYTES_EXCEEDED")
         if store.verify_session(sid):
             raise ExportSelectionError("会话封存完整性校验失败")
@@ -341,12 +381,13 @@ def _read_snapshot(
         digest = hashlib.sha256()
         consumed = 0
         for line in store.iter_lines(sid):
+            _check_cancelled(cancelled)
             if time.monotonic() > deadline:
                 raise ExportLimitError("读取超时", code="DEADLINE_EXCEEDED")
             consumed += len(line) + 1
-            if len(line) > MAX_SESSION_LINE_BYTES:
+            if remaining is not None and len(line) > MAX_SESSION_LINE_BYTES:
                 raise ExportLimitError("单条会话事件超过大小上限", code="SESSION_LINE_TOO_LARGE")
-            if consumed > remaining:
+            if remaining is not None and consumed > remaining:
                 raise ExportLimitError("会话事件或累计读取超限", code="MAX_READ_BYTES_EXCEEDED")
             digest.update(len(line).to_bytes(8, "big"))
             digest.update(line)
@@ -373,7 +414,7 @@ def _read_snapshot(
                     raise ExportSelectionError("会话存在重复事件 ID")
                 seen.add(eid)
             events.append(ev)
-            if len(events) > 100_000:
+            if remaining is not None and len(events) > 100_000:
                 raise ExportLimitError("单会话事件数量超限", code="SESSION_EVENTS_EXCEEDED")
         active = store.path_for(sid)
         if active.is_file():
@@ -408,11 +449,15 @@ def _normalized_sections(selection: ExportSelection) -> tuple[str, ...]:
 
 
 def _validate_selection_policy(selection: ExportSelection) -> None:
-    if (
-        not 0 < selection.max_sessions <= MAX_EXPORT_SESSIONS
-        or not 0 < selection.max_read_bytes <= MAX_READ_BYTES
-        or not 0 < selection.max_zip_bytes <= MAX_ZIP_BYTES
-        or not 0 < selection.deadline_seconds <= DEFAULT_DEADLINE_SECONDS
+    # Explicit programmatic budgets remain available. UI exports do not
+    # impose a global quota; transport and malformed-record guards are separate.
+    for value in (selection.max_sessions, selection.max_read_bytes, selection.max_zip_bytes):
+        if value is not None and (type(value) is not int or value <= 0):
+            raise ExportLimitError("导出资源限制不合法")
+    if selection.deadline_seconds is not None and (
+        type(selection.deadline_seconds) not in (int, float)
+        or not math.isfinite(selection.deadline_seconds)
+        or selection.deadline_seconds <= 0
     ):
         raise ExportLimitError("导出资源限制不合法")
     if type(selection.include_cost) is not bool:
@@ -477,6 +522,8 @@ def preview_export_selection(
     selection: ExportSelection,
     *,
     truncate_discovery: bool = False,
+    progress: ExportProgress | None = None,
+    cancelled: ExportCancelled | None = None,
 ) -> ExportPreviewResult:
     """阶段一：按时间窗与多维筛选返回命中会话列表与层级统计。"""
     _validate_selection_policy(selection)
@@ -513,15 +560,21 @@ def preview_export_selection(
     skipped_count = 0
     truncated = False
     started = time.monotonic()
+    deadline = (
+        started + selection.deadline_seconds if selection.deadline_seconds is not None else math.inf
+    )
 
     ordered_ids = store.list_ids()
     known_ids = set(ordered_ids)
     if explicit_ids is not None and not explicit_ids <= known_ids:
         raise ExportSelectionError("选中会话不存在")
     target_ids = ordered_ids if explicit_ids is None else sorted(explicit_ids)
-    for sid in target_ids:
+    for index, sid in enumerate(target_ids):
+        _check_cancelled(cancelled)
+        if progress is not None:
+            progress("scanning", index, len(target_ids))
         if explicit_ids is None:
-            if time.monotonic() - started > selection.deadline_seconds:
+            if time.monotonic() > deadline:
                 if truncate_discovery:
                     truncated = True
                     break
@@ -544,15 +597,24 @@ def preview_export_selection(
                     peek_ws = str(peeked.get("cwd") or "").rstrip("/\\")
                     if peek_ws not in ws_filter:
                         continue
-            if truncate_discovery and selection.max_read_bytes - scanned_bytes <= 0:
+            if (
+                truncate_discovery
+                and selection.max_read_bytes is not None
+                and selection.max_read_bytes - scanned_bytes <= 0
+            ):
                 truncated = True
                 break
         try:
             events, fp_str, fsize = _read_snapshot(
                 store,
                 sid,
-                remaining=selection.max_read_bytes - scanned_bytes,
-                deadline=started + selection.deadline_seconds,
+                remaining=(
+                    selection.max_read_bytes - scanned_bytes
+                    if selection.max_read_bytes is not None
+                    else None
+                ),
+                deadline=deadline,
+                cancelled=cancelled,
             )
         except ExportSelectionError:
             if explicit_ids is not None:
@@ -648,7 +710,7 @@ def preview_export_selection(
                 source_events=selected,
             )
             archetype = str(classification["session"]["task_archetype"])
-            if time.monotonic() - started > selection.deadline_seconds:
+            if time.monotonic() > deadline:
                 raise ExportLimitError("预审耗时超限", code="DEADLINE_EXCEEDED")
             if archetype.lower() not in arch_filter:
                 continue
@@ -682,7 +744,7 @@ def preview_export_selection(
             file_fingerprint=fp_str,
             is_subagent=is_sub,
         )
-        if len(candidates) >= selection.max_sessions:
+        if selection.max_sessions is not None and len(candidates) >= selection.max_sessions:
             if truncate_discovery and explicit_ids is None:
                 truncated = True
                 break
@@ -695,6 +757,8 @@ def preview_export_selection(
     if explicit_ids is not None and {c.session_id for c in candidates} != explicit_ids:
         raise ExportSelectionError("选中会话不再属于筛选范围")
 
+    if progress is not None and not truncated:
+        progress("scanning", len(target_ids), len(target_ids))
     # 按时间倒序稳定排序
     candidates.sort(key=lambda c: (c.updated_at or "", c.session_id), reverse=True)
     sel_fp = _selection_fingerprint(candidates, start_iso, end_iso, tz_label)
@@ -822,9 +886,10 @@ def _read_scoped_aux(
     allowed: set[str],
     start: float | None,
     end: float | None,
-    remaining: int,
+    remaining: int | None,
     deadline: float,
     choices: bool = False,
+    cancelled: ExportCancelled | None = None,
 ) -> tuple[list[dict[str, Any]], int, tuple[int, int, int, int] | None]:
     """Read a bounded, stable auxiliary snapshot, filter before aggregation.
 
@@ -834,7 +899,7 @@ def _read_scoped_aux(
     before = _aux_fingerprint(path)
     if before is None:
         return [], 0, None
-    if before[2] > min(remaining, 32 * 1024 * 1024):
+    if remaining is not None and before[2] > min(remaining, 32 * 1024 * 1024):
         raise ExportLimitError("辅助统计读取超限", code="MAX_READ_BYTES_EXCEEDED")
     rows: list[dict[str, Any]] = []
     consumed = 0
@@ -843,11 +908,14 @@ def _read_scoped_aux(
             opened = os.fstat(fh.fileno())
             if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != before:
                 raise ExportSelectionError("辅助统计来源变化，请重新预审")
-            while line := fh.readline(2 * 1024 * 1024 + 1):
+            while line := (
+                fh.readline(2 * 1024 * 1024 + 1) if remaining is not None else fh.readline()
+            ):
+                _check_cancelled(cancelled)
                 consumed += len(line)
                 if time.monotonic() > deadline:
                     raise ExportLimitError("辅助统计读取超时", code="DEADLINE_EXCEEDED")
-                if len(line) > 2 * 1024 * 1024 or consumed > remaining:
+                if remaining is not None and (len(line) > 2 * 1024 * 1024 or consumed > remaining):
                     raise ExportLimitError("辅助统计读取超限", code="MAX_READ_BYTES_EXCEEDED")
                 if not line.endswith(b"\n"):
                     raise ExportSelectionError("辅助统计来源包含未写完事件，请重新预审")
@@ -864,7 +932,7 @@ def _read_scoped_aux(
                 ts = _event_ts({"at": ev.get("at")})
                 if ts is not None and _in_window(ts, start, end):
                     rows.append(ev)
-                    if len(rows) > 100_000:
+                    if remaining is not None and len(rows) > 100_000:
                         raise ExportLimitError("辅助统计事件数量超限")
     except (UnicodeError, json.JSONDecodeError, RecursionError, OSError) as exc:
         raise ExportSelectionError("辅助统计来源读取或解析失败") from exc
@@ -880,6 +948,9 @@ def build_scoped_artifacts(
     rules_config: RedactRulesConfig | None = None,
     expected_sources: dict[str, str] | None = None,
     prices: Mapping[str, ModelPrice] | None = None,
+    progress: ExportProgress | None = None,
+    write_artifact: Callable[[str, bytes], None] | None = None,
+    cancelled: ExportCancelled | None = None,
 ) -> tuple[
     ExportPreviewResult,
     dict[str, bytes],
@@ -889,19 +960,22 @@ def build_scoped_artifacts(
 ]:
     """核心单次快照构建管线：供 dry-run 与 bundle 共同复用，保证口径完全一致。"""
     t0 = time.monotonic()
+    deadline = (
+        t0 + selection.deadline_seconds if selection.deadline_seconds is not None else math.inf
+    )
     _validate_selection_policy(selection)
     sections = set(_normalized_sections(selection))
 
     # Fail-closed 加载脱敏规则（即使命中 0 会话也先校验配置合法性）
     cfg = rules_config if rules_config is not None else load_redact_rules_config(strict_fail=True)
 
-    preview = preview_export_selection(store, selection)
+    preview = preview_export_selection(store, selection, progress=progress, cancelled=cancelled)
     if (
         expected_sources is not None
         and {c.session_id: c.file_fingerprint for c in preview.sessions} != expected_sources
     ):
         raise ExportSelectionError("会话已变化，请重新预审")
-    if preview.total_matched > selection.max_sessions:
+    if selection.max_sessions is not None and preview.total_matched > selection.max_sessions:
         raise ExportLimitError(
             f"选中会话数（{preview.total_matched}）超过单次导出上限（{selection.max_sessions}），请缩小时间范围或减少勾选",
             code="MAX_SESSIONS_EXCEEDED",
@@ -938,6 +1012,7 @@ def build_scoped_artifacts(
     warnings = ["analysis_only", "完整事件行投影；仅选中会话的窗内辅助统计，未纳入未选子会话或附件"]
     stats_rows: list[dict[str, Any]] = []
     files: dict[str, bytes] = {}
+    file_hashes: dict[str, str] = {}
     session_index: list[dict[str, Any]] = []
     total_read_bytes = 0
     file_bytes = 0
@@ -953,10 +1028,15 @@ def build_scoped_artifacts(
 
     def put(name: str, data: bytes) -> None:
         nonlocal file_bytes
+        _check_cancelled(cancelled)
         file_bytes += len(data)
-        if len(files) >= 2047 or file_bytes > selection.max_zip_bytes:
+        if selection.max_zip_bytes is not None and file_bytes > selection.max_zip_bytes:
             raise ExportLimitError("未压缩输出超限", code="MAX_ZIP_BYTES_EXCEEDED")
-        files[name] = data
+        file_hashes[name] = _sha256_bytes(data)
+        if write_artifact is None:
+            files[name] = data
+        else:
+            write_artifact(name, data)
 
     def dump(value: Any) -> bytes:
         return (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode(
@@ -975,13 +1055,21 @@ def build_scoped_artifacts(
         else {}
     )
     allowed_session_ids: set[str] = {cand.session_id for cand in preview.sessions}
-    for cand in preview.sessions:
+    for index, cand in enumerate(preview.sessions):
+        _check_cancelled(cancelled)
+        if progress is not None:
+            progress("redacting", index, len(preview.sessions))
         final_fingerprints[cand.session_id] = store.fingerprint(cand.session_id)
         events, fingerprint, size = _read_snapshot(
             store,
             cand.session_id,
-            remaining=selection.max_read_bytes - total_read_bytes,
-            deadline=t0 + selection.deadline_seconds,
+            remaining=(
+                selection.max_read_bytes - total_read_bytes
+                if selection.max_read_bytes is not None
+                else None
+            ),
+            deadline=deadline,
+            cancelled=cancelled,
         )
         if fingerprint != cand.file_fingerprint:
             raise ExportSelectionError("会话在导出期间变化，请重新预审")
@@ -1002,8 +1090,16 @@ def build_scoped_artifacts(
             selected_audits.append(audit_doc)
             logical_requests.extend(extract_logical_requests(cand.session_id, selected_events))
         if "harness" in sections:
+            # Lifecycle summaries do not consume conversational messages or
+            # model payloads. Keep only the trace event families they read.
             all_selected_events.extend(
-                {**ev, "session_id": cand.session_id} for ev in selected_events
+                {**ev, "session_id": cand.session_id}
+                for ev in selected_events
+                if ev.get("type") in _LIFECYCLE_TYPES
+                and (
+                    ev.get("type") != "tool/executed"
+                    or (isinstance(ev.get("cmd"), dict) and ev["cmd"].get("output_compacted"))
+                )
             )
         projected = project_session_stats_only(
             audit_doc,
@@ -1066,6 +1162,11 @@ def build_scoped_artifacts(
             }
         )
 
+        if progress is not None:
+            progress("redacting", index + 1, len(preview.sessions))
+
+    if progress is not None:
+        progress("summarizing", len(preview.sessions), len(preview.sessions))
     totals = {
         key: sum(row["usage"][key] for row in stats_rows)
         if stats_rows and all(row["usage"].get(key) is not None for row in stats_rows)
@@ -1105,9 +1206,14 @@ def build_scoped_artifacts(
             allowed=allowed_session_ids,
             start=start_ts,
             end=end_ts,
-            remaining=selection.max_read_bytes - total_read_bytes,
-            deadline=t0 + selection.deadline_seconds,
+            remaining=(
+                selection.max_read_bytes - total_read_bytes
+                if selection.max_read_bytes is not None
+                else None
+            ),
+            deadline=deadline,
             choices=True,
+            cancelled=cancelled,
         )
         total_read_bytes += choice_bytes
         choices_projected = project_choices_stats_only(scoped_choices)
@@ -1119,8 +1225,13 @@ def build_scoped_artifacts(
             allowed=allowed_session_ids,
             start=start_ts,
             end=end_ts,
-            remaining=selection.max_read_bytes - total_read_bytes,
-            deadline=t0 + selection.deadline_seconds,
+            remaining=(
+                selection.max_read_bytes - total_read_bytes
+                if selection.max_read_bytes is not None
+                else None
+            ),
+            deadline=deadline,
+            cancelled=cancelled,
         )
         total_read_bytes += trace_bytes
         traces_projected = project_traces_stats_only(
@@ -1209,7 +1320,7 @@ def build_scoped_artifacts(
         ).encode(),
     )
 
-    if time.monotonic() - t0 > selection.deadline_seconds:
+    if time.monotonic() > deadline:
         raise ExportLimitError("导出耗时超过上限", code="DEADLINE_EXCEEDED")
     if ("user" in sections and _aux_fingerprint(choice_path) != choice_fp) or (
         "harness" in sections and _aux_fingerprint(trace_path) != trace_fp
@@ -1247,7 +1358,7 @@ def build_scoped_artifacts(
         "redaction": report.to_dict(),
         "sessions": session_index,
         "warnings": warnings,
-        "sha256": {name: _sha256_bytes(data) for name, data in sorted(files.items())},
+        "sha256": dict(sorted(file_hashes.items())),
     }
     return preview, files, manifest, report, warnings
 
@@ -1284,18 +1395,10 @@ def build_scoped_export_bundle(
     return_bytes: bool = False,
     expected_sources: dict[str, str] | None = None,
     prices: Mapping[str, ModelPrice] | None = None,
+    progress: ExportProgress | None = None,
+    cancelled: ExportCancelled | None = None,
 ) -> ExportBundleResult:
     """阶段二正式导出：生成层级 ZIP 审计包（带 ``manifest.json`` 与 SHA-256 清单）。"""
-    preview, files, manifest, report, warnings = build_scoped_artifacts(
-        store,
-        selection,
-        rules_config=rules_config,
-        expected_sources=expected_sources,
-        prices=prices,
-    )
-    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode()
-    if sum(map(len, files.values())) + len(manifest_bytes) > selection.max_zip_bytes:
-        raise ExportLimitError("未压缩输出超限", code="MAX_ZIP_BYTES_EXCEEDED")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     mode_tag = "stats" if selection.content_mode == "stats_only" else "full"
     filename = f"xsgent-audit-{mode_tag}-{stamp}.zip"
@@ -1307,14 +1410,71 @@ def build_scoped_export_bundle(
     zip_data = None
     written_path = None
     try:
-        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for name, data in sorted({**files, "manifest.json": manifest_bytes}.items()):
-                info = zipfile.ZipInfo(name)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = 0o600 << 16
-                zf.writestr(info, data)
-        if tmp.stat().st_size > selection.max_zip_bytes:
+        # Separate the privacy/aggregation phase from compression. The staging
+        # directory is owner-private, contains ONLY already projected/redacted
+        # artifacts and is cleaned on success, failure or cancellation.
+        with tempfile.TemporaryDirectory(prefix=".audit-redacted-", dir=tmp.parent) as stage:
+            staged: dict[str, Path] = {}
+            uncompressed_bytes = 0
+
+            def write_artifact(name: str, data: bytes) -> None:
+                nonlocal uncompressed_bytes
+                uncompressed_bytes += len(data)
+                if (
+                    selection.max_zip_bytes is not None
+                    and uncompressed_bytes > selection.max_zip_bytes
+                ):
+                    raise ExportLimitError("未压缩输出超限", code="MAX_ZIP_BYTES_EXCEEDED")
+                if name in staged:
+                    raise ExportSelectionError("脱敏包内成员重复")
+                # Local staging names do not derive from source or archive paths.
+                path = Path(stage) / str(len(staged))
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                staged[name] = path
+
+            preview, _, manifest, report, warnings = build_scoped_artifacts(
+                store,
+                selection,
+                rules_config=rules_config,
+                expected_sources=expected_sources,
+                prices=prices,
+                progress=progress,
+                write_artifact=write_artifact,
+                cancelled=cancelled,
+            )
+            manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode()
+            write_artifact("manifest.json", manifest_bytes)
+            hashes = {**manifest["sha256"], "manifest.json": _sha256_bytes(manifest_bytes)}
+            names = sorted(staged)
+            if progress is not None:
+                progress("packaging", 0, len(names))
+            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for index, name in enumerate(names):
+                    _check_cancelled(cancelled)
+                    path = staged[name]
+                    info = zipfile.ZipInfo(name)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.external_attr = 0o600 << 16
+                    info.file_size = path.stat().st_size
+                    digest = hashlib.sha256()
+                    # Streaming compression avoids reading entire members or
+                    # the whole ZIP into memory and handles large ZIP64 files.
+                    with path.open("rb") as source, zf.open(info, "w") as target:
+                        while chunk := source.read(1024 * 1024):
+                            _check_cancelled(cancelled)
+                            digest.update(chunk)
+                            target.write(chunk)
+                    if digest.hexdigest() != hashes[name]:
+                        raise ExportSelectionError("脱敏临时文件变化，请重新生成")
+                    # Reclaim the uncompressed copy as soon as it is packed.
+                    path.unlink()
+                    if progress is not None:
+                        progress("packaging", index + 1, len(names))
+        if selection.max_zip_bytes is not None and tmp.stat().st_size > selection.max_zip_bytes:
             raise ExportLimitError("生成包超限", code="MAX_ZIP_BYTES_EXCEEDED")
+        _check_cancelled(cancelled)
         if return_bytes:
             zip_data = tmp.read_bytes()
         if out_path is not None:

@@ -117,3 +117,12 @@ def test_strict_redaction_masks_locally_administered_mac() -> None:
     address = "02:11:22:33:44:55"
     cleaned, _ = _strict("interface link/ether " + address)
     assert address not in cleaned
+
+
+@pytest.mark.parametrize(
+    "symbol",
+    ["std::vector<int>", "Widget::decode()", "demo::abc", "Codec::Config", "Namespace::a2b_Value"],
+)
+def test_ipv6_scan_preserves_cpp_namespace_tokens(symbol: str) -> None:
+    cleaned, _ = _strict(symbol)
+    assert cleaned == symbol

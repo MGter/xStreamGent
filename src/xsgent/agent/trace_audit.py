@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
+import uuid
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -67,6 +68,7 @@ def record_trace_event(
         sid = getattr(session, "id", None)
         if sid:
             fields["session_id"] = sid
+    fields.setdefault("event_id", uuid.uuid4().hex)
     payload = append_global_trace(event_type, **fields)
     if session is not None:
         append_audit = getattr(session, "append_audit_event", None)
@@ -243,6 +245,20 @@ def build_lifecycle_traces_audit(
     rem_recent: list[dict[str, Any]] = []
 
     seen_keys: set[tuple[str, str, str]] = set()
+    # Legacy trace writers mirrored one event into both logs without IDs. Match
+    # only exact cross-source copies, preserving multiplicity within each log.
+    legacy_session_mirrors: Counter[str] = Counter()
+
+    def legacy_mirror_key(ev: dict[str, Any]) -> str | None:
+        if not ev.get("at") or not ev.get("session_id"):
+            return None
+        return json.dumps(
+            {k: v for k, v in ev.items() if k not in ("turn_id", "event_id")},
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+        )
+
     for event_index, ev in enumerate([*sess, *traces]):
         et = str(ev.get("type") or "")
         at = str(ev.get("at") or "")
@@ -279,8 +295,16 @@ def build_lifecycle_traces_audit(
         elif et in ("context/filtered", "read/budget_capped", "tool/executed"):
             cid = str(ev.get("call_id") or "").strip()
             eid = str(ev.get("event_id") or "").strip()
-            # No stable identity means preserve the observation rather than
-            # collapsing distinct events merely because they share a timestamp.
+            if not cid and not eid:
+                mirror = legacy_mirror_key(ev)
+                if mirror is not None:
+                    if event_index < len(sess):
+                        legacy_session_mirrors[mirror] += 1
+                    elif legacy_session_mirrors[mirror] > 0:
+                        legacy_session_mirrors[mirror] -= 1
+                        continue
+            # No stable identity means preserve distinct observations within a
+            # source rather than collapsing events by timestamp alone.
             identity = f"call:{cid}" if cid else f"event:{eid}" if eid else f"row:{event_index}"
             stage = "read_cap" if et == "read/budget_capped" else "output_filter"
             key = (sid, identity, stage)

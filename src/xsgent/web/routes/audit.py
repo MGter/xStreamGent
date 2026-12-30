@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
+import os
 import secrets
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -471,6 +474,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         except (ExportSelectionError, ExportLimitError, RedactConfigError, *user_errors):
             return PlainTextResponse("无法安全导出", status_code=400)
 
+    from xsgent.app.audit.archive_store import AuditArchiveStore
     from xsgent.app.audit.redact import (
         KeywordRule,
         RedactConfigError,
@@ -484,6 +488,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
     )
     from xsgent.app.audit.scoped_export import (
         VALID_EXPORT_SECTIONS,
+        ExportCancelledError,
         ExportLimitError,
         ExportSelection,
         ExportSelectionError,
@@ -491,6 +496,11 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         preview_export_selection,
     )
 
+    archives = AuditArchiveStore()
+    archive_in_use: set[str] = set()
+    background_id: str | None = None
+    background_cancel: threading.Event | None = None
+    background_result: dict[str, Any] | None = None
     redact_op_cache: dict[str, tuple[str, dict[str, Any]]] = {}
     # A single per-instance approved file; no raw temporary data, bounded disk
     # and no regeneration on download. Even another HTTP client must possess
@@ -498,6 +508,10 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
     preview_cache: dict[str, tuple[float, dict[str, Any], str, dict[str, str]]] = {}
     pending: dict[str, Any] | None = None
     export_busy = False
+    # A single authenticated export at a time, with a per-request random
+    # progress capability. Worker updates contain counters only, never source IDs.
+    progress_lock = threading.Lock()
+    active_progress: dict[str, Any] | None = None
     plan_ttl = 120.0
     common_headers = {"cache-control": "no-store", "x-content-type-options": "nosniff"}
 
@@ -505,6 +519,26 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         return JSONResponse(
             {"error": "范围或规则已变化，请重新预审", "code": "EXPORT_STALE"},
             status_code=409,
+            headers=common_headers,
+        )
+
+    def _limit_exceeded(exc: ExportLimitError) -> JSONResponse:
+        # Only render a fixed public vocabulary; never echo internal exceptions,
+        # file paths, session identifiers, or user-supplied values.
+        messages = {
+            "MAX_SESSIONS_EXCEEDED": "已到达本次显式会话数预算，请调整预算。",
+            "MAX_READ_BYTES_EXCEEDED": "已到达本次显式读取预算，请调整预算。",
+            "MAX_ZIP_BYTES_EXCEEDED": "已到达本次显式输出大小预算，请调整预算。",
+            "DEADLINE_EXCEEDED": "已到达本次显式处理时间预算，请调整预算。",
+            "SESSION_DEPTH_EXCEEDED": "会话事件嵌套结构异常，无法安全读取。",
+            "SESSION_LINE_TOO_LARGE": "会话事件超过调用者指定的读取预算。",
+        }
+        return JSONResponse(
+            {
+                "error": messages.get(exc.code, "导出资源或日志结构异常，请检查日志后重试。"),
+                "code": exc.code,
+            },
+            status_code=413,
             headers=common_headers,
         )
 
@@ -524,6 +558,97 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
     def _expire_plan(plan_id: str) -> None:
         if pending is not None and pending["planId"] == plan_id:
             _clear_pending()
+
+    def _start_export_progress(payload: dict[str, Any]) -> Callable[[str, int, int], None] | None:
+        nonlocal active_progress
+        progress_id = payload.get("progressId")
+        if progress_id is None:
+            return None
+        if (
+            not isinstance(progress_id, str)
+            or len(progress_id) != 32
+            or any(ch not in "0123456789abcdef" for ch in progress_id)
+        ):
+            raise ExportSelectionError("非法的进度标识")
+        with progress_lock:
+            active_progress = {
+                "progressId": progress_id,
+                "phase": "starting",
+                "processed": 0,
+                "total": 0,
+            }
+
+        def update(phase: str, processed: int, total: int) -> None:
+            nonlocal active_progress
+            with progress_lock:
+                if active_progress is not None and active_progress["progressId"] == progress_id:
+                    active_progress = {
+                        "progressId": progress_id,
+                        "phase": phase,
+                        "processed": processed,
+                        "total": total,
+                    }
+
+        return update
+
+    def _clear_progress() -> None:
+        nonlocal active_progress
+        with progress_lock:
+            active_progress = None
+
+    async def audit_export_progress_route(request: Request) -> Response:
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401, headers=common_headers)
+        try:
+            payload = await bindings.read_json_body(request)
+            if set(payload) != {"progressId"} or not isinstance(payload["progressId"], str):
+                return JSONResponse(
+                    {"error": "进度请求无效"}, status_code=400, headers=common_headers
+                )
+            with progress_lock:
+                snapshot = (
+                    dict(active_progress)
+                    if (
+                        active_progress is not None
+                        and secrets.compare_digest(
+                            active_progress["progressId"], payload["progressId"]
+                        )
+                    )
+                    else None
+                )
+            requested_id = payload["progressId"]
+            if background_result is not None and background_result["progressId"] == requested_id:
+                return JSONResponse(background_result, headers=common_headers)
+            if snapshot is not None:
+                if background_id == requested_id:
+                    snapshot["state"] = (
+                        "cancelling"
+                        if background_cancel and background_cancel.is_set()
+                        else "running"
+                    )
+                return JSONResponse(snapshot, headers=common_headers)
+            # The server may have restarted after atomic archive publication.
+            # A completed archive is a durable receipt; partial work is not.
+            try:
+                archived = await asyncio.to_thread(archives.get, requested_id)
+            except (OSError, ValueError, TypeError):
+                archived = None
+            if archived is not None:
+                return JSONResponse(
+                    {
+                        "progressId": requested_id,
+                        "state": "ready",
+                        "result": archives.receipt(archived),
+                    },
+                    headers=common_headers,
+                )
+            return JSONResponse(
+                {"error": "导出任务不存在或已中断", "code": "EXPORT_JOB_GONE"},
+                status_code=404,
+                headers=common_headers,
+            )
+        except (ValueError, TypeError, *user_errors):
+            return JSONResponse({"error": "进度请求无效"}, status_code=400, headers=common_headers)
 
     def _parse_export_selection(payload: dict[str, Any]) -> ExportSelection:
         supported = {
@@ -547,6 +672,9 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             "adhoc_keywords",
             "text_session_ids",
             "previewId",
+            "progressId",
+            "select_all",
+            "text_select_all",
         }
         if set(payload) - supported:
             raise ExportSelectionError("未知导出字段")
@@ -555,13 +683,13 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         if profile not in ("standard", "strict") or mode not in ("stats_only", "full_text"):
             raise ExportSelectionError("不支持的脱敏档位或内容模式")
 
-        def strings(key: str, limit: int = 200) -> list[str] | None:
+        def strings(key: str, limit: int | None = None) -> list[str] | None:
             val = payload.get(key)
             if val is None:
                 return None
             if (
                 not isinstance(val, list)
-                or len(val) > limit
+                or (limit is not None and len(val) > limit)
                 or any(not isinstance(x, str) or not x.strip() for x in val)
             ):
                 raise ExportSelectionError("非法的导出筛选集合")
@@ -601,6 +729,9 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             if k
             not in {
                 "previewId",
+                "progressId",
+                "select_all",
+                "text_select_all",
                 "session_ids",
                 "text_session_ids",
                 "content_mode",
@@ -622,6 +753,9 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         try:
             payload = await bindings.read_json_body(request)
             selection = _parse_export_selection(payload)
+            if "select_all" in payload or "text_select_all" in payload:
+                raise ExportSelectionError("预览阶段不可提交全选标志")
+            progress = _start_export_progress(payload)
             # Preview is candidate discovery only, content authorization comes later.
             selection.content_mode = "stats_only"
             selection.text_session_ids = None
@@ -632,6 +766,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 hub.store,
                 selection,
                 truncate_discovery=True,
+                progress=progress,
             )
             if (await asyncio.to_thread(load_redact_rules_config)).revision != cfg.revision:
                 return _stale()
@@ -654,32 +789,46 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
             data["rulesRevision"] = cfg.revision
             return JSONResponse(data, headers=common_headers)
         except ExportLimitError as exc:
-            return JSONResponse(
-                {"error": "导出范围超限", "code": exc.code}, status_code=413, headers=common_headers
-            )
+            return _limit_exceeded(exc)
         except (ExportSelectionError, RedactConfigError, *user_errors):
             return JSONResponse(
                 {"error": "筛选或脱敏规则无效"}, status_code=400, headers=common_headers
             )
         finally:
+            _clear_progress()
             export_busy = False
 
-    async def audit_export_dry_run_route(request: Request) -> Response:
-        nonlocal export_busy, pending
-        if not bindings.is_allowed(request) or not bindings.same_origin(request):
-            return JSONResponse({"error": "未登录"}, status_code=401)
-        if export_busy:
-            return _busy()
-        export_busy = True
+    async def _prepare_export(
+        payload: dict[str, Any],
+        *,
+        archive_id: str | None = None,
+        cancel: threading.Event | None = None,
+    ) -> Response:
+        nonlocal pending
         temp = None
         try:
-            payload = await bindings.read_json_body(request)
             selection = _parse_export_selection(payload)
-            ids = selection.session_ids or []
             preview_id = payload.get("previewId")
             frozen = preview_cache.get(preview_id) if isinstance(preview_id, str) else None
             if not frozen or frozen[0] <= time.monotonic() or frozen[1] != _filters(payload):
                 return _stale()
+            select_all = payload.get("select_all", False)
+            text_select_all = payload.get("text_select_all", False)
+            if (
+                type(select_all) is not bool
+                or type(text_select_all) is not bool
+                or (select_all and selection.session_ids is not None)
+                or (text_select_all and selection.text_session_ids is not None)
+                or (text_select_all and selection.content_mode != "full_text")
+            ):
+                raise ExportSelectionError("非法的全选标志")
+            # A compact all-selection refers ONLY to the frozen candidate set,
+            # never to newly discovered sessions.
+            if select_all:
+                selection.session_ids = list(frozen[3])
+            ids = selection.session_ids or []
+            if text_select_all:
+                selection.text_session_ids = list(ids)
             if not ids or len(ids) != len(set(ids)) or not set(ids) <= frozen[3].keys():
                 return JSONResponse(
                     {"error": "请明确勾选预览中的会话"}, status_code=400, headers=common_headers
@@ -696,6 +845,7 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                         status_code=400,
                         headers=common_headers,
                     )
+            progress = _start_export_progress(payload)
             cfg = await asyncio.to_thread(load_redact_rules_config)
             if cfg.revision != frozen[2]:
                 return _stale()
@@ -720,11 +870,30 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                     rules_config=cfg,
                     prices=prices,
                     expected_sources={sid: frozen[3][sid] for sid in ids},
+                    progress=progress,
+                    cancelled=cancel.is_set if cancel is not None else None,
+                    on_cancel=cancel.set if cancel is not None else None,
                 )
             except ExportSelectionError:
                 return _stale()
             if (await asyncio.to_thread(load_redact_rules_config)).revision != cfg.revision:
                 return _stale()
+            if archive_id is not None:
+                if cancel is not None and cancel.is_set():
+                    raise ExportCancelledError()
+                if progress is not None:
+                    progress("committing", result.session_count, result.session_count)
+                meta = await temp.run_worker(
+                    archives.publish,
+                    archive_id,
+                    output,
+                    content_mode=selection.content_mode,
+                    redact_profile=selection.redact_profile,
+                    session_count=result.session_count,
+                    hits=int(result.redaction.get("hits", 0)),
+                    rules_revision=cfg.revision,
+                )
+                return JSONResponse(archives.receipt(meta), headers=common_headers)
             plan_id = secrets.token_urlsafe(32)
             pending = {
                 "planId": plan_id,
@@ -750,18 +919,248 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
                 },
                 headers=common_headers,
             )
-        except ExportLimitError as exc:
+        except ExportCancelledError:
             return JSONResponse(
-                {"error": "导出范围超限", "code": exc.code}, status_code=413, headers=common_headers
+                {"error": "已取消导出，过程文件已清理", "code": "EXPORT_CANCELLED"},
+                status_code=409,
+                headers=common_headers,
+            )
+        except ExportLimitError as exc:
+            return _limit_exceeded(exc)
+        except OSError as exc:
+            full = exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1))
+            return JSONResponse(
+                {
+                    "error": "存储空间不足，导出未完成"
+                    if full
+                    else "无法保存导出文件，请检查存储权限",
+                    "code": "EXPORT_STORAGE",
+                },
+                status_code=507 if full else 500,
+                headers=common_headers,
             )
         except (ExportSelectionError, RedactConfigError, *user_errors):
             return JSONResponse(
-                {"error": "无法安全生成预审包"}, status_code=400, headers=common_headers
+                {"error": "无法安全生成导出包"}, status_code=400, headers=common_headers
             )
         finally:
             if temp is not None:
                 temp.cleanup()
+            _clear_progress()
+
+    async def audit_export_dry_run_route(request: Request) -> Response:
+        nonlocal export_busy
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        if export_busy:
+            return _busy()
+        export_busy = True
+        try:
+            return await _prepare_export(await bindings.read_json_body(request))
+        except (ValueError, *user_errors):
+            return JSONResponse(
+                {"error": "无法安全生成导出包"}, status_code=400, headers=common_headers
+            )
+        finally:
             export_busy = False
+
+    async def audit_export_job_route(request: Request) -> Response:
+        nonlocal export_busy, background_id, background_cancel, background_result
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        if export_busy:
+            return _busy()
+        export_busy = True
+        handed_off = False
+        try:
+            payload = await bindings.read_json_body(request)
+            _parse_export_selection(payload)
+            progress_id = payload.get("progressId")
+            if progress_id is None:
+                raise ExportSelectionError("缺少任务标识")
+            # Validate the capability before using it as an archive directory.
+            _start_export_progress(payload)
+            if await asyncio.to_thread(archives.get, progress_id) is not None:
+                return JSONResponse(
+                    {"progressId": progress_id, "state": "ready"},
+                    status_code=202,
+                    headers=common_headers,
+                )
+            cancel = threading.Event()
+            background_id = progress_id
+            background_cancel = cancel
+            background_result = None
+
+            async def run() -> None:
+                nonlocal export_busy, background_id, background_cancel, background_result
+                try:
+                    response = await _prepare_export(payload, archive_id=progress_id, cancel=cancel)
+                    # All response bodies from the shared preparation path are
+                    # fixed safe JSON; never persist the submitted payload.
+                    result = json.loads(bytes(response.body))
+                    if response.status_code == 200:
+                        terminal = {"state": "ready", "result": result}
+                    else:
+                        terminal = {
+                            "state": "cancelled"
+                            if result.get("code") == "EXPORT_CANCELLED"
+                            else "failed",
+                            "error": result.get("error") or "导出未完成",
+                        }
+                    background_result = {"progressId": progress_id, **terminal}
+                except asyncio.CancelledError:
+                    cancel.set()
+                    raise
+                except Exception:
+                    background_result = {
+                        "progressId": progress_id,
+                        "state": "failed",
+                        "error": "导出未完成，请重试",
+                    }
+                finally:
+                    _clear_progress()
+                    background_id = None
+                    background_cancel = None
+                    export_busy = False
+
+            hub._spawn(run(), "audit-export")
+            handed_off = True
+            return JSONResponse(
+                {"progressId": progress_id, "state": "running"},
+                status_code=202,
+                headers=common_headers,
+            )
+        except (ValueError, OSError, *user_errors):
+            return JSONResponse({"error": "无法开始导出"}, status_code=400, headers=common_headers)
+        finally:
+            if not handed_off:
+                _clear_progress()
+                export_busy = False
+
+    async def audit_export_cancel_route(request: Request) -> Response:
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            payload = await bindings.read_json_body(request)
+            if (
+                set(payload) != {"progressId"}
+                or payload.get("progressId") != background_id
+                or background_cancel is None
+            ):
+                return JSONResponse({"error": "没有可取消的导出任务"}, status_code=404)
+            with progress_lock:
+                committing = (
+                    active_progress is not None and active_progress.get("phase") == "committing"
+                )
+            if committing:
+                return JSONResponse({"error": "正在原子保存档案，请等待完成"}, status_code=409)
+            background_cancel.set()
+            return JSONResponse({"state": "cancelling"}, headers=common_headers)
+        except (ValueError, *user_errors):
+            return JSONResponse({"error": "取消请求无效"}, status_code=400)
+
+    async def audit_export_archives_route(request: Request) -> Response:
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            return JSONResponse(await asyncio.to_thread(archives.list), headers=common_headers)
+        except (ValueError, OSError):
+            return JSONResponse(
+                {"error": "无法读取导出记录"}, status_code=500, headers=common_headers
+            )
+
+    async def audit_export_archive_download_route(request: Request) -> Response:
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        archive_id = None
+        handed_off = False
+        claimed = False
+        access_fd: int | None = None
+        try:
+            payload = await bindings.read_json_body(request)
+            if set(payload) - {"archiveId", "confirmText", "confirmOldRules"}:
+                raise ValueError("invalid download")
+            archive_id = payload.get("archiveId")
+            if not isinstance(archive_id, str) or archive_id in archive_in_use:
+                return JSONResponse({"error": "档案正在使用或标识无效"}, status_code=409)
+            archive_in_use.add(archive_id)
+            claimed = True
+            # Nonblocking acquisition holds a cross-process shared lease until
+            # the FileResponse finishes, preventing concurrent deletion.
+            access_fd = archives.acquire_access(exclusive=False)
+            meta = await asyncio.to_thread(archives.get, archive_id)
+            if meta is None:
+                return JSONResponse({"error": "档案不存在"}, status_code=404)
+            if meta["content_mode"] == "full_text" and payload.get("confirmText") is not True:
+                return JSONResponse({"error": "请确认全文导出风险"}, status_code=400)
+            cfg = await asyncio.to_thread(load_redact_rules_config)
+            if cfg.revision != meta["rulesRevision"] and payload.get("confirmOldRules") is not True:
+                return JSONResponse(
+                    {"error": "此档案使用旧脱敏规则，请从导出记录重新确认下载"}, status_code=409
+                )
+            path = await asyncio.to_thread(archives.verified_path, archive_id, meta)
+
+            claimed_id = archive_id
+            held_fd = access_fd
+
+            def release() -> None:
+                try:
+                    os.close(held_fd)
+                finally:
+                    archive_in_use.discard(claimed_id)
+
+            response = _PrivateDownload(
+                path,
+                media_type="application/zip",
+                filename="xsgent-audit.zip",
+                headers=common_headers,
+                cleanup=release,
+            )
+            handed_off = True
+            return response
+        except BlockingIOError:
+            return JSONResponse({"error": "档案正在清理，请稍后下载"}, status_code=409)
+        except (ValueError, OSError, RedactConfigError, *user_errors):
+            return JSONResponse({"error": "无法安全下载档案"}, status_code=400)
+        finally:
+            if not handed_off:
+                if access_fd is not None:
+                    os.close(access_fd)
+                if claimed and isinstance(archive_id, str):
+                    archive_in_use.discard(archive_id)
+
+    async def audit_export_archive_delete_route(request: Request) -> Response:
+        nonlocal background_result
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        archive_id = None
+        claimed = False
+        try:
+            payload = await bindings.read_json_body(request)
+            archive_id = payload.get("archiveId")
+            if (
+                set(payload) != {"archiveId", "confirmDelete"}
+                or payload.get("confirmDelete") is not True
+                or not isinstance(archive_id, str)
+            ):
+                return JSONResponse({"error": "请明确确认删除档案"}, status_code=400)
+            if archive_id in archive_in_use:
+                return JSONResponse({"error": "档案正在下载，请稍后删除"}, status_code=409)
+            archive_in_use.add(archive_id)
+            claimed = True
+            removed = await asyncio.to_thread(archives.delete, archive_id)
+            if not removed:
+                return JSONResponse({"error": "档案不存在"}, status_code=404)
+            if background_result and background_result.get("progressId") == archive_id:
+                background_result = None
+            return JSONResponse({"deleted": True}, headers=common_headers)
+        except BlockingIOError:
+            return JSONResponse({"error": "有档案正在下载，请稍后删除"}, status_code=409)
+        except (ValueError, OSError, *user_errors):
+            return JSONResponse({"error": "无法安全删除档案"}, status_code=400)
+        finally:
+            if claimed and isinstance(archive_id, str):
+                archive_in_use.discard(archive_id)
 
     async def audit_export_bundle_route(request: Request) -> Response:
         nonlocal pending, export_busy
@@ -1128,6 +1527,18 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         Route("/api/audit/export", audit_export_route),
         Route("/api/audit/export/preview", audit_export_preview_route, methods=["POST"]),
         Route("/api/audit/export/dry-run", audit_export_dry_run_route, methods=["POST"]),
+        Route("/api/audit/export/progress", audit_export_progress_route, methods=["POST"]),
+        Route("/api/audit/export/job", audit_export_job_route, methods=["POST"]),
+        Route("/api/audit/export/cancel", audit_export_cancel_route, methods=["POST"]),
+        Route("/api/audit/export/archives", audit_export_archives_route, methods=["POST"]),
+        Route(
+            "/api/audit/export/archive/download",
+            audit_export_archive_download_route,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/audit/export/archive/delete", audit_export_archive_delete_route, methods=["POST"]
+        ),
         Route("/api/audit/export/bundle", audit_export_bundle_route, methods=["POST"]),
         Route("/api/audit/redact-rules", audit_redact_rules_get_route, methods=["GET"]),
         Route("/api/audit/redact-rules", audit_redact_rules_put_route, methods=["PUT"]),

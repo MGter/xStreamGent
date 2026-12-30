@@ -36,14 +36,14 @@ def audit_temp_root() -> Path:
     return parent.absolute() / _ROOT_NAME
 
 
-def _private_dir(path: Path) -> bool:
+def is_private_audit_directory(path: Path) -> bool:
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
         return False
     return os.name != "posix" or (info.st_uid == os.getuid() and not info.st_mode & 0o077)
 
 
-def _ensure_root(root: Path) -> None:
+def ensure_private_audit_root(root: Path) -> None:
     # Reject symlink/reparse roots rather than trusting their targets.
     if root.resolve() != root.absolute():
         raise OSError("unsafe audit temporary root")
@@ -59,7 +59,7 @@ def _ensure_root(root: Path) -> None:
     ):
         raise OSError("unsafe audit temporary root")
     root.mkdir(mode=0o700, exist_ok=True)
-    if not _private_dir(root) or root.resolve() != root.absolute():
+    if not is_private_audit_directory(root) or root.resolve() != root.absolute():
         raise OSError("unsafe audit temporary root")
 
 
@@ -89,7 +89,7 @@ def _dead(pid: int) -> bool:
     return False
 
 
-def _open_regular(path: Path, *, create: bool = False) -> int:
+def open_private_audit_file(path: Path, *, create: bool = False) -> int:
     flags = os.O_RDWR if create else os.O_RDONLY
     if create:
         flags |= os.O_CREAT | os.O_EXCL
@@ -107,10 +107,7 @@ def _open_regular(path: Path, *, create: bool = False) -> int:
             or info.st_nlink != 1
             or getattr(info, "st_file_attributes", 0) & 0x400
             or (os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077))
-            or (
-                before is not None
-                and (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino)
-            )
+            or (before is not None and (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino))
         ):
             raise OSError("unsafe lease record")
     except BaseException:
@@ -124,20 +121,20 @@ class AuditTempLease:
 
     def __init__(self, root: Path | None = None) -> None:
         root = root or audit_temp_root()
-        _ensure_root(root)
+        ensure_private_audit_root(root)
         path = root / ("export-" + secrets.token_hex(16))
         path.mkdir(mode=0o700)
         self.name = str(path)
         self._fd: int | None = None
         try:
-            self._fd = _open_regular(path / _LOCK, create=True)
+            self._fd = open_private_audit_file(path / _LOCK, create=True)
             if not acquire_io_lock(self._fd, exclusive=True, blocking=False):
                 raise OSError("cannot acquire audit temporary lease")
             identity = _linux_identity()
             payload = json.dumps(
                 {"version": 1, "entry": path.name, "pid": os.getpid(), "identity": identity}
             ).encode()
-            fd = _open_regular(path / ".owner.new", create=True)
+            fd = open_private_audit_file(path / ".owner.new", create=True)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(payload)
                 handle.flush()
@@ -147,12 +144,14 @@ class AuditTempLease:
             self.cleanup()
             raise
 
-    async def run_worker(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    async def run_worker(self, fn: Any, *args: Any, on_cancel: Any = None, **kwargs: Any) -> Any:
         """Drain cancelled requests before releasing the write lease and busy flag."""
         worker = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
+            if on_cancel is not None:
+                on_cancel()
             while not worker.done():
                 try:
                     await asyncio.shield(worker)
@@ -192,7 +191,7 @@ def cleanup_orphan_audit_temp_dirs(base_dir: Path | None = None) -> int:
     try:
         parent_info = root.parent.lstat()
         if (
-            not _private_dir(root)
+            not is_private_audit_directory(root)
             or root.resolve() != root.absolute()
             or parent_info.st_uid != os.getuid()
             or parent_info.st_mode & 0o022
@@ -208,13 +207,13 @@ def cleanup_orphan_audit_temp_dirs(base_dir: Path | None = None) -> int:
                     continue
                 path = Path(entry.path)
                 try:
-                    if not _private_dir(path):
+                    if not is_private_audit_directory(path):
                         continue
-                    fd = _open_regular(path / _LOCK)
+                    fd = open_private_audit_file(path / _LOCK)
                     try:
                         if not acquire_io_lock(fd, exclusive=True, blocking=False):
                             continue
-                        marker_fd = _open_regular(path / _MARKER)
+                        marker_fd = open_private_audit_file(path / _MARKER)
                         with os.fdopen(marker_fd, "rb") as handle:
                             raw = handle.read(_MAX_MARKER + 1)
                         if len(raw) > _MAX_MARKER:
@@ -229,14 +228,36 @@ def cleanup_orphan_audit_temp_dirs(base_dir: Path | None = None) -> int:
                             or not _dead(marker["pid"])
                         ):
                             continue
-                        # Exports only create regular files. Refuse unfamiliar
-                        # structures, links, hardlinks and excessive entries.
+
+                        # A staged export may contain one owner-private tree of
+                        # numbered redacted members, or the atomic archive-ready
+                        # directory. Refuse unknown trees, links and hardlinks.
+                        def regular(item: os.DirEntry[str]) -> bool:
+                            info = item.stat(follow_symlinks=False)
+                            return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+                        def safe_entry(item: os.DirEntry[str]) -> bool:
+                            if regular(item):
+                                return True
+                            transient = item.name == "archive-ready" or re.fullmatch(
+                                r"\.audit-redacted-[a-z0-9_]+", item.name
+                            )
+                            if not transient or not is_private_audit_directory(Path(item.path)):
+                                return False
+                            with os.scandir(item.path) as members:
+                                return all(
+                                    regular(member)
+                                    and (
+                                        member.name in ("audit.zip", "archive.json")
+                                        if item.name == "archive-ready"
+                                        else member.name.isascii() and member.name.isdigit()
+                                    )
+                                    for member in members
+                                )
+
                         with os.scandir(path) as contents:
                             safe = all(
-                                i < 16
-                                and stat.S_ISREG(item.stat(follow_symlinks=False).st_mode)
-                                and item.stat(follow_symlinks=False).st_nlink == 1
-                                for i, item in enumerate(contents)
+                                i < 16 and safe_entry(item) for i, item in enumerate(contents)
                             )
                         if safe:
                             shutil.rmtree(path)

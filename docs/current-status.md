@@ -1,8 +1,10 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-30（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.31.1：手动三渠道更新中心，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
+> 复核日期：2026-12-30（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.32.0：分阶段导出、后台重连与持久档案，手动三渠道更新中心，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
 
 ## 最新验证基准
+
+v0.32.0：默认取消全局导出额度，逐会话过滤/脱敏暂存、汇总、流式压缩、档案原子保存；浏览器重连、取消清理、重复下载及手动确认删除通过本地合成与 Chromium 验证。已完成档案可跨服务重启恢复；未提交任务需要重新导出，Linux 可识别并回收死租约，Windows/macOS 原生崩溃恢复尚未验证。参见 [长任务可靠性审查](research/audit-cases/1230-long-running-operation-reliability.md)，另有两处实测待修复问题，strict xfail 不计为通过。
 
 v0.31.1：联合审计案例 AC-027–045 的已登记待修断言转为普通回归，补充实时 TERM 路径、严格导出、下载并发及统计计量护栏。配置模型与实测主/辅助线路分离；成本身份缺失与会话级观察标签明确区分，未知原因仍保留。仅为本地代码修订，真实模型 E1、各平台原生及正式 Release 仍需独立验收。
 

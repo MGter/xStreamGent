@@ -46,3 +46,5 @@
 - 版本号采用 SemVer 维护：`pyproject.toml` 与 `src/xsgent/__init__.py`（`__version__`）保持同步，功能升级递进 minor、修复与打磨递进 patch。
 - 修改共享层/公共协议前，先用 `explorer` 或符号工具枚举下游消费点、调用链与受影响测试，避免局部通过而破坏下游。
 - **大文件止血**：不继续向超长文件（`agent/loop.py`、`agent/session.py`、`agent/output_filter.py`、`agent/tools.py`）堆叠新特性，新能力拆入独立模块；编辑超长文件优先用 `outline` / `read_symbol` 定位。
+
+- **长任务工程门禁**：新增/修改长耗时、有副作用或不可廉价重试的任务，先明确工作单元、阶段进度、唯一权威提交点、取消后真实结算、断点/幂等恢复，以及过程文件所有权与清理；分别注入中断/异常/重启/并发写者验证。短小纯读取保持直接调用，不为形式统一建任务系统。详见 `docs/research/audit-cases/1230-long-running-operation-reliability.md`。

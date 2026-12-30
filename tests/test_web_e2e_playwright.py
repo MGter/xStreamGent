@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Iterator
@@ -1330,18 +1331,18 @@ def test_web_e2e_version_dialog_is_read_only_until_update_lifecycle_ready(
                 page, server.base_url, server.token
             )
             page.locator("button.env-version").click()
-            dialog = page.get_by_role("dialog").filter(has_text="版本与更新中心")
+            dialog = page.locator("dialog.update-center-dialog")
             dialog.get_by_role("button", name="检查正式版").click()
             dialog.get_by_text("v99.0.0 (v99.0.0)", exact=True).wait_for()
             assert dialog.get_by_text("仅查询发布元数据，尚未验签").is_visible()
             assert dialog.get_by_role("button", name="安装更新并重启").is_disabled()
-            assert dialog.get_by_role("button", name="回滚上一版本").is_disabled()
-            dialog.get_by_role("tab", name="预览版（Preview）").click()
+            assert dialog.get_by_role("button", name="回滚上一版本").count() == 0
+            dialog.get_by_role("tab", name=re.compile("预览版")).click()
             assert dialog.get_by_role("button", name="安装预览版并重启").is_disabled()
-            dialog.get_by_role("tab", name="源码版（Source）").click()
-            assert dialog.get_by_text("开启源码开发版渠道（未经正式发版验证）").is_visible()
+            dialog.get_by_role("tab", name=re.compile("源码版")).click()
+            assert dialog.get_by_text("启用源码开发版部署", exact=True).is_visible()
             assert not dialog.get_by_role("checkbox").is_checked()
-            dialog.get_by_role("tab", name="稳定版（Stable）").click()
+            dialog.get_by_role("tab", name=re.compile("稳定版")).click()
             page.keyboard.press("Escape")
             assert not dialog.is_visible()
             assert not (tmp_path / "unmanaged").exists()
@@ -1402,7 +1403,7 @@ def test_web_e2e_update_click_polls_real_rpc_progress(
             page = context.new_page()
             errors, page_errors, _ = _login_and_wait_hello(page, server.base_url, server.token)
             page.locator("button.env-version").click()
-            dialog = page.get_by_role("dialog").filter(has_text="版本与更新中心")
+            dialog = page.locator("dialog.update-center-dialog")
             dialog.get_by_role("button", name="安装更新并重启").click()
             dialog.get_by_text("更新已完成", exact=True).wait_for()
             assert len(calls) == 1

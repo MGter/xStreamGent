@@ -6,6 +6,7 @@ import {
   buildExportPayload,
   buildSaveRulesPayload,
   createInitialAuditExportState,
+  describeExportProgress,
 } from '../../src/xsgent/web/static/js/audit_export_state.js';
 
 test('defaults to stats_only and strict redaction and rejects none profile', () => {
@@ -171,4 +172,31 @@ test('SELECT_ALL_TEXT_SESSIONS selects and clears text sessions only for selecte
 
   state = auditExportReducer(state, { type: 'SELECT_ALL_TEXT_SESSIONS', selected: false });
   assert.deepEqual(state.textSessionIds, []);
+});
+
+test('all-selection is compact and full text still requires an explicit selection', () => {
+  let state = createInitialAuditExportState('UTC');
+  const sessions = Array.from({ length: 205 }, (_, i) => ({ session_id: `s${i}` }));
+  state = auditExportReducer(state, { type: 'PREVIEW_SUCCESS', requestId: 0,
+    preview: { sessions, previewId: 'frozen' } });
+  state = auditExportReducer(state, { type: 'SELECT_ALL_SESSIONS', selected: true });
+  let payload = buildExportPayload(state);
+  assert.equal(payload.select_all, true);
+  assert.equal(payload.session_ids, undefined);
+  state = auditExportReducer(state, { type: 'SET_CONTENT_MODE', mode: 'full_text' });
+  payload = buildExportPayload(state);
+  assert.deepEqual(payload.text_session_ids, []);
+  assert.equal(payload.text_select_all, undefined);
+  state = auditExportReducer(state, { type: 'SELECT_ALL_TEXT_SESSIONS', selected: true });
+  payload = buildExportPayload(state);
+  assert.equal(payload.text_select_all, true);
+  assert.equal(payload.text_session_ids, undefined);
+});
+
+test('progress gives the actual processed count and never fabricates a percentage', () => {
+  assert.deepEqual(describeExportProgress({ phase: 'redacting', processed: 37, total: 179 }),
+    { text: '脱敏中 · 已完成 37/179 个会话（第 38 个处理中）', processed: 37, total: 179, determinate: true });
+  assert.deepEqual(describeExportProgress({ phase: 'packaging', processed: 179, total: 205 }),
+    { text: '正在压缩 ZIP · 已压缩 179/205 个文件', processed: 179, total: 205, determinate: true });
+  assert.equal(describeExportProgress({ phase: 'redacting', processed: 180, total: 179 }).determinate, false);
 });
