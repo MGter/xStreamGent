@@ -2466,6 +2466,87 @@ def audit_to_eval(
     click.echo(f"已生成 eval 任务骨架：{result['task_dir']}")
 
 
+@audit.group("inspect")
+def audit_inspect() -> None:
+    """离线只读诊断视图（零 Agent / BranchEngine 激活）。"""
+
+
+@audit_inspect.command("context")
+@click.option(
+    "--session",
+    "session_id",
+    default=None,
+    shell_complete=_complete_session_id,
+    help="会话 ID；省略时取最近一条会话。",
+)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["text", "json"], case_sensitive=False),
+    default="text",
+    help="输出格式：text（默认）或 json。",
+)
+@click.option(
+    "--sessions-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    hidden=True,
+)
+def audit_inspect_context(
+    session_id: str | None,
+    output_format: str,
+    sessions_dir: Path | None,
+) -> None:
+    """离线检视单会话上下文组装、前缀断裂归因与滚动折叠指标。"""
+    from xsgent.app.audit.diagnostics import format_context_diagnostics_text, inspect_context
+
+    store = SessionStore(sessions_dir) if sessions_dir is not None else SessionStore()
+    target_id = session_id or store.latest().id
+    doc = inspect_context(store, target_id)
+    if output_format.lower() == "json":
+        click.echo(json.dumps(doc, ensure_ascii=False, indent=2))
+        return
+    click.echo(format_context_diagnostics_text(doc))
+
+
+@audit_inspect.command("calls")
+@click.option(
+    "--session",
+    "session_id",
+    default=None,
+    shell_complete=_complete_session_id,
+    help="会话 ID；省略时取最近一条会话。",
+)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["text", "json"], case_sensitive=False),
+    default="text",
+    help="输出格式：text（默认）或 json。",
+)
+@click.option(
+    "--sessions-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    hidden=True,
+)
+def audit_inspect_calls(
+    session_id: str | None,
+    output_format: str,
+    sessions_dir: Path | None,
+) -> None:
+    """离线检视单会话逐次 LLM 调用账本、缓存写入与费用覆盖率。"""
+    from xsgent.app.audit.diagnostics import format_calls_diagnostics_text, inspect_calls
+
+    store = SessionStore(sessions_dir) if sessions_dir is not None else SessionStore()
+    target_id = session_id or store.latest().id
+    doc = inspect_calls(store, target_id)
+    if output_format.lower() == "json":
+        click.echo(json.dumps(doc, ensure_ascii=False, indent=2))
+        return
+    click.echo(format_calls_diagnostics_text(doc))
+
+
 # ---- 一等 Worktree 与子 Agent 控制面（设计 0012） ----------------------------------
 
 
