@@ -1,6 +1,6 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[57272d7](https://github.com/MGter/xStreamGent/commit/57272d7c545fbf08b9ad0e8386af5e497dac68aa)（v0.29.0，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52716344868)）。当前代码版本为 v0.30.0（独立审计导出页与模块选择，官方新版本 CI 与签名发行另行核验）；最近正式签名发行仍为 [v0.28.2](https://github.com/MGter/xStreamGent/releases/tag/v0.28.2)。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
+> 复核日期：2026-12-30（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.31.0：手动三渠道更新中心，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
 
 ## 最新验证基准
 

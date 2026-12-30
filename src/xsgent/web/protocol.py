@@ -485,13 +485,16 @@ class UpdateStatusRequest(SessionOpRequest):
 
 
 class UpdateCheckRequest(SessionOpRequest):
-    pass
+    channel: str = "stable"
+    proxy_url: str = Field(default="", alias="proxyUrl")
 
 
 class UpdateInstallRequest(SessionOpRequest):
     target_tag: str = Field(alias="targetTag")
     expected_revision: StrictInt = Field(alias="expectedRevision")
     operation_id: str = Field(alias="operationId")
+    channel: str = "stable"
+    proxy_url: str = Field(default="", alias="proxyUrl")
 
 
 class UpdateCancelRequest(SessionOpRequest):
@@ -502,6 +505,33 @@ class UpdateCancelRequest(SessionOpRequest):
 class UpdateRollbackRequest(SessionOpRequest):
     expected_revision: StrictInt = Field(alias="expectedRevision")
     operation_id: str = Field(alias="operationId")
+
+
+class UpdateSwitchRequest(SessionOpRequest):
+    target_dir: str = Field(alias="targetDir")
+    expected_revision: StrictInt = Field(alias="expectedRevision")
+    operation_id: str = Field(alias="operationId")
+    allow_incompatible: StrictBool = Field(default=False, alias="allowIncompatible")
+
+
+class UpdateDevCheckRequest(SessionOpRequest):
+    branch: str = "master"
+    proxy_url: str = Field(default="", alias="proxyUrl")
+
+
+class UpdateDevInstallRequest(SessionOpRequest):
+    target_sha: str = Field(alias="targetSha")
+    expected_revision: StrictInt = Field(alias="expectedRevision")
+    operation_id: str = Field(alias="operationId")
+    allow_unverified_dev: StrictBool = Field(default=False, alias="allowUnverifiedDev")
+    proxy_url: str = Field(default="", alias="proxyUrl")
+
+
+class UpdateGitSyncRequest(SessionOpRequest):
+    branch: str = "master"
+    run_uv_sync: StrictBool = Field(default=True, alias="runUvSync")
+    allow_unverified_dev: StrictBool = Field(default=False, alias="allowUnverifiedDev")
+    proxy_url: str = Field(default="", alias="proxyUrl")
 
 
 # ---- 响应模型 ----------------------------------------------------------------

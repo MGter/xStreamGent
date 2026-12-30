@@ -153,3 +153,13 @@ def test_systemd_updater_unit_contract_is_argless_oneshot_without_partof() -> No
             continue
         assert not stripped.startswith("PartOf=")
         assert not stripped.startswith("BindsTo=")
+
+
+def test_preview_workflow_manual_draft_and_independent_sequence() -> None:
+    workflow = (REPO_ROOT / ".github/workflows/preview-release.yml").read_text(encoding="utf-8")
+    assert "workflow_dispatch:" in workflow
+    assert "schedule:" not in workflow and "cron:" not in workflow
+    assert 'SEQ="$GITHUB_RUN_NUMBER"' in workflow
+    assert "--prerelease --draft" in workflow
+    assert '--rollback-safe-to-commit "${ROLLBACK_SAFE_TO_COMMIT}"' in workflow
+    assert "compatibility_verified" in workflow

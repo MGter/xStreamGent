@@ -78,3 +78,60 @@ test("formatUpdatePhaseLabel and buildInstallOperationId produce deterministic o
   assert.equal(formatUpdatePhaseLabel("rolled_back"), "已回滚至上一版本");
   assert.equal(buildInstallOperationId(1700000000000, "abcd1234"), "web-upd-1700000000000-abcd1234");
 });
+
+test("dual-channel dev state, installedVersions, and proxyUrl derive buttons accurately", () => {
+  const managedDev = applyUpdateStatusPayload(createInitialUpdateState(), {
+    install: { version: "0.30.0", installMode: "managed", updateSupported: true },
+    state: "idle",
+    stateRevision: 4,
+    installedVersions: [
+      { dir: "0.30.0-abc", version: "0.30.0", tag: "v0.30.0", isCurrent: true, switchSafe: true },
+      { dir: "0.28.2-def", version: "0.28.2", tag: "v0.28.2", isCurrent: false, switchSafe: false },
+    ],
+    supportsChannels: true,
+    previewUpdateAvailable: true,
+    previewCandidate: { tag: "v0.30.0-preview.20261230", version: "0.30.0", verified: true },
+    devCandidate: { branch: "master", sha: "a".repeat(40), shortSha: "aaaaaaa", message: "test" },
+    proxyUrl: "http://127.0.0.1:7890",
+    canMutate: true,
+  });
+  assert.equal(managedDev.installedVersions.length, 2);
+  assert.equal(managedDev.proxyUrl, "http://127.0.0.1:7890");
+  const bManaged = deriveUpdateButtons(managedDev);
+  assert.equal(bManaged.canSwitch, true);
+  assert.equal(bManaged.canPreviewInstall, true);
+  assert.equal(bManaged.canDevInstall, true);
+  assert.equal(bManaged.canGitSync, false);
+
+  const gitMode = applyUpdateStatusPayload(createInitialUpdateState(), {
+    install: { version: "0.30.0", installMode: "editable", updateSupported: false },
+    state: "idle",
+    stateRevision: 1,
+    gitDev: { available: true, mode: "git_worktree", branch: "master", canSync: true, behindCount: 2 },
+    canMutate: false,
+  });
+  const bGit = deriveUpdateButtons(gitMode);
+  assert.equal(bGit.canGitSync, false);
+  assert.equal(bGit.canDevInstall, false);
+});
+
+test("old bootstrap and cleared candidate never enable new mutation", () => {
+  const base = createInitialUpdateState();
+  const payload = {
+    install: { installMode: "managed", version: "0.31.0", updateSupported: true },
+    canMutate: true, state: "idle", stateRevision: 1, supportsChannels: false,
+    previewCandidate: { tag: "v0.31.0-preview.2", verified: true },
+    previewUpdateAvailable: true,
+    devCandidate: { sha: "a".repeat(40) },
+  };
+  const blocked = deriveUpdateButtons(applyUpdateStatusPayload(base, payload));
+  assert.equal(blocked.canDevInstall, false);
+  assert.equal(blocked.canPreviewInstall, false);
+  const enabled = applyUpdateStatusPayload(base, {...payload, supportsChannels: true});
+  const cleared = applyUpdateStatusPayload(enabled, {
+    ...payload, supportsChannels: true, stateRevision: 2,
+    previewCandidate: null, devCandidate: null, previewUpdateAvailable: false,
+  });
+  assert.equal(deriveUpdateButtons(cleared).canPreviewInstall, false);
+  assert.equal(deriveUpdateButtons(cleared).canDevInstall, false);
+});

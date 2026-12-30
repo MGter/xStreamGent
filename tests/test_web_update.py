@@ -39,7 +39,14 @@ def _make_managed_service(tmp_path: Path):
     exe.parent.mkdir(parents=True)
     exe.write_text("", encoding="utf-8")
     (ver_dir / "install-receipt.json").write_text(
-        json.dumps({"install_mode": "managed", "version": "0.25.1", "channel": "stable"}),
+        json.dumps(
+            {
+                "install_mode": "managed",
+                "version": "0.25.1",
+                "channel": "stable",
+                "commit": "e" * 40,
+            }
+        ),
         encoding="utf-8",
     )
     prev_dir = root / "versions" / "0.25.0-prev"
@@ -271,3 +278,278 @@ def test_public_release_query_is_informational_and_no_release_is_distinct(
     assert status["candidate"]["verified"] is False
     assert status["canMutate"] is False
     assert not (tmp_path / "update" / "transaction.json").exists()
+
+
+def test_normalize_update_proxy_url_valid_and_invalid() -> None:
+    from xsgent.app.update import normalize_update_proxy_url
+
+    assert normalize_update_proxy_url("") == ""
+    assert normalize_update_proxy_url("  ") == ""
+    assert normalize_update_proxy_url("http://127.0.0.1:7890/") == "http://127.0.0.1:7890"
+    assert normalize_update_proxy_url("https://[::1]:8443") == "https://[::1]:8443"
+
+    for bad in [
+        "http://Proxy.Local:8080",
+        "http://192.0.2.1:8080",
+        "http://user:pass@127.0.0.1:7890",
+        "socks5://127.0.0.1:1080",
+        "http://127.0.0.1:7890/path",
+        "http://127.0.0.1:7890?a=1",
+        "http://127.0.0.1",
+        "http://127.0.0.1:0",
+    ]:
+        with pytest.raises(UpdateError) as exc:
+            normalize_update_proxy_url(bad)
+        assert exc.value.code == "invalid_proxy"
+
+
+def test_installed_versions_list_and_request_switch(tmp_path: Path) -> None:
+    svc, _, _, root = _make_managed_service(tmp_path)
+    for dirname, ver, channel, commit in [
+        ("0.24.0-old", "0.24.0", "stable", "11111111"),
+        ("0.26.0-new", "0.26.0", "stable", "22222222"),
+    ]:
+        vdir = root / "versions" / dirname
+        (vdir / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+        (vdir / ".venv" / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+        (vdir / "install-receipt.json").write_text(
+            json.dumps(
+                {
+                    "install_mode": "managed",
+                    "version": ver,
+                    "tag": f"v{ver}",
+                    "channel": channel,
+                    "commit": commit,
+                    "installed_at": "2026-12-29T00:00:00Z",
+                    "rollback_safe_to": "0.25.1" if ver == "0.26.0" else "",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    st = svc.status()
+    dirs = [item["dir"] for item in st["installedVersions"]]
+    assert "0.26.0-new" in dirs
+    assert "0.24.0-old" in dirs
+    old_item = next(item for item in st["installedVersions"] if item["dir"] == "0.24.0-old")
+    new_item = next(item for item in st["installedVersions"] if item["dir"] == "0.26.0-new")
+    assert old_item["switchSafe"] is False
+    assert new_item["switchSafe"] is True
+
+    with pytest.raises(UpdateError) as exc:
+        svc.request_switch(
+            target_dir="0.24.0-old",
+            expected_revision=st["stateRevision"],
+            operation_id="op-sw-1",
+            allow_incompatible=False,
+        )
+    assert exc.value.code == "incompatible_data"
+
+    out = svc.request_switch(
+        target_dir="0.26.0-new",
+        expected_revision=st["stateRevision"],
+        operation_id="op-sw-2",
+    )
+    assert out["pendingAction"] == "switch"
+    assert out["targetTag"] == "v0.26.0"
+
+    replay = svc.request_switch(
+        target_dir="0.26.0-new",
+        expected_revision=st["stateRevision"],
+        operation_id="op-sw-2",
+    )
+    assert replay["idempotentReplay"] is True
+
+
+def test_preview_channel_signed_check_and_install(tmp_path: Path) -> None:
+    rm = _load_release_manifest_module()
+    svc, _, _, root = _make_managed_service(tmp_path)
+    key_id = "k-preview-2026"
+    priv_b64, key_entry = rm.generate_ed25519_keypair(key_id=key_id)
+    (root / "bootstrap" / "trusted_keys.json").write_text(
+        json.dumps({"schema_version": 1, "keys": [key_entry]}),
+        encoding="utf-8",
+    )
+    manifest = {
+        "schema_version": 1,
+        "key_id": key_id,
+        "repository": "MGter/xStreamGent",
+        "repository_id": 1511464444,
+        "version": "0.25.1",
+        "tag": "v0.25.1-preview.20261230",
+        "commit": "b" * 40,
+        "channel": "preview",
+        "release_sequence": 20261230,
+        "published_at": "2026-12-30T02:00:00Z",
+        "minimum_updater_protocol": 1,
+        "data_compatibility": {
+            "sessions_schema": 1,
+            "settings_schema": 1,
+            "downgrade_safe_to": "0.25.1",
+            "downgrade_safe_to_commit": "e" * 40,
+        },
+        "assets": [
+            {
+                "name": "xsgent-0.25.1.tar.gz",
+                "kind": "linux-bundle",
+                "supported": True,
+                "size_bytes": 1234,
+                "sha256": "c" * 64,
+            }
+        ],
+    }
+    signature = rm.sign_manifest(manifest, private_key_b64=priv_b64)
+    checked = svc.check(channel="preview", manifest=manifest, signature=signature)
+    assert checked["previewReleaseFound"] is True
+    assert checked["previewUpdateAvailable"] is True
+    assert checked["previewCandidate"]["tag"] == "v0.25.1-preview.20261230"
+    assert checked["previewCandidate"]["verified"] is True
+
+    installed = svc.request_install(
+        target_tag="v0.25.1-preview.20261230",
+        channel="preview",
+        expected_revision=checked["stateRevision"],
+        operation_id="op-preview-1",
+        proxy_url="http://127.0.0.1:7890",
+    )
+    assert installed["pendingAction"] == "install_preview"
+    assert installed["proxyUrl"] == "http://127.0.0.1:7890"
+    tx = json.loads((root / "update" / "transaction.json").read_text(encoding="utf-8"))
+    assert tx["target_channel"] == "preview"
+    assert tx["pending_action"] == "install_preview"
+    # Simulate completed preview without using real session data.
+    tx.update(state="committed", pending_action="")
+    svc._save_tx(tx)
+    (root / "update" / "preview-high-water.json").write_text(json.dumps({"sequence": 20261230}))
+    checked_again = svc.check(channel="preview", manifest=manifest, signature=signature)
+    assert checked_again["previewUpdateAvailable"] is False
+    with pytest.raises(UpdateError, match="已安装、已处理"):
+        svc.request_install(
+            target_tag=manifest["tag"],
+            channel="preview",
+            expected_revision=checked_again["stateRevision"],
+            operation_id="preview-replay",
+        )
+
+
+def test_managed_dev_check_and_install_with_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xsgent.app import update
+
+    svc, _, _, root = _make_managed_service(tmp_path)
+    seen_proxy: list[str] = []
+    sha = "a" * 40
+
+    def fake_latest_master(branch: str = "master", *, proxy_url: str = "") -> dict[str, object]:
+        seen_proxy.append(proxy_url)
+        return {
+            "branch": branch,
+            "sha": sha,
+            "shortSha": sha[:7],
+            "message": "feat: test dev commit",
+            "committedAt": "2026-12-30T00:00:00Z",
+            "verified": False,
+        }
+
+    monkeypatch.setattr(update, "_latest_master_commit", fake_latest_master)
+    checked = svc.dev_check(branch="master", proxy_url="http://127.0.0.1:7890/")
+    assert seen_proxy == ["http://127.0.0.1:7890"]
+    assert checked["devCandidate"]["sha"] == sha
+
+    with pytest.raises(UpdateError) as exc:
+        svc.request_dev_install(
+            target_sha=sha,
+            expected_revision=checked["stateRevision"],
+            operation_id="op-dev-1",
+            allow_unverified_dev=False,
+        )
+    assert exc.value.code == "dev_opt_in_required"
+
+    with pytest.raises(UpdateError) as wrong_sha:
+        svc.request_dev_install(
+            target_sha="b" * 40,
+            expected_revision=checked["stateRevision"],
+            operation_id="wrong-sha",
+            allow_unverified_dev=True,
+        )
+    assert wrong_sha.value.code == "candidate_mismatch"
+
+    out = svc.request_dev_install(
+        target_sha=sha,
+        expected_revision=checked["stateRevision"],
+        operation_id="op-dev-2",
+        allow_unverified_dev=True,
+        proxy_url="http://127.0.0.1:7890",
+    )
+    assert out["pendingAction"] == "install_dev"
+    assert out["proxyUrl"] == "http://127.0.0.1:7890"
+    tx = json.loads((root / "update" / "transaction.json").read_text(encoding="utf-8"))
+    assert tx["target_sha"] == sha
+    assert tx["proxy_url"] == "http://127.0.0.1:7890"
+
+
+def test_git_dev_sync_clean_dirty_and_wrong_branch(tmp_path: Path) -> None:
+    import subprocess
+
+    origin = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    pusher = tmp_path / "pusher"
+
+    def git(cwd: Path, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+    git(tmp_path, "init", "--bare", str(origin))
+    git(tmp_path, "clone", str(origin), str(pusher))
+    git(pusher, "config", "user.email", "dev@example.com")
+    git(pusher, "config", "user.name", "Dev")
+    git(pusher, "checkout", "-b", "master")
+    (pusher / "pyproject.toml").write_text("[project]\nname='xsgent'\n", encoding="utf-8")
+    git(pusher, "add", "pyproject.toml")
+    git(pusher, "commit", "-m", "init master")
+    git(pusher, "push", "-u", "origin", "master")
+
+    git(tmp_path, "clone", "-b", "master", str(origin), str(work))
+    git(work, "config", "user.email", "dev@example.com")
+    git(work, "config", "user.name", "Dev")
+
+    (pusher / "hello.txt").write_text("v2\n", encoding="utf-8")
+    git(pusher, "add", "hello.txt")
+    git(pusher, "commit", "-m", "feat: new commit")
+    git(pusher, "push", "origin", "master")
+
+    svc = UpdateService(managed_root=tmp_path / "managed", git_repo=work)
+    status = svc.status()
+    assert status["gitDev"]["available"] is True
+    assert status["gitDev"]["canSync"] is False
+    with pytest.raises(UpdateError) as origin_error:
+        svc.dev_check(branch="master")
+    assert origin_error.value.code == "untrusted_origin"
+    with pytest.raises(UpdateError) as direct:
+        svc.request_git_sync(branch="master", run_uv_sync=True, allow_unverified_dev=True)
+    assert direct.value.code == "source_requires_supervisor"
+    assert not (work / "hello.txt").exists()
+
+
+def test_stable_sequence_does_not_inherit_preview_sequence(tmp_path: Path) -> None:
+    svc, manifest, signature, _root = _make_managed_service(tmp_path)
+    tx = svc._load_tx()
+    tx.update(target_channel="preview", target_sequence=20261230)
+    svc._save_tx(tx)
+    checked = svc.check(manifest=manifest, signature=signature)
+    assert checked["updateAvailable"] is True
+    assert checked["candidate"]["releaseSequence"] == 5
+
+
+def test_old_bootstrap_blocks_new_channel_transactions(tmp_path: Path, monkeypatch) -> None:
+    svc, _, _, _root = _make_managed_service(tmp_path)
+    monkeypatch.setattr(svc, "_supports_channels", lambda: False)
+    with pytest.raises(UpdateError) as exc:
+        svc.request_dev_install(
+            target_sha="a" * 40,
+            expected_revision=0,
+            operation_id="old-bootstrap",
+            allow_unverified_dev=True,
+        )
+    assert exc.value.code == "supervisor_upgrade_required"
+    assert not svc.status()["supportsChannels"]

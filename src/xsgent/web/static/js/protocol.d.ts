@@ -425,6 +425,31 @@ export interface UpdateCancelRequest {
 
 export interface UpdateCheckRequest {
   session?: string;
+  channel?: string;
+  proxyUrl?: string;
+}
+
+export interface UpdateDevCheckRequest {
+  session?: string;
+  branch?: string;
+  proxyUrl?: string;
+}
+
+export interface UpdateDevInstallRequest {
+  session?: string;
+  targetSha: string;
+  expectedRevision: number;
+  operationId: string;
+  allowUnverifiedDev?: boolean;
+  proxyUrl?: string;
+}
+
+export interface UpdateGitSyncRequest {
+  session?: string;
+  branch?: string;
+  runUvSync?: boolean;
+  allowUnverifiedDev?: boolean;
+  proxyUrl?: string;
 }
 
 export interface UpdateInstallRequest {
@@ -432,6 +457,8 @@ export interface UpdateInstallRequest {
   targetTag: string;
   expectedRevision: number;
   operationId: string;
+  channel?: string;
+  proxyUrl?: string;
 }
 
 export interface UpdateRollbackRequest {
@@ -442,6 +469,14 @@ export interface UpdateRollbackRequest {
 
 export interface UpdateStatusRequest {
   session?: string;
+}
+
+export interface UpdateSwitchRequest {
+  session?: string;
+  targetDir: string;
+  expectedRevision: number;
+  operationId: string;
+  allowIncompatible?: boolean;
 }
 
 export interface UsageOverviewRequest {
@@ -905,9 +940,13 @@ export interface OpRequestMap {
   "subagent": SubagentRequest;
   "update.cancel": UpdateCancelRequest;
   "update.check": UpdateCheckRequest;
+  "update.dev_check": UpdateDevCheckRequest;
+  "update.dev_install": UpdateDevInstallRequest;
+  "update.git_sync": UpdateGitSyncRequest;
   "update.install": UpdateInstallRequest;
   "update.rollback": UpdateRollbackRequest;
   "update.status": UpdateStatusRequest;
+  "update.switch": UpdateSwitchRequest;
   "usage.overview": UsageOverviewRequest;
   "workspaces.collapse": WorkspacesCollapseRequest;
   "workspaces.hide": WorkspacesHideRequest;
@@ -987,9 +1026,13 @@ export interface OpResponseMap {
   "subagent": unknown;
   "update.cancel": unknown;
   "update.check": unknown;
+  "update.dev_check": unknown;
+  "update.dev_install": unknown;
+  "update.git_sync": unknown;
   "update.install": unknown;
   "update.rollback": unknown;
   "update.status": unknown;
+  "update.switch": unknown;
   "usage.overview": unknown;
   "workspaces.collapse": unknown;
   "workspaces.hide": WorkspacesStateResponse;

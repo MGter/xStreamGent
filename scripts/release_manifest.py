@@ -144,7 +144,7 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         raise ManifestError(f"非法 tag 格式: {manifest['tag']!r}")
     if not _HEX40_RE.fullmatch(manifest["commit"]):
         raise ManifestError(f"非法 commit SHA: {manifest['commit']!r}")
-    if manifest["channel"] not in ("stable", "beta", "canary"):
+    if manifest["channel"] not in ("stable", "preview", "beta", "canary"):
         raise ManifestError(f"非法发布渠道: {manifest['channel']!r}")
     seq = manifest.get("release_sequence")
     if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
@@ -158,6 +158,12 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
     data_compat = manifest.get("data_compatibility")
     if not isinstance(data_compat, dict):
         raise ManifestError("data_compatibility 必须是对象")
+    if manifest["channel"] == "preview":
+        if not manifest["tag"].startswith(f"v{manifest['version']}-preview."):
+            raise ManifestError("preview tag 必须对应实际包版本")
+        predecessor = data_compat.get("downgrade_safe_to_commit")
+        if not isinstance(predecessor, str) or not _HEX40_RE.fullmatch(predecessor):
+            raise ManifestError("preview 必须确认经过验证的前序完整 commit SHA")
     assets = manifest.get("assets")
     if not isinstance(assets, list) or not assets:
         raise ManifestError("assets 必须是非空列表")
@@ -417,6 +423,11 @@ def _cmd_build(args: argparse.Namespace) -> int:
             "sessions_schema": 1,
             "settings_schema": 1,
             "downgrade_safe_to": args.rollback_safe_to or args.version,
+            **(
+                {"downgrade_safe_to_commit": args.rollback_safe_to_commit}
+                if args.rollback_safe_to_commit
+                else {}
+            ),
         },
     )
     out = Path(args.output)
@@ -492,6 +503,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--published-at", default=None)
     p_build.add_argument("--asset", action="append", required=True)
     p_build.add_argument("--rollback-safe-to", default="", help="经过验证的上一兼容版本")
+    p_build.add_argument("--rollback-safe-to-commit", default="", help="预览版的已验证前序 SHA")
     p_build.add_argument("--allow-sdist", action="append", default=[])
     p_build.add_argument("--output", required=True)
     p_build.set_defaults(func=_cmd_build)

@@ -45,6 +45,15 @@ if [[ -d packaging/bootstrap ]]; then
     install -m 755 packaging/bootstrap/supervisor.py "$bundle/bootstrap/supervisor.py"
     install -m 644 packaging/bootstrap/trusted_keys.json "$bundle/bootstrap/trusted_keys.json"
     install -m 644 packaging/bootstrap/xsgent-updater.service "$bundle/bootstrap/xsgent-updater.service"
+    # A clean checkout's commit is included in the bundle digest. Never label
+    # a dirty development build as an exact published commit.
+    if command -v git >/dev/null && [[ -d .git || -f .git ]] && \
+       [[ -z "$(git status --porcelain)" ]]; then
+        build_sha="$(git rev-parse HEAD)"
+        if [[ "$build_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            printf '%s\n' "$build_sha" > "$bundle/bootstrap/source-commit.txt"
+        fi
+    fi
 fi
 
 # 4. 轮子/哈希预检（若脚本可用）

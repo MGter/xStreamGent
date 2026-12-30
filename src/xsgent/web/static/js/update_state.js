@@ -34,7 +34,20 @@ export function createInitialUpdateState(hello = null) {
     pendingAction: "",
     candidate: null,
     updateAvailable: false,
+    releaseFound: null,
+    previewCandidate: null,
+    previewReleaseFound: null,
+    previewUpdateAvailable: false,
+    supportsChannels: false,
+    currentCommit: "",
+    currentChannel: "stable",
     hasPrevious: false,
+    rollbackSafe: true,
+    installedVersions: [],
+    devCandidate: null,
+    gitDev: null,
+    gitSyncResult: null,
+    proxyUrl: "",
     canMutate: false,
     mutationBlockedReason: "",
     lastError: null,
@@ -51,11 +64,18 @@ export function applyUpdateStatusPayload(prev, payload) {
   const install = payload.install && typeof payload.install === "object" ? payload.install : {};
   const maint = payload.maintenance && typeof payload.maintenance === "object" ? payload.maintenance : {};
   const candidate = payload.candidate && typeof payload.candidate === "object" ? payload.candidate : null;
+  const previewCandidate = Object.hasOwn(payload, "previewCandidate")
+    ? (payload.previewCandidate && typeof payload.previewCandidate === "object" ? payload.previewCandidate : null)
+    : base.previewCandidate;
   const currentVersion = install.version ?? base.currentVersion;
   const updateAvailable =
     typeof payload.updateAvailable === "boolean"
       ? payload.updateAvailable
       : Boolean(candidate && candidate.version && candidate.version !== currentVersion);
+  const previewUpdateAvailable =
+    typeof payload.previewUpdateAvailable === "boolean"
+      ? payload.previewUpdateAvailable
+      : Boolean(previewCandidate?.available && previewCandidate?.verified);
 
   return {
     ...base,
@@ -74,7 +94,27 @@ export function applyUpdateStatusPayload(prev, payload) {
     candidate,
     updateAvailable,
     releaseFound: payload.releaseFound ?? base.releaseFound ?? null,
+    previewCandidate,
+    previewReleaseFound: payload.previewReleaseFound ?? base.previewReleaseFound ?? null,
+    previewUpdateAvailable,
+    supportsChannels: Boolean(payload.supportsChannels),
+    currentCommit: String(payload.currentCommit || ""),
+    currentChannel: String(payload.currentChannel || install.channel || "stable"),
     hasPrevious: Boolean(payload.hasPrevious),
+    rollbackSafe: payload.rollbackSafe !== false,
+    installedVersions: Array.isArray(payload.installedVersions)
+      ? payload.installedVersions
+      : base.installedVersions,
+    devCandidate: Object.hasOwn(payload, "devCandidate")
+      ? (payload.devCandidate && typeof payload.devCandidate === "object" ? payload.devCandidate : null)
+      : base.devCandidate,
+    gitDev:
+      payload.gitDev && typeof payload.gitDev === "object" ? payload.gitDev : base.gitDev,
+    gitSyncResult:
+      payload.gitSyncResult && typeof payload.gitSyncResult === "object"
+        ? payload.gitSyncResult
+        : base.gitSyncResult,
+    proxyUrl: typeof payload.proxyUrl === "string" ? payload.proxyUrl : base.proxyUrl,
     canMutate: Boolean(payload.canMutate),
     mutationBlockedReason: String(payload.mutationBlockedReason || ""),
     lastError: payload.lastError ?? null,
@@ -130,6 +170,14 @@ export function deriveUpdateButtons(viewState) {
     Boolean(s.candidate?.tag) &&
     (s.state === "available" || s.state === "staged") &&
     s.updateAvailable;
+  const canPreviewInstall =
+    Boolean(s.canMutate) &&
+    !s.loading &&
+    !s.busy &&
+    !inFlight &&
+    Boolean(s.previewCandidate?.tag) &&
+    Boolean(s.previewCandidate?.verified) &&
+    Boolean(s.supportsChannels) && s.previewUpdateAvailable && !s.pendingAction;
   const canCancel =
     Boolean(s.canMutate) &&
     !s.loading &&
@@ -137,13 +185,29 @@ export function deriveUpdateButtons(viewState) {
     ["available", "staged", "waiting_idle", "draining"].includes(s.state) &&
     Boolean(s.pendingAction);
   const canRollback =
-    Boolean(s.canMutate) && !s.loading && !s.busy && !inFlight && Boolean(s.hasPrevious);
+    Boolean(s.canMutate) && !s.loading && !s.busy && !inFlight && Boolean(s.hasPrevious) && Boolean(s.rollbackSafe);
+  const canSwitch = Boolean(s.supportsChannels && s.canMutate) && !s.loading && !s.busy && !inFlight && !s.pendingAction;
+  const canDevCheck = !s.loading && !s.busy && !inFlight;
+  const canDevInstall =
+    Boolean(s.canMutate) &&
+    !s.loading &&
+    !s.busy &&
+    !inFlight &&
+    s.installMode === "managed" &&
+    Boolean(s.supportsChannels) && Boolean(s.devCandidate?.sha) &&
+    s.devCandidate.sha !== s.currentCommit && !s.pendingAction;
+  const canGitSync = false; // Live editable checkouts have no transactional supervisor.
   return {
     inFlight,
     canCheck,
     canInstall,
+    canPreviewInstall,
     canCancel,
     canRollback,
+    canSwitch,
+    canDevCheck,
+    canDevInstall,
+    canGitSync,
   };
 }
 

@@ -120,14 +120,21 @@ uv pip install --quiet --python "$ver_dir/.venv/bin/python" --no-deps "./$wheel_
 uv pip check --python "$ver_dir/.venv/bin/python"
 test "$("$ver_dir/.venv/bin/python" -I -c 'import xsgent; print(xsgent.__version__)')" = "$version"
 "$ver_dir/.venv/bin/python" -I -m xsgent --help >/dev/null
-"$ver_dir/.venv/bin/python" -I - "$ver_dir" "$ver_dir_name" "$version" "$wheel_sha" "$extras_raw" "$uv_path" <<'PYEOF'
+build_sha=""
+if [[ -f ./bootstrap/source-commit.txt ]]; then
+    build_sha="$(cat ./bootstrap/source-commit.txt)"
+    [[ "$build_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "非法包提交 SHA" >&2; exit 1; }
+fi
+"$ver_dir/.venv/bin/python" -I - "$ver_dir" "$ver_dir_name" "$version" "$wheel_sha" "$extras_raw" "$uv_path" "$build_sha" <<'PYEOF'
 import json, sys
 from datetime import UTC, datetime
 from pathlib import Path
-path, name, version, digest, extras, uv_path = sys.argv[1:]
+path, name, version, digest, extras, uv_path, commit = sys.argv[1:]
 receipt = {"schema_version": 1, "install_mode": "managed", "version": version,
            "version_dir": name, "wheel_sha256": digest, "extras": extras.split(",") if extras else [],
            "uv_path": uv_path, "channel": "stable", "installed_at": datetime.now(UTC).isoformat()}
+if commit:
+    receipt["commit"] = commit
 (Path(path) / "install-receipt.json").write_text(json.dumps(receipt) + "\n", encoding="utf-8")
 PYEOF
 ln -s "versions/$ver_dir_name" "$managed_root/current"

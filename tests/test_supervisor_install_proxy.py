@@ -195,3 +195,214 @@ def test_actual_uv_child_uses_local_connect_proxy_without_credentials(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_explicit_update_proxy_in_clean_install_env(
+    supervisor, monkeypatch, tmp_path: Path
+) -> None:
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    env = supervisor.clean_install_env(
+        tmp_path / "root", tmp_path / "scratch", proxy_url="http://127.0.0.1:7890/"
+    )
+    assert env["HTTP_PROXY"] == env["http_proxy"] == "http://127.0.0.1:7890"
+    assert env["HTTPS_PROXY"] == env["https_proxy"] == "http://127.0.0.1:7890"
+    assert env["UV_SYSTEM_CERTS"] == env["UV_NATIVE_TLS"] == "true"
+
+    bad_env = supervisor.clean_install_env(
+        tmp_path / "root", tmp_path / "scratch", proxy_url="http://user:secret@127.0.0.1:7890"
+    )
+    assert "HTTP_PROXY" not in bad_env and "HTTPS_PROXY" not in bad_env
+
+
+def test_supervisor_preview_exact_predecessor_and_independent_sequence(
+    supervisor, tmp_path: Path
+) -> None:
+    import json
+
+    spec = importlib.util.spec_from_file_location(
+        "preview_test_manifest", BOOTSTRAP.parents[1] / "scripts/release_manifest.py"
+    )
+    assert spec and spec.loader
+    rm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rm)
+    root = tmp_path / "managed"
+    old = root / "versions/0.30.0-fixture"
+    (old / ".venv/bin").mkdir(parents=True)
+    (old / ".venv/bin/python").touch()
+    (root / "current").symlink_to("versions/0.30.0-fixture")
+    receipt = {
+        "install_mode": "managed",
+        "version": "0.30.0",
+        "channel": "stable",
+        "release_sequence": 3,
+        "commit": "a" * 40,
+    }
+    (old / "install-receipt.json").write_text(json.dumps(receipt))
+    (root / "bootstrap").mkdir()
+    (root / "update").mkdir()
+    (root / "update/high-water.json").write_text('{"sequence":3}')
+    secret, key = rm.generate_ed25519_keypair(key_id="preview-fixture")
+    (root / "bootstrap/trusted_keys.json").write_text(
+        json.dumps(
+            {
+                "repository": "MGter/xStreamGent",
+                "repository_id": 1511464444,
+                "keys": [key],
+            }
+        )
+    )
+    manifest = rm.build_manifest(
+        version="0.31.0",
+        tag="v0.31.0-preview.1",
+        channel="preview",
+        commit="b" * 40,
+        key_id="preview-fixture",
+        release_sequence=1,
+        repository_id=1511464444,
+        data_compatibility={
+            "sessions_schema": 1,
+            "settings_schema": 1,
+            "downgrade_safe_to": "0.30.0",
+            "downgrade_safe_to_commit": "a" * 40,
+        },
+        assets=[
+            {
+                "kind": "linux-bundle",
+                "name": "xsgent-0.31.0.tar.gz",
+                "size_bytes": 123,
+                "sha256": "c" * 64,
+                "supported": True,
+            }
+        ],
+    )
+
+    def tx_for(m):
+        return {
+            "from_version": receipt["version"],
+            "from_version_dir": old.name,
+            "target_tag": m["tag"],
+            "target_commit": m["commit"],
+            "preview_manifest": m,
+            "preview_signature": rm.sign_manifest(m, private_key_b64=secret),
+        }
+
+    assert supervisor.verified_candidate(root, tx_for(manifest), channel="preview")[0] == manifest
+    wrong = {
+        **manifest,
+        "data_compatibility": {
+            **manifest["data_compatibility"],
+            "downgrade_safe_to_commit": "d" * 40,
+        },
+    }
+    with pytest.raises(supervisor.upd.UpdaterError) as exc:
+        supervisor.verified_candidate(root, tx_for(wrong), channel="preview")
+    assert exc.value.code == "incompatible_data"
+    (root / "update/preview-high-water.json").write_text('{"sequence":1}')
+    with pytest.raises(supervisor.upd.UpdaterError):
+        supervisor.verified_candidate(root, tx_for(manifest), channel="preview")
+    assert (root / "current").resolve() == old
+
+
+def test_source_stage_rejects_unconfirmed_sha_before_io(supervisor, tmp_path) -> None:
+    with pytest.raises(supervisor.upd.UpdaterError) as exc:
+        supervisor.stage_dev_commit(
+            tmp_path,
+            {
+                "target_sha": "a" * 40,
+                "allow_unverified_dev": True,
+                "target_commit": "a" * 40,
+                "dev_candidate": {"branch": "master", "sha": "b" * 40},
+            },
+        )
+    assert exc.value.code == "candidate_mismatch"
+    assert not (tmp_path / "versions").exists()
+
+
+def test_source_stage_master_advance_never_changes_current(
+    supervisor, monkeypatch, tmp_path: Path
+) -> None:
+    import json
+
+    root = tmp_path / "managed"
+    old = root / "versions/0.30.0-fixture"
+    (old / ".venv/bin").mkdir(parents=True)
+    (old / ".venv/bin/python").touch()
+    (root / "current").symlink_to("versions/0.30.0-fixture")
+    (root / "update").mkdir()
+    (old / "install-receipt.json").write_text(
+        json.dumps(
+            {
+                "install_mode": "managed",
+                "version": "0.30.0",
+                "channel": "stable",
+                "uv_path": sys.executable,
+                "extras": [],
+            }
+        )
+    )
+    monkeypatch.setattr(
+        supervisor.shutil, "disk_usage", lambda _: type("Disk", (), {"free": 10**10})()
+    )
+    commands = []
+
+    def run(args, **kwargs):
+        commands.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout="b" * 40 + "\n")
+
+    monkeypatch.setattr(supervisor.subprocess, "run", run)
+    with pytest.raises(supervisor.upd.UpdaterError) as exc:
+        supervisor.stage_dev_commit(
+            root,
+            {
+                "target_sha": "a" * 40,
+                "allow_unverified_dev": True,
+                "target_commit": "a" * 40,
+                "dev_candidate": {"branch": "master", "sha": "a" * 40},
+                "from_version_dir": old.name,
+                "from_version": "0.30.0",
+                "state_revision": 1,
+                "operation_id": "advance",
+            },
+        )
+    assert exc.value.code == "candidate_mismatch"
+    assert len(commands) == 2
+    assert (root / "current").resolve() == old
+    assert list((root / "versions").iterdir()) == [old]
+
+
+def test_supervisor_interrupted_switch_restores_both_pointers(supervisor, tmp_path: Path) -> None:
+    import json
+
+    root = tmp_path / "managed"
+    for name in ("0.30.0-before", "0.31.0-next", "0.29.0-prior"):
+        directory = root / "versions" / name
+        (directory / ".venv/bin").mkdir(parents=True)
+        (directory / ".venv/bin/python").touch()
+        (directory / "install-receipt.json").write_text(
+            json.dumps(
+                {
+                    "install_mode": "managed",
+                    "version": name.split("-")[0],
+                }
+            )
+        )
+    (root / "current").symlink_to("versions/0.31.0-next")
+    (root / "previous").symlink_to("versions/0.30.0-before")
+    (root / "update").mkdir()
+    (root / "update/transaction.json").write_text(
+        json.dumps(
+            {
+                "state": "starting",
+                "pending_action": "install_preview",
+                "old_target": "versions/0.30.0-before",
+                "prior_previous": "versions/0.29.0-prior",
+                "state_revision": 3,
+                "operation_id": "interrupted",
+            }
+        )
+    )
+    supervisor.Supervisor(root, []).recover()
+    assert (root / "current").resolve() == root / "versions/0.30.0-before"
+    assert (root / "previous").resolve() == root / "versions/0.29.0-prior"
+    assert supervisor.upd.load_transaction(root)["state"] == "rolled_back"

@@ -29,6 +29,7 @@ REPOSITORY = "MGter/xStreamGent"
 REPOSITORY_ID = 1511464444
 RELEASE_BASE = f"https://github.com/{REPOSITORY}/releases/download"
 VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+PREVIEW_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9A-Za-z.-]+$")
 PROFILES = {
     frozenset(): "requirements-base.txt",
     frozenset(("cpp", "langs")): "requirements-cpp-langs.txt",
@@ -95,10 +96,16 @@ class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
-def download_asset(url: str, dest: Path, *, size: int, digest: str) -> None:
+def download_asset(url: str, dest: Path, *, size: int, digest: str, proxy_url: str = "") -> None:
     """Bounded, credential-free fixed-host download. Never execute archive install.sh."""
     upd.validate_download_url(url)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(), ReleaseRedirect())
+    proxy = _explicit_update_proxy(proxy_url)
+    handler = (
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        if proxy
+        else urllib.request.ProxyHandler()
+    )
+    opener = urllib.request.build_opener(handler, ReleaseRedirect())
     deadline = time.monotonic() + 300
     received = 0
     with (
@@ -118,12 +125,19 @@ def download_asset(url: str, dest: Path, *, size: int, digest: str) -> None:
         raise upd.UpdaterError("发布包大小或 SHA256 不匹配", code="verify_failed")
 
 
-def verified_candidate(root: Path, tx: dict[str, Any]) -> tuple[dict, dict, Path, dict]:
+def verified_candidate(
+    root: Path, tx: dict[str, Any], *, channel: str = "stable"
+) -> tuple[dict, dict, Path, dict]:
     old = get_version_dir(root)
     installed = install_receipt(old)
-    if tx.get("from_version") != installed.get("version"):
+    if tx.get("from_version") != installed.get("version") or (
+        tx.get("from_version_dir") and tx["from_version_dir"] != old.name
+    ):
         raise upd.UpdaterError("当前安装版本已变化，请重新检查", code="revision_conflict")
-    manifest, signature = tx.get("manifest"), tx.get("signature")
+    if channel == "preview":
+        manifest, signature = tx.get("preview_manifest"), tx.get("preview_signature")
+    else:
+        manifest, signature = tx.get("manifest"), tx.get("signature")
     keys = upd.read_json_file(root / "bootstrap/trusted_keys.json")
     if not isinstance(manifest, dict) or not isinstance(signature, dict) or not keys:
         raise upd.UpdaterError("未找到已确认的签名清单", code="verify_failed")
@@ -131,27 +145,65 @@ def verified_candidate(root: Path, tx: dict[str, Any]) -> tuple[dict, dict, Path
         raise upd.UpdaterError("本地信任配置与仓库不匹配", code="verify_failed")
     if manifest.get("repository_id") != REPOSITORY_ID:
         raise upd.UpdaterError("发布仓库 ID 不匹配", code="verify_failed")
-    high = upd.read_json_file(root / "update/high-water.json") or {}
-    min_seq = max(int(installed.get("release_sequence", 0)), int(high.get("sequence", 0)))
+    if channel == "preview":
+        high = upd.read_json_file(root / "update/preview-high-water.json") or {}
+        min_seq = max(
+            int(installed.get("preview_release_sequence", 0)), int(high.get("sequence", 0))
+        )
+    else:
+        high = upd.read_json_file(root / "update/high-water.json") or {}
+        min_seq = max(int(installed.get("release_sequence", 0)), int(high.get("sequence", 0)))
     upd.verify_manifest_offline(
         manifest,
         signature,
         keys,
         expected_repository=REPOSITORY,
-        expected_channel="stable",
+        expected_channel=channel,
         min_release_sequence=min_seq,
     )
     version = manifest.get("version")
-    if (
-        version_tuple(version) <= version_tuple(installed["version"])
-        or manifest.get("tag") != f"v{version}"
-        or tx.get("target_tag") != manifest.get("tag")
-        or tx.get("target_commit") != manifest.get("commit")
-        or int(manifest["release_sequence"]) <= min_seq
-    ):
-        raise upd.UpdaterError("版本、确认快照或发行序号不匹配", code="verify_failed")
+    if channel == "preview":
+        if (
+            version_tuple(version) < version_tuple(installed["version"])
+            or manifest.get("commit") == installed.get("commit")
+            or not str(manifest.get("tag", "")).startswith(f"v{version}-preview.")
+            or not isinstance(manifest.get("tag"), str)
+            or not PREVIEW_TAG.fullmatch(manifest["tag"])
+            or tx.get("target_tag") != manifest.get("tag")
+            or tx.get("target_commit") != manifest.get("commit")
+            or int(manifest["release_sequence"]) <= min_seq
+        ):
+            raise upd.UpdaterError("预览版标签、确认快照或发行序号不匹配", code="verify_failed")
+    else:
+        if (
+            (
+                version_tuple(version) < version_tuple(installed["version"])
+                or (
+                    version_tuple(version) == version_tuple(installed["version"])
+                    and installed.get("channel", "stable") == "stable"
+                )
+            )
+            or manifest.get("tag") != f"v{version}"
+            or tx.get("target_tag") != manifest.get("tag")
+            or tx.get("target_commit") != manifest.get("commit")
+            or int(manifest["release_sequence"]) <= min_seq
+        ):
+            raise upd.UpdaterError("版本、确认快照或发行序号不匹配", code="verify_failed")
     compat = manifest.get("data_compatibility")
-    if not isinstance(compat, dict) or compat.get("downgrade_safe_to") != installed["version"]:
+    if (
+        not isinstance(compat, dict)
+        or compat.get("downgrade_safe_to") != installed["version"]
+        or compat.get("sessions_schema") != 1
+        or compat.get("settings_schema") != 1
+        or installed.get("channel") == "dev"
+        or (
+            (channel == "preview" or installed.get("channel") == "preview")
+            and (
+                not re.fullmatch(r"[0-9a-f]{40}", str(compat.get("downgrade_safe_to_commit") or ""))
+                or compat.get("downgrade_safe_to_commit") != installed.get("commit")
+            )
+        )
+    ):
         raise upd.UpdaterError("该发行未声明对当前版本的回滚兼容", code="incompatible_data")
     assets = manifest.get("assets")
     if not isinstance(assets, list):
@@ -205,7 +257,12 @@ def _local_install_proxy(value: str) -> str | None:
     return f"{parsed.scheme}://{authority}:{port}"
 
 
-def clean_install_env(root: Path, scratch: Path) -> dict[str, str]:
+def _explicit_update_proxy(value: Any) -> str | None:
+    """Explicit and inherited updater proxies share the numeric-loopback policy."""
+    return _local_install_proxy(value.strip()) if isinstance(value, str) else None
+
+
+def clean_install_env(root: Path, scratch: Path, *, proxy_url: str = "") -> dict[str, str]:
     # Use the recorded absolute uv executable; don't inherit model/API keys or workspace indexes.
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -218,12 +275,17 @@ def clean_install_env(root: Path, scratch: Path) -> dict[str, str]:
         "XSGENT_HOME": str(scratch / "data"),
         "LANG": "C.UTF-8",
     }
-    # Respect lowercase proxy precedence, but mirror only the one validated
-    # value to both spellings. No ALL_PROXY, NO_PROXY, credentials or TLS overrides.
-    for name in ("HTTP_PROXY", "HTTPS_PROXY"):
-        proxy = _local_install_proxy(os.environ.get(name.lower(), os.environ.get(name, "")))
-        if proxy is not None:
-            env[name] = env[name.lower()] = proxy
+    explicit = _explicit_update_proxy(proxy_url)
+    if explicit is not None:
+        env["HTTP_PROXY"] = env["http_proxy"] = explicit
+        env["HTTPS_PROXY"] = env["https_proxy"] = explicit
+    else:
+        # Respect lowercase proxy precedence, but mirror only the one validated
+        # value to both spellings. No ALL_PROXY, NO_PROXY, credentials or TLS overrides.
+        for name in ("HTTP_PROXY", "HTTPS_PROXY"):
+            proxy = _local_install_proxy(os.environ.get(name.lower(), os.environ.get(name, "")))
+            if proxy is not None:
+                env[name] = env[name.lower()] = proxy
     if "HTTP_PROXY" in env or "HTTPS_PROXY" in env:
         # Local enterprise proxies can use a CA installed in the host system
         # store. Explicitly use that trust store, never an inherited CA path
@@ -232,8 +294,10 @@ def clean_install_env(root: Path, scratch: Path) -> dict[str, str]:
     return env
 
 
-def stage(root: Path, tx: dict[str, Any], *, fetch=download_asset) -> tuple[dict, Path]:
-    manifest, asset, old, receipt = verified_candidate(root, tx)
+def stage(
+    root: Path, tx: dict[str, Any], *, fetch=download_asset, channel: str = "stable"
+) -> tuple[dict, Path]:
+    manifest, asset, old, receipt = verified_candidate(root, tx, channel=channel)
     profile = PROFILES.get(frozenset(receipt.get("extras", [])))
     uv = receipt.get("uv_path")
     if (
@@ -246,7 +310,11 @@ def stage(root: Path, tx: dict[str, Any], *, fetch=download_asset) -> tuple[dict
     if shutil.disk_usage(root).free < 3 * 1024**3:
         raise upd.UpdaterError("升级需要至少 3 GiB 空余磁盘", code="disk_full")
     version = manifest["version"]
-    name = f"{version}-{asset['sha256'][:12]}"
+    name = (
+        f"preview-{version}-{asset['sha256'][:12]}"
+        if channel == "preview"
+        else f"{version}-{asset['sha256'][:12]}"
+    )
     target = root / "versions" / name
     if target.exists() or target.is_symlink():
         if target.is_symlink() or target.resolve().parent != (root / "versions").resolve():
@@ -256,7 +324,12 @@ def stage(root: Path, tx: dict[str, Any], *, fetch=download_asset) -> tuple[dict
             cached.get("version") == version
             and cached.get("bundle_sha256") == asset["sha256"]
             and cached.get("commit") == manifest["commit"]
-            and cached.get("release_sequence") == manifest["release_sequence"]
+            and cached.get("channel") == channel
+            and cached.get(
+                "preview_release_sequence" if channel == "preview" else "release_sequence"
+            )
+            == manifest["release_sequence"]
+            and cached.get("rollback_safe_dir") == old.name
             and (target / ".venv/bin/python").is_file()
         ):
             return save(root, tx, "staged", staged_version_dir=name), target
@@ -264,13 +337,23 @@ def stage(root: Path, tx: dict[str, Any], *, fetch=download_asset) -> tuple[dict
     with tempfile.TemporaryDirectory(dir=root / "update", prefix="stage-") as tmp:
         scratch = Path(tmp)
         archive = scratch / "bundle.tar.gz"
+        tx_proxy = _explicit_update_proxy(tx.get("proxy_url")) or ""
         tx = save(root, tx, "downloading")
-        fetch(
-            f"{RELEASE_BASE}/{manifest['tag']}/{asset['name']}",
-            archive,
-            size=asset["size_bytes"],
-            digest=asset["sha256"],
-        )
+        if fetch is download_asset and tx_proxy:
+            fetch(
+                f"{RELEASE_BASE}/{manifest['tag']}/{asset['name']}",
+                archive,
+                size=asset["size_bytes"],
+                digest=asset["sha256"],
+                proxy_url=tx_proxy,
+            )
+        else:
+            fetch(
+                f"{RELEASE_BASE}/{manifest['tag']}/{asset['name']}",
+                archive,
+                size=asset["size_bytes"],
+                digest=asset["sha256"],
+            )
         # Test transports also have to pass the exact same digest/size check.
         if (
             archive.stat().st_size != asset["size_bytes"]
@@ -285,7 +368,7 @@ def stage(root: Path, tx: dict[str, Any], *, fetch=download_asset) -> tuple[dict
             raise upd.UpdaterError("发布包缺少 wheel 或 profile", code="verify_failed")
         tx = save(root, tx, "preparing", staged_version_dir=name)
         target.mkdir(mode=0o700)
-        env = clean_install_env(root, scratch)
+        env = clean_install_env(root, scratch, proxy_url=tx_proxy)
         python = target / ".venv/bin/python"
 
         def run(argv: list[str]) -> None:
@@ -327,19 +410,175 @@ def stage(root: Path, tx: dict[str, Any], *, fetch=download_asset) -> tuple[dict
                 target / "install-receipt.json",
                 {
                     **receipt,
+                    "channel": channel,
+                    "tag": manifest["tag"],
                     "version": version,
                     "version_dir": name,
                     "commit": manifest["commit"],
                     "wheel_sha256": upd.sha256_file(wheels[0]),
                     "bundle_sha256": asset["sha256"],
-                    "release_sequence": manifest["release_sequence"],
+                    "release_sequence": (
+                        int(receipt.get("release_sequence", 0))
+                        if channel == "preview"
+                        else manifest["release_sequence"]
+                    ),
+                    **(
+                        {"preview_release_sequence": manifest["release_sequence"]}
+                        if channel == "preview"
+                        else {}
+                    ),
                     "rollback_safe_to": receipt["version"],
+                    "rollback_safe_dir": old.name,
                     "installed_at": upd._utc_now_iso(),
                 },
             )
             _fsync_dir(target)
         except BaseException:
             # Unique candidate only, never the old installation.
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+    return save(root, tx, "staged", staged_version_dir=name), target
+
+
+def stage_dev_commit(root: Path, tx: dict[str, Any]) -> tuple[dict, Path]:
+    """在独立版本目录部署 master 指定 commit（绝不修改当前运行目录，复用原子切换与回滚）。"""
+    sha = str(tx.get("target_sha") or "").strip().lower()
+    candidate = tx.get("dev_candidate")
+    if (
+        not re.fullmatch(r"[0-9a-f]{40}", sha)
+        or tx.get("allow_unverified_dev") is not True
+        or not isinstance(candidate, dict)
+        or candidate.get("branch") != "master"
+        or candidate.get("sha") != sha
+        or tx.get("target_commit") != sha
+    ):
+        raise upd.UpdaterError("开发版必须绑定已确认的 master SHA", code="candidate_mismatch")
+    old = get_version_dir(root)
+    receipt = install_receipt(old)
+    if tx.get("from_version_dir") != old.name or tx.get("from_version") != receipt["version"]:
+        raise upd.UpdaterError("当前安装已变化", code="revision_conflict")
+    uv = receipt.get("uv_path")
+    extras = frozenset(receipt.get("extras") or [])
+    if (
+        not isinstance(uv, str)
+        or not Path(uv).is_absolute()
+        or not Path(uv).is_file()
+        or extras not in PROFILES
+        or shutil.which("git") is None
+    ):
+        raise upd.UpdaterError("缺少受信 uv、git 或安装 profile", code="unsupported")
+    if shutil.disk_usage(root).free < 3 * 1024**3:
+        raise upd.UpdaterError("升级需要至少 3 GiB 空余磁盘", code="disk_full")
+    name = f"dev-{sha[:12]}-{secrets.token_hex(4)}"
+    target = root / "versions" / name
+    tx = save(root, tx, "preparing", staged_version_dir=name)
+    with tempfile.TemporaryDirectory(prefix="xsgent-dev-", dir=root / "update") as tmp:
+        scratch = Path(tmp)
+        target.mkdir(mode=0o700)
+        tx_proxy = _explicit_update_proxy(tx.get("proxy_url")) or ""
+        env = clean_install_env(root, scratch, proxy_url=tx_proxy)
+        env.update(
+            {
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "UV_PROJECT_ENVIRONMENT": str(target / ".venv"),
+            }
+        )
+        source = scratch / "source"
+        python = target / ".venv/bin/python"
+        try:
+            git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+            subprocess.run(
+                [
+                    *git,
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--single-branch",
+                    "--branch",
+                    "master",
+                    f"https://github.com/{REPOSITORY}.git",
+                    str(source),
+                ],
+                cwd=scratch,
+                env=env,
+                check=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+            )
+            fetched = subprocess.run(
+                [*git, "rev-parse", "HEAD"],
+                cwd=source,
+                env=env,
+                check=True,
+                timeout=15,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            if fetched != sha:
+                raise upd.UpdaterError("master 已更新，请重新检查并确认", code="candidate_mismatch")
+            import tomllib
+
+            project = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8")).get(
+                "project"
+            )
+            version = project.get("version") if isinstance(project, dict) else None
+            if version_tuple(version) < version_tuple(receipt["version"]):
+                raise upd.UpdaterError("源码版本低于当前安装版本", code="downgrade_blocked")
+            args = [
+                uv,
+                "sync",
+                "--locked",
+                "--no-dev",
+                "--no-editable",
+                "--python",
+                str(old / ".venv/bin/python"),
+            ]
+            for extra in sorted(extras):
+                args.extend(["--extra", extra])
+            subprocess.run(
+                args, cwd=source, env=env, check=True, timeout=360, stdin=subprocess.DEVNULL
+            )
+            result = subprocess.run(
+                [str(python), "-I", "-c", "import xsgent; print(xsgent.__version__)"],
+                cwd=scratch,
+                env=env,
+                check=True,
+                timeout=30,
+                capture_output=True,
+                text=True,
+            )
+            if result.stdout.strip() != version:
+                raise upd.UpdaterError("候选解释器版本不匹配", code="verify_failed")
+            subprocess.run(
+                [str(python), "-I", "-m", "xsgent", "--help"],
+                cwd=scratch,
+                env=env,
+                check=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+            )
+            # Source has no signed compatibility declaration. Startup health rollback is
+            # safe before writes are enabled; later data rollback requires explicit consent.
+            upd.atomic_write_json(
+                target / "install-receipt.json",
+                {
+                    **receipt,
+                    "channel": "dev",
+                    "version": version,
+                    "tag": f"dev-{sha[:12]}",
+                    "version_dir": name,
+                    "commit": sha,
+                    "rollback_safe_to": "",
+                    "rollback_safe_dir": "",
+                    "bundle_sha256": "",
+                    "wheel_sha256": "",
+                    "installed_at": upd._utc_now_iso(),
+                },
+            )
+            _fsync_dir(target)
+        except BaseException:
             shutil.rmtree(target, ignore_errors=True)
             raise
     return save(root, tx, "staged", staged_version_dir=name), target
@@ -380,6 +619,7 @@ class Supervisor:
             **os.environ,
             "XSGENT_MANAGED_ROOT": str(self.root),
             "XSGENT_UPDATE_SUPERVISOR": self.nonce,
+            "XSGENT_UPDATE_FEATURES": "channels-v2",
         }
         if not first:
             environment["XSGENT_WEB_NO_OPEN"] = "1"
@@ -488,11 +728,19 @@ class Supervisor:
                     self.root / "update/high-water.json",
                     {"sequence": int(install_receipt(target)["release_sequence"])},
                 )
+            elif tx.get("pending_action") == "install_preview":
+                upd.atomic_write_json(
+                    self.root / "update/preview-high-water.json",
+                    {"sequence": int(install_receipt(target).get("preview_release_sequence") or 0)},
+                )
             tx = save(
                 self.root,
                 tx,
                 "rolled_back" if tx.get("pending_action") == "rollback" else "committed",
                 pending_action="",
+                candidate=None,
+                preview_candidate=None,
+                dev_candidate=None,
                 last_error=None,
             )
             self.release_writer()
@@ -535,10 +783,8 @@ class Supervisor:
 
     def recover(self):
         raw = self.root / "update/transaction.json"
-        if raw.exists() and (
-            not upd.read_json_file(raw)
-            or upd.read_json_file(raw).get("state") not in upd.VALID_STATES
-        ):
+        existing = upd.read_json_file(raw)
+        if raw.exists() and (not existing or existing.get("state") not in upd.VALID_STATES):
             raise upd.UpdaterError("事务日志损坏，拒绝启动")
         tx = upd.load_transaction(self.root)
         if tx.get("state") in ("switching", "starting", "health_check", "rollback"):
@@ -548,6 +794,17 @@ class Supervisor:
             directory = self.root / old
             install_receipt(directory)
             upd.atomic_symlink_replace(self.root / "current", old)
+            prior = tx.get("prior_previous")
+            if isinstance(prior, str) and re.fullmatch(r"versions/[0-9A-Za-z.-]+", prior):
+                prior_dir = self.root / prior
+                if not prior_dir.is_symlink() and prior_dir.is_dir():
+                    install_receipt(prior_dir)
+                    upd.atomic_symlink_replace(self.root / "previous", prior)
+                else:
+                    (self.root / "previous").unlink(missing_ok=True)
+            else:
+                (self.root / "previous").unlink(missing_ok=True)
+            _fsync_dir(self.root)
             save(
                 self.root,
                 tx,
@@ -592,20 +849,90 @@ class Supervisor:
             try:
                 while self.child and self.child.poll() is None and not self.stopping:
                     tx = upd.load_transaction(self.root)
-                    if tx.get("pending_action") in ("install", "rollback"):
+                    if tx.get("pending_action") in (
+                        "install",
+                        "install_preview",
+                        "install_dev",
+                        "rollback",
+                        "switch",
+                    ):
                         try:
                             with upd.exclusive_updater_lock(self.root):
                                 tx = upd.load_transaction(self.root)
                                 action = tx.get("pending_action")
                                 if action == "install":
-                                    tx, target = stage(self.root, tx, fetch=self.fetch)
+                                    tx, target = stage(
+                                        self.root, tx, fetch=self.fetch, channel="stable"
+                                    )
+                                elif action == "install_preview":
+                                    tx, target = stage(
+                                        self.root, tx, fetch=self.fetch, channel="preview"
+                                    )
+                                elif action == "install_dev":
+                                    tx, target = stage_dev_commit(self.root, tx)
                                 elif action == "rollback":
                                     target = get_version_dir(self.root, "previous")
                                     current = install_receipt(get_version_dir(self.root))
                                     if (
                                         current.get("rollback_safe_to")
                                         != install_receipt(target)["version"]
+                                        or current.get("rollback_safe_dir", target.name)
+                                        != target.name
                                     ):
+                                        raise upd.UpdaterError(
+                                            "未证明数据向后兼容", code="incompatible_data"
+                                        )
+                                elif action == "switch":
+                                    target_name = str(tx.get("target_version_dir") or "").strip()
+                                    if (
+                                        not re.fullmatch(r"[0-9A-Za-z._-]+", target_name)
+                                        or ".." in target_name
+                                    ):
+                                        raise upd.UpdaterError(
+                                            "非法目标版本目录", code="invalid_argument"
+                                        )
+                                    target = self.root / "versions" / target_name
+                                    if (
+                                        target.is_symlink()
+                                        or not target.is_dir()
+                                        or target.resolve().parent
+                                        != (self.root / "versions").resolve()
+                                    ):
+                                        raise upd.UpdaterError(
+                                            "目标版本目录不可用", code="version_not_found"
+                                        )
+                                    current_dir = get_version_dir(self.root)
+                                    if tx.get("from_version_dir") != current_dir.name:
+                                        raise upd.UpdaterError(
+                                            "当前安装已变化", code="revision_conflict"
+                                        )
+                                    current = install_receipt(current_dir)
+                                    target_receipt = install_receipt(target)
+                                    previous = self.root / "previous"
+                                    safe = (
+                                        current.get("channel", "stable") != "dev"
+                                        and target_receipt.get("channel", "stable") != "dev"
+                                        and (
+                                            (
+                                                previous.is_symlink()
+                                                and previous.resolve() == target
+                                                and current.get("rollback_safe_to")
+                                                == target_receipt["version"]
+                                                and current.get("rollback_safe_dir", target.name)
+                                                == target.name
+                                            )
+                                            or (
+                                                current.get("channel", "stable")
+                                                == target_receipt.get("channel", "stable")
+                                                == "stable"
+                                                and target_receipt.get("rollback_safe_to")
+                                                == current["version"]
+                                                and version_tuple(target_receipt["version"])
+                                                > version_tuple(current["version"])
+                                            )
+                                        )
+                                    )
+                                    if tx.get("allow_incompatible") is not True and not safe:
                                         raise upd.UpdaterError(
                                             "未证明数据向后兼容", code="incompatible_data"
                                         )

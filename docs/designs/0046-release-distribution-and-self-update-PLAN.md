@@ -437,13 +437,13 @@ U1 可独立先上线供手动下载；U2 可先通过 CLI 在全部写者进程
 
 ```bash
 ROOT="${XSGENT_MANAGED_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/xsgent}"
-FIXED_VERSION=0.30.0 # 仅在该版本正式签名发布后使用；若先发布其他已修复版本则改为对应值
+FIXED_VERSION=0.31.0 # 仅在该版本正式签名发布后使用；若先发布其他已修复版本则改为对应值
 "$ROOT/current/.venv/bin/python" -I - "$ROOT" "$PWD" "$FIXED_VERSION" <<'PY'
 import fcntl, json, os, pathlib, sys, tempfile
 from contextlib import ExitStack
 root, folder = map(pathlib.Path, sys.argv[1:3])
 version = sys.argv[3]
-assert version in {"0.28.3", "0.29.0", "0.30.0"}
+assert version in {"0.28.3", "0.29.0", "0.30.0", "0.31.0"}
 assert root.is_absolute() and root.stat().st_uid == os.getuid()
 sys.path.insert(0, str(root / "bootstrap"))
 import updater
@@ -500,3 +500,15 @@ PY
 3. 在启动环境中明确配置无凭据回环代理 URI，例如 `HTTPS_PROXY=http://127.0.0.1:8080`（以实际本机监听端口为准），systemd 可使用用户 service drop-in 的 Environment 项。确认代理服务已经启动；正常启动原 Web 再检查更新。若维护命令未全部成功，不启动新代码或尝试强行覆盖；旧程序和备份仍保留。已使用新版签名包全新安装者无需刷新。
 
 这是一份显式、停机、基于原信任根验证的 maintenance procedure，不是支持自动 bootstrap 替换的承诺。
+
+
+## 16. v0.31.0 三渠道手动更新中心
+
+- Stable：保留 GitHub 正式 Release、Ed25519 清单、包摘要/大小、稳定序列和回滚兼容性检查。默认显示稳定版，不自动更改渠道。
+- Preview：仅人工 workflow_dispatch 构建，要求 master HEAD 对应 CI 成功、明确经验证的前序兼容版本及完整 SHA，再创建签名 prerelease 草稿；人工发布才可被客户端查询。无定时任务，无后台下载。独立 run_number 序列和 preview-high-water.json，拒绝重放和版本下降；签名 tag 必须对应包版本及完整 SHA，预览的兼容声明还必须绑定当前完整 SHA；从不同预览或源码切回稳定版时，如果稳定签名没有精确兼容证明，应使用本地版本切换确认风险，而不是假装是普通升级。
+- Source：只接受官方 master 的已检查完整 SHA，显式确认未签名风险，下载时重新核对 HEAD（变化则要求重新检查），全新独立版本目录 uv sync --locked --no-dev --no-editable，不触碰当前程序环境。启动探活前保持数据只读；启动失败由原监督器恢复现有版本。**源码版没有签名数据兼容声明，成功运行后不能保证数据回滚**，本地版本切换需风险确认。不要把源码版当生产安全更新。
+- 从 checkout 直接运行的 Web 只提供 Git 状态/官方 HTTPS origin 手动 API SHA 检查（工作树无网络 Git 操作）；禁止 Web 原位 pull 或修改正在运行的 venv。停止服务后执行 git pull --ff-only origin master 和 uv sync --locked，再正常启动；若希望 Web 一键部署源码版，先使用受管安装。无监督器情况下不能诚实承诺事务恢复。
+- 旧固定 Supervisor 不支持新增 install_preview/install_dev/switch 操作：新应用根据监督器启动时的 capability 标记禁用这些动作，旧 Stable 仍可用。v0.31.0 正式签名发行后，按第 15 节一次性验证并刷新 supervisor.py；当前开发快照不能用于此维护。所有写操作沿用本机/远端显式授权和事务 CAS；新代理限制为无凭据数值环回 HTTP(S) 地址。
+- 生产实际通过的正式 Release 仍是 v0.30.0；不自动发布预览，也不自动发布正式版本。
+
+旧版全新安装收据可能没有 commit 字段，因此精确前序绑定的 Preview 必须先完成正式 Stable 更新；v0.31.0 起干净打包在已验签包内记录源码 SHA，新装收据随之保存。

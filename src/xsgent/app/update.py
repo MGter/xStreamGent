@@ -9,6 +9,8 @@ import ipaddress
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import urllib.error
 import urllib.request
@@ -17,6 +19,7 @@ from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from packaging.version import InvalidVersion, Version
 
@@ -38,6 +41,11 @@ EXIT_RECOVERY_REQUIRED = 24
 
 UPDATER_PROTOCOL_VERSION = 1
 LATEST_RELEASE_API = "https://api.github.com/repos/MGter/xStreamGent/releases/latest"
+RELEASES_LIST_API = "https://api.github.com/repos/MGter/xStreamGent/releases?per_page=20"
+_STABLE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+_PREVIEW_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9A-Za-z.-]+$")
+_SUPERVISOR_FEATURES = "channels-v2"
+_IDLE_STATES = ("idle", "available", "committed", "rolled_back", "staged")
 
 
 class UpdateError(RuntimeError):
@@ -153,6 +161,7 @@ def verify_signed_manifest(
     if (
         isinstance(min_proto, bool)
         or not isinstance(min_proto, int)
+        or min_proto <= 0
         or min_proto > UPDATER_PROTOCOL_VERSION
     ):
         raise UpdateError(
@@ -232,9 +241,63 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _latest_release_metadata() -> dict[str, Any] | None:
-    """只读官方 API；只使用宿主配置的 HTTPS 代理、不跟随重定向、不上传模型凭据。"""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(), _NoRedirect())
+def normalize_update_proxy_url(value: str | None) -> str:
+    """校验并规范化更新用 HTTP(S) 代理 URL（禁止内嵌凭据、路径/查询串或控制字符）。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if (
+        len(raw) > 256
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+        or any(ch in raw for ch in ("@", "?", "#", "%", "\\"))
+    ):
+        raise UpdateError(
+            "代理 URL 格式不合法（仅支持无凭据的 http:// 或 https:// host:port）",
+            code="invalid_proxy",
+            exit_code=1,
+        )
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError as exc:
+        raise UpdateError(
+            "代理 URL 端口不合法（仅支持 http:// 或 https:// host:port）",
+            code="invalid_proxy",
+            exit_code=1,
+        ) from exc
+    host = parsed.hostname or ""
+    if (
+        parsed.scheme not in {"http", "https"}
+        or parsed.path not in {"", "/"}
+        or not host
+        or port is None
+        or port == 0
+    ):
+        raise UpdateError(
+            "代理 URL 需为完整的 http://host:port 或 https://host:port（不含凭据和路径）",
+            code="invalid_proxy",
+            exit_code=1,
+        )
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise UpdateError("更新代理必须使用本机回环 IP", code="invalid_proxy") from exc
+    if not ip.is_loopback:
+        raise UpdateError("更新代理必须使用本机回环 IP", code="invalid_proxy")
+    authority = f"[{ip}]" if ip.version == 6 else str(ip)
+    return f"{parsed.scheme}://{authority}:{port}"
+
+
+def _proxy_handler(proxy_url: str = "") -> urllib.request.ProxyHandler:
+    normalized = normalize_update_proxy_url(proxy_url)
+    if normalized:
+        return urllib.request.ProxyHandler({"http": normalized, "https": normalized})
+    return urllib.request.ProxyHandler()
+
+
+def _latest_release_metadata(*, proxy_url: str = "") -> dict[str, Any] | None:
+    """只读官方 API；支持可选代理 URL 或宿主配置代理、不跟随重定向、不上传模型凭据。"""
+    opener = urllib.request.build_opener(_proxy_handler(proxy_url), _NoRedirect())
     request = urllib.request.Request(
         LATEST_RELEASE_API,
         headers={"Accept": "application/vnd.github+json", "User-Agent": "xStreamGent-update-check"},
@@ -255,6 +318,35 @@ def _latest_release_metadata() -> dict[str, Any] | None:
     ):
         raise UpdateError("正式发布元数据格式异常", code="verify_failed")
     return data
+
+
+def _latest_preview_release_metadata(*, proxy_url: str = "") -> dict[str, Any] | None:
+    """只读官方 Releases 列表，筛选最新非草稿且符合 preview tag 规范的签名预发布。"""
+    opener = urllib.request.build_opener(_proxy_handler(proxy_url), _NoRedirect())
+    request = urllib.request.Request(
+        RELEASES_LIST_API,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "xStreamGent-update-check"},
+    )
+    try:
+        with opener.open(request, timeout=10) as resp:
+            data = _read_bounded_json(resp)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise UpdateError(f"预览版查询失败（HTTP {exc.code}）", code="network_error") from exc
+    except (OSError, ValueError) as exc:
+        raise UpdateError("无法查询 GitHub 预览版发布", code="network_error") from exc
+    if not isinstance(data, list):
+        raise UpdateError("预览版发布元数据格式异常", code="verify_failed")
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        if item.get("draft") is not False or item.get("prerelease") is not True:
+            continue
+        tag = item.get("tag_name")
+        if isinstance(tag, str) and _PREVIEW_TAG_RE.fullmatch(tag):
+            return item
+    return None
 
 
 class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
@@ -282,11 +374,14 @@ class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
-def _signed_metadata(tag: str) -> tuple[dict, dict]:
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
-        raise UpdateError("非法正式 tag", code="verify_failed")
+def _signed_metadata(
+    tag: str, *, channel: str = "stable", proxy_url: str = ""
+) -> tuple[dict, dict]:
+    pattern = _PREVIEW_TAG_RE if channel == "preview" else _STABLE_TAG_RE
+    if not pattern.fullmatch(tag):
+        raise UpdateError(f"非法 {channel} 发布 tag", code="verify_failed")
     base = f"https://github.com/MGter/xStreamGent/releases/download/{tag}"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(), _ReleaseRedirect())
+    opener = urllib.request.build_opener(_proxy_handler(proxy_url), _ReleaseRedirect())
     try:
         with opener.open(f"{base}/release-manifest.json", timeout=10) as response:
             manifest = _read_bounded_json(response)
@@ -334,6 +429,307 @@ def _read_bounded_json(resp: Any) -> Any:
     return json.loads(body.decode("utf-8"))
 
 
+_VERSION_DIR_RE = re.compile(r"^[0-9A-Za-z._-]+$")
+
+
+def _version_tuple(value: Any) -> tuple[int, ...]:
+    nums = [int(part) for part in re.findall(r"\d+", str(value or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def _has_venv_python(version_dir: Path) -> bool:
+    return (version_dir / ".venv" / "bin" / "python").is_file() or (
+        version_dir / ".venv" / "Scripts" / "python.exe"
+    ).is_file()
+
+
+def _safe_pointer_target(root: Path, pointer: str) -> Path | None:
+    link = root / pointer
+    if not link.is_symlink():
+        return None
+    try:
+        versions_root = (root / "versions").resolve()
+        target = link.resolve()
+        if target.parent != versions_root or not target.is_dir():
+            return None
+        return target
+    except OSError:
+        return None
+
+
+def _list_installed_versions(root: Path) -> list[dict[str, Any]]:
+    versions_dir = root / "versions"
+    if not versions_dir.is_dir():
+        return []
+    try:
+        versions_root = versions_dir.resolve()
+    except OSError:
+        return []
+
+    current_target = _safe_pointer_target(root, "current")
+    previous_target = _safe_pointer_target(root, "previous")
+    current_receipt = (
+        _read_json(current_target / "install-receipt.json") if current_target else None
+    )
+    current_version = str((current_receipt or {}).get("version") or "")
+    rollback_safe_to = str((current_receipt or {}).get("rollback_safe_to") or "")
+
+    items: list[dict[str, Any]] = []
+    for child in versions_dir.iterdir():
+        if child.is_symlink() or not child.is_dir():
+            continue
+        if not _VERSION_DIR_RE.fullmatch(child.name) or ".." in child.name:
+            continue
+        try:
+            resolved = child.resolve()
+            if resolved.parent != versions_root:
+                continue
+        except OSError:
+            continue
+        receipt = _read_json(resolved / "install-receipt.json")
+        if not isinstance(receipt, dict) or not _has_venv_python(resolved):
+            continue
+        ver = str(receipt.get("version") or "").strip()
+        if not ver:
+            continue
+        tag = str(receipt.get("tag") or f"v{ver}")
+        is_current = current_target is not None and resolved == current_target
+        is_previous = previous_target is not None and resolved == previous_target
+        current_channel = (current_receipt or {}).get("channel", "stable")
+        target_channel = receipt.get("channel", "stable")
+        switch_safe = bool(
+            is_current
+            or (
+                current_channel != "dev"
+                and target_channel != "dev"
+                and (
+                    (
+                        is_previous
+                        and rollback_safe_to == ver
+                        and (current_receipt or {}).get("rollback_safe_dir", child.name)
+                        == child.name
+                    )
+                    or (
+                        current_channel == target_channel == "stable"
+                        and receipt.get("rollback_safe_to") == current_version
+                        and _version_tuple(ver) > _version_tuple(current_version)
+                    )
+                )
+            )
+        )
+        items.append(
+            {
+                "dir": child.name,
+                "version": ver,
+                "tag": tag,
+                "channel": str(receipt.get("channel") or "stable"),
+                "commit": str(receipt.get("commit") or "")[:8],
+                "installedAt": str(receipt.get("installed_at") or ""),
+                "isCurrent": is_current,
+                "isPrevious": is_previous,
+                "switchSafe": switch_safe,
+            }
+        )
+    items.sort(key=lambda item: (_version_tuple(item["version"]), item["dir"]), reverse=True)
+    return items
+
+
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _detect_git_dev_repo() -> Path | None:
+    try:
+        repo_root = Path(__file__).resolve().parents[3]
+        if (repo_root / "pyproject.toml").is_file() and (repo_root / ".git").exists():
+            return repo_root
+    except OSError:
+        return None
+    return None
+
+
+def _run_git(
+    repo_root: Path,
+    args: list[str],
+    *,
+    timeout: float = 15.0,
+    proxy_url: str = "",
+) -> subprocess.CompletedProcess[str]:
+    # Reuse the kernel's existing credential/filter/hooks/transport boundary.
+    # The editable checkout does not perform network Git operations inside Web.
+    from xsgent.agent.git_state import run_internal_git
+
+    del proxy_url
+    try:
+        return run_internal_git(repo_root, *args, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr="Git query unavailable")
+
+
+def _latest_master_commit(branch: str = "master", *, proxy_url: str = "") -> dict[str, Any]:
+    url = f"https://api.github.com/repos/MGter/xStreamGent/commits/{branch}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "xStreamGent-update-check",
+        },
+    )
+    opener = urllib.request.build_opener(_proxy_handler(proxy_url), _NoRedirect())
+    try:
+        with opener.open(req, timeout=15) as resp:
+            data = _read_bounded_json(resp)
+    except urllib.error.HTTPError as exc:
+        raise UpdateError(
+            f"查询 master 最新提交失败（HTTP {exc.code}）", code="dev_check_failed"
+        ) from exc
+    except (OSError, ValueError) as exc:
+        raise UpdateError(f"查询 master 最新提交失败：{exc}", code="dev_check_failed") from exc
+
+    if not isinstance(data, dict):
+        raise UpdateError("远端提交响应格式无效", code="dev_check_failed")
+    sha = str(data.get("sha") or "").strip().lower()
+    if not _FULL_SHA_RE.fullmatch(sha):
+        raise UpdateError("远端提交 SHA 非法", code="dev_check_failed")
+    raw_commit = data.get("commit")
+    commit_obj = raw_commit if isinstance(raw_commit, dict) else {}
+    msg = (
+        str(commit_obj.get("message") or "").splitlines()[0].strip()
+        if commit_obj.get("message")
+        else ""
+    )
+    raw_committer = commit_obj.get("committer")
+    committer = raw_committer if isinstance(raw_committer, dict) else {}
+    committed_at = str(committer.get("date") or "")
+    return {
+        "branch": branch,
+        "sha": sha,
+        "shortSha": sha[:7],
+        "message": msg[:200],
+        "committedAt": committed_at,
+        "verified": False,
+    }
+
+
+def _inspect_git_dev(
+    repo_root: Path | None,
+    *,
+    install_mode: str,
+    can_mutate_ip: bool,
+    auth_reason: str,
+    fetch: bool = False,
+    remote: str = "origin",
+    branch: str = "master",
+    proxy_url: str = "",
+) -> dict[str, Any]:
+    if install_mode == "managed":
+        return {
+            "available": False,
+            "mode": "managed_dev",
+            "repoRoot": "",
+            "branch": branch,
+            "targetBranch": branch,
+            "commit": "",
+            "dirty": False,
+            "behindCount": None,
+            "recentCommits": [],
+            "canSync": False,
+            "blockedReason": "受管安装将通过独立版本目录部署开发版，不直接修改运行中的目录",
+        }
+    if repo_root is None:
+        return {
+            "available": False,
+            "mode": "none",
+            "repoRoot": "",
+            "branch": "",
+            "targetBranch": branch,
+            "commit": "",
+            "dirty": False,
+            "behindCount": None,
+            "recentCommits": [],
+            "canSync": False,
+            "blockedReason": "当前运行目录不是 Git 源码仓库，无法使用 Git 开发版同步",
+        }
+    if shutil.which("git") is None:
+        return {
+            "available": False,
+            "mode": "none",
+            "repoRoot": str(repo_root),
+            "branch": "",
+            "targetBranch": branch,
+            "commit": "",
+            "dirty": False,
+            "behindCount": None,
+            "recentCommits": [],
+            "canSync": False,
+            "blockedReason": "未找到 git 命令",
+        }
+    latest: dict[str, Any] | None = None
+    if fetch:
+        origin = _run_git(repo_root, ["remote", "get-url", remote])
+        if origin.returncode != 0 or origin.stdout.strip() not in (
+            "https://github.com/MGter/xStreamGent.git",
+            "https://github.com/MGter/xStreamGent",
+        ):
+            raise UpdateError("Web 源码检查仅支持官方 HTTPS origin", code="untrusted_origin")
+        latest = _latest_master_commit(branch, proxy_url=proxy_url)
+
+    br_res = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    sha_res = _run_git(repo_root, ["rev-parse", "HEAD"])
+    st_res = _run_git(repo_root, ["status", "--porcelain"])
+    cur_branch = br_res.stdout.strip() if br_res.returncode == 0 else ""
+    cur_commit = sha_res.stdout.strip() if sha_res.returncode == 0 else ""
+    dirty = bool(st_res.stdout.strip()) if st_res.returncode == 0 else True
+
+    behind_count: int | None = None
+    recent_commits: list[dict[str, str]] = []
+    ref = str(latest["sha"]) if latest else f"{remote}/{branch}"
+    cnt_res = _run_git(repo_root, ["rev-list", "--count", f"HEAD..{ref}"])
+    if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
+        behind_count = int(cnt_res.stdout.strip())
+    if latest and behind_count is None and latest["sha"] != cur_commit:
+        recent_commits.append({"sha": latest["shortSha"], "message": latest["message"]})
+    elif behind_count:
+        log_res = _run_git(
+            repo_root,
+            ["log", "--max-count=8", "--pretty=format:%h%x09%s", f"HEAD..{ref}"],
+        )
+        if log_res.returncode == 0:
+            for line in log_res.stdout.splitlines():
+                parts = line.split("	", 1)
+                if parts and parts[0].strip():
+                    recent_commits.append(
+                        {
+                            "sha": parts[0].strip(),
+                            "message": (parts[1] if len(parts) > 1 else "").strip()[:160],
+                        }
+                    )
+
+    blocked_reason = ""
+    if not can_mutate_ip:
+        blocked_reason = auth_reason
+    elif dirty:
+        blocked_reason = "工作区存在未提交改动，禁止覆盖；请先 commit 或 stash"
+    elif cur_branch != branch:
+        blocked_reason = f"当前位于分支 {cur_branch or 'HEAD'}（仅允许在 {branch} 分支一键同步）"
+
+    if not blocked_reason:
+        blocked_reason = "源码工作树仅查询；停止服务后手动同步，或迁移受管安装使用一键更新。"
+    return {
+        "available": True,
+        "mode": "git_worktree",
+        "repoRoot": str(repo_root),
+        "branch": cur_branch,
+        "targetBranch": branch,
+        "commit": cur_commit[:12],
+        "remoteCommit": str(latest["sha"]) if latest else "",
+        "dirty": dirty,
+        "behindCount": behind_count,
+        "recentCommits": recent_commits,
+        "canSync": bool(not blocked_reason),
+        "blockedReason": blocked_reason,
+    }
+
+
 def _default_tx() -> dict[str, Any]:
     return {
         "schema_version": 1,
@@ -362,10 +758,16 @@ class UpdateService:
     executable: str | Path | None = None
     # Only injected by isolated protocol tests; never configurable via RPC or environment.
     verified_lifecycle: bool = False
+    git_repo: Path | None = None
 
     @property
     def root(self) -> Path:
         return managed_root_dir(self.managed_root)
+
+    def _git_repo_root(self) -> Path | None:
+        if self.git_repo is not None:
+            return self.git_repo
+        return _detect_git_dev_repo()
 
     def install_info(self) -> InstallInfo:
         return detect_install_info(
@@ -373,6 +775,85 @@ class UpdateService:
             executable=self.executable,
             verified_lifecycle=self.verified_lifecycle,
         )
+
+    def _supports_channels(self) -> bool:
+        return self.verified_lifecycle or (
+            self.install_info().update_supported
+            and os.environ.get("XSGENT_UPDATE_FEATURES") == _SUPERVISOR_FEATURES
+        )
+
+    def _require_channels(self) -> None:
+        if not self._supports_channels():
+            raise UpdateError(
+                "当前固定 supervisor 不支持三渠道更新，请先按正式签名版本说明刷新 bootstrap",
+                code="supervisor_upgrade_required",
+            )
+
+    def _current_receipt(self) -> dict[str, Any]:
+        current = _safe_pointer_target(self.root, "current")
+        return (_read_json(current / "install-receipt.json") or {}) if current else {}
+
+    def _sequence_floor(self, channel: str) -> int:
+        receipt = self._current_receipt()
+        high = (
+            _read_json(
+                self.root
+                / "update"
+                / ("preview-high-water.json" if channel == "preview" else "high-water.json")
+            )
+            or {}
+        )
+        field = "preview_release_sequence" if channel == "preview" else "release_sequence"
+        return max(int(receipt.get(field) or 0), int(high.get("sequence") or 0))
+
+    def _candidate_available(
+        self, manifest: dict[str, Any], info: InstallInfo, channel: str
+    ) -> bool:
+        try:
+            version = Version(str(manifest["version"]))
+            current = Version(info.version)
+        except (KeyError, InvalidVersion) as exc:
+            raise UpdateError("版本号不合法", code="verify_failed") from exc
+        if channel == "stable":
+            newer = version > current or (version == current and info.channel != "stable")
+        else:
+            newer = version >= current and manifest.get("commit") != self._current_receipt().get(
+                "commit"
+            )
+        if not newer:
+            return False
+        if info.channel == "dev":
+            raise UpdateError(
+                "源码版无签名数据兼容声明；请先在本地版本列表确认切换风险", code="incompatible_data"
+            )
+        if int(manifest["release_sequence"]) <= self._sequence_floor(channel):
+            return False
+        if not self.verified_lifecycle or channel == "preview":
+            compat = manifest.get("data_compatibility")
+            if (
+                not isinstance(compat, dict)
+                or compat.get("downgrade_safe_to") != info.version
+                or compat.get("sessions_schema") != 1
+                or compat.get("settings_schema") != 1
+                or (
+                    channel == "preview"
+                    and (
+                        not _FULL_SHA_RE.fullmatch(
+                            str(compat.get("downgrade_safe_to_commit") or "")
+                        )
+                        or compat.get("downgrade_safe_to_commit")
+                        != self._current_receipt().get("commit")
+                    )
+                )
+                or (
+                    channel == "stable"
+                    and info.channel == "preview"
+                    and compat.get("downgrade_safe_to_commit")
+                    != self._current_receipt().get("commit")
+                )
+            ):
+                raise UpdateError("新版本未声明与当前版本的双向数据兼容", code="incompatible_data")
+        return True
 
     def _load_tx(self) -> dict[str, Any]:
         tx = _read_json(self.root / "update" / "transaction.json")
@@ -390,6 +871,15 @@ class UpdateService:
         info = self.install_info()
         tx = self._load_tx()
         maint = read_maintenance_state(managed_root=self.root)
+        current_receipt = self._current_receipt()
+        previous = _safe_pointer_target(self.root, "previous")
+        previous_receipt = _read_json(previous / "install-receipt.json") if previous else None
+        rollback_safe = bool(
+            previous
+            and previous_receipt
+            and current_receipt.get("rollback_safe_to") == previous_receipt.get("version")
+            and current_receipt.get("rollback_safe_dir", previous.name) == previous.name
+        )
         can_mutate, auth_reason = authorize_update_mutation(client_ip, managed_root=self.root)
         return {
             "install": info.to_dict(),
@@ -404,10 +894,32 @@ class UpdateService:
             "lastError": tx.get("last_error"),
             "maintenance": maint.to_dict(),
             "hasPrevious": (self.root / "previous").is_symlink(),
+            "rollbackSafe": rollback_safe or self.verified_lifecycle,
+            "supportsChannels": self._supports_channels(),
+            "currentChannel": info.channel,
+            "currentCommit": str(current_receipt.get("commit") or ""),
+            "installedVersions": _list_installed_versions(self.root),
+            "previewCandidate": tx.get("preview_candidate"),
+            "previewUpdateAvailable": bool(
+                self._supports_channels()
+                and isinstance(tx.get("preview_candidate"), dict)
+                and tx["preview_candidate"].get("available") is True
+                and tx["preview_candidate"].get("commit") != self._current_receipt().get("commit")
+                and int(tx["preview_candidate"].get("releaseSequence") or 0)
+                > self._sequence_floor("preview")
+            ),
+            "devCandidate": tx.get("dev_candidate"),
+            "gitDev": _inspect_git_dev(
+                self._git_repo_root(),
+                install_mode=info.install_mode,
+                can_mutate_ip=can_mutate,
+                auth_reason=auth_reason,
+            ),
             "canMutate": bool(info.update_supported and can_mutate),
             "mutationBlockedReason": (
                 info.reason if not info.update_supported else ("" if can_mutate else auth_reason)
             ),
+            "proxyUrl": str(tx.get("proxy_url") or ""),
             "updatedAt": str(tx.get("updated_at") or ""),
         }
 
@@ -415,20 +927,47 @@ class UpdateService:
     def check(
         self,
         *,
+        channel: str = "stable",
         manifest: dict[str, Any] | None = None,
         signature: dict[str, Any] | None = None,
         trusted_keys: dict[str, Any] | None = None,
+        proxy_url: str = "",
         client_ip: str = "127.0.0.1",
     ) -> dict[str, Any]:
-        """检查最新版本并离线验签，把候选版本快照持久化进 transaction.json。"""
+        """检查最新版本并离线验签，支持 stable 与 preview 渠道。"""
+        ch = str(channel or "stable").strip().lower()
+        if ch not in ("stable", "preview"):
+            raise UpdateError(
+                "不支持的发布渠道（仅支持 stable / preview）", code="invalid_argument"
+            )
+        normalized_proxy = normalize_update_proxy_url(proxy_url)
+        if (
+            normalized_proxy
+            and not is_loopback_ip(client_ip)
+            and not read_remote_update_policy(managed_root=self.root)
+        ):
+            raise UpdateError("远端只读客户端不可指定代理", code="forbidden_remote")
         info = self.install_info()
+        if ch == "preview":
+            return self._check_preview(
+                info=info,
+                manifest=manifest,
+                signature=signature,
+                trusted_keys=trusted_keys,
+                proxy_url=normalized_proxy,
+                client_ip=client_ip,
+            )
         if (
             manifest is None
             and signature is None
             and not self.verified_lifecycle
             and not info.update_supported
         ):
-            data = _latest_release_metadata()
+            data = (
+                _latest_release_metadata(proxy_url=normalized_proxy)
+                if normalized_proxy
+                else _latest_release_metadata()
+            )
             result = self.status(client_ip=client_ip)
             result["releaseFound"] = data is not None
             result["updateAvailable"] = False
@@ -454,8 +993,20 @@ class UpdateService:
             # informational metadata only; never create an install candidate receipt.
             return result
         if manifest is None or signature is None:
-            release = _latest_release_metadata()
+            release = (
+                _latest_release_metadata(proxy_url=normalized_proxy)
+                if normalized_proxy
+                else _latest_release_metadata()
+            )
             if release is None:
+                tx = self._load_tx()
+                if (
+                    info.update_supported
+                    and not tx.get("pending_action")
+                    and tx.get("state") in _IDLE_STATES
+                ):
+                    tx.update(candidate=None, manifest=None, signature=None, state="idle")
+                    self._save_tx(tx)
                 return {
                     **self.status(client_ip=client_ip),
                     "releaseFound": False,
@@ -465,7 +1016,11 @@ class UpdateService:
             tag = release.get("tag_name")
             if not isinstance(tag, str):
                 raise UpdateError("发布 tag 无效", code="verify_failed")
-            manifest, signature = _signed_metadata(tag)
+            manifest, signature = (
+                _signed_metadata(tag, proxy_url=normalized_proxy)
+                if normalized_proxy
+                else _signed_metadata(tag)
+            )
 
         if not isinstance(manifest, dict) or not isinstance(signature, dict):
             raise UpdateError(
@@ -481,7 +1036,7 @@ class UpdateService:
             )
 
         tx = self._load_tx()
-        min_seq = int(tx.get("target_sequence") or 0) or None
+        min_seq = self._sequence_floor("stable") or None
         verify_signed_manifest(manifest, signature, keys_doc, min_release_sequence=min_seq)
 
         if manifest.get("repository") != "MGter/xStreamGent":
@@ -490,31 +1045,27 @@ class UpdateService:
             raise UpdateError(
                 "发布仓库 ID 不匹配", code="verify_failed", exit_code=EXIT_VERIFY_FAILED
             )
-        if manifest.get("channel") != info.channel:
+        if manifest.get("channel") != "stable":
             raise UpdateError("发布通道不匹配", code="verify_failed", exit_code=EXIT_VERIFY_FAILED)
         candidate_version = str(manifest.get("version") or "")
+        if not _FULL_SHA_RE.fullmatch(str(manifest.get("commit") or "")):
+            raise UpdateError("正式版 SHA 无效", code="verify_failed")
         try:
             candidate = Version(candidate_version)
-            current = Version(info.version)
+            Version(info.version)
         except InvalidVersion as exc:
             raise UpdateError(
                 "版本号不合法", code="verify_failed", exit_code=EXIT_VERIFY_FAILED
             ) from exc
-        if manifest.get("tag") != f"v{candidate_version}" or candidate.is_prerelease:
+        if (
+            manifest.get("tag") != f"v{candidate_version}"
+            or not _STABLE_TAG_RE.fullmatch(f"v{candidate_version}")
+            or candidate.is_prerelease
+        ):
             raise UpdateError(
                 "正式发布版本与 tag 不匹配", code="verify_failed", exit_code=EXIT_VERIFY_FAILED
             )
-        update_available = candidate > current
-        if info.update_supported and not self.verified_lifecycle and update_available:
-            high = _read_json(self.root / "update/high-water.json") or {}
-            if int(manifest.get("release_sequence", 0)) <= int(high.get("sequence", 0)):
-                raise UpdateError("已回滚/已处理过该发行，请等待更新版本", code="downgrade_blocked")
-            compatibility = manifest.get("data_compatibility")
-            if (
-                not isinstance(compatibility, dict)
-                or compatibility.get("downgrade_safe_to") != info.version
-            ):
-                raise UpdateError("新版本未验证与当前版本的双向数据兼容", code="incompatible_data")
+        update_available = self._candidate_available(manifest, info, "stable")
         candidate_snapshot = {
             "version": candidate_version,
             "tag": str(manifest["tag"]),
@@ -527,11 +1078,16 @@ class UpdateService:
             "assets": list(manifest.get("assets") or []),
             "checkedAt": _utc_now_iso(),
         }
-        if info.update_supported and tx.get("state") in (
-            "idle",
-            "available",
-            "committed",
-            "rolled_back",
+        if (
+            info.update_supported
+            and not tx.get("pending_action")
+            and tx.get("state")
+            in (
+                "idle",
+                "available",
+                "committed",
+                "rolled_back",
+            )
         ):
             tx["candidate"] = candidate_snapshot
             tx["manifest"] = manifest
@@ -545,6 +1101,150 @@ class UpdateService:
         result["candidate"] = candidate_snapshot
         return result
 
+    def _check_preview(
+        self,
+        *,
+        info: InstallInfo,
+        manifest: dict[str, Any] | None,
+        signature: dict[str, Any] | None,
+        trusted_keys: dict[str, Any] | None,
+        proxy_url: str,
+        client_ip: str,
+    ) -> dict[str, Any]:
+        if (
+            manifest is None
+            and signature is None
+            and not self.verified_lifecycle
+            and not info.update_supported
+        ):
+            data = (
+                _latest_preview_release_metadata(proxy_url=proxy_url)
+                if proxy_url
+                else _latest_preview_release_metadata()
+            )
+            result = self.status(client_ip=client_ip)
+            result["previewReleaseFound"] = data is not None
+            result["previewUpdateAvailable"] = False
+            result["previewCandidate"] = None
+            if data is not None:
+                tag = str(data.get("tag_name") or "")
+                base_ver = tag.split("-preview.", 1)[0].lstrip("v")
+                result["previewUpdateAvailable"] = True
+                result["previewCandidate"] = {
+                    "version": base_ver,
+                    "tag": tag,
+                    "channel": "preview",
+                    "publishedAt": data.get("published_at"),
+                    "verified": False,
+                }
+            return result
+
+        if manifest is None or signature is None:
+            release = (
+                _latest_preview_release_metadata(proxy_url=proxy_url)
+                if proxy_url
+                else _latest_preview_release_metadata()
+            )
+            if release is None:
+                tx = self._load_tx()
+                if (
+                    self._supports_channels()
+                    and not tx.get("pending_action")
+                    and tx.get("state") in _IDLE_STATES
+                ):
+                    tx.update(preview_candidate=None, preview_manifest=None, preview_signature=None)
+                    self._save_tx(tx)
+                return {
+                    **self.status(client_ip=client_ip),
+                    "previewReleaseFound": False,
+                    "previewUpdateAvailable": False,
+                    "previewCandidate": None,
+                }
+            tag = release.get("tag_name")
+            if not isinstance(tag, str) or not _PREVIEW_TAG_RE.fullmatch(tag):
+                raise UpdateError("预览版 tag 无效", code="verify_failed")
+            manifest, signature = (
+                _signed_metadata(tag, channel="preview", proxy_url=proxy_url)
+                if proxy_url
+                else _signed_metadata(tag, channel="preview")
+            )
+
+        if not isinstance(manifest, dict) or not isinstance(signature, dict):
+            raise UpdateError(
+                "预览版清单或签名内容不合法", code="verify_failed", exit_code=EXIT_VERIFY_FAILED
+            )
+        keys_doc = trusted_keys or _read_json(self.root / "bootstrap" / "trusted_keys.json")
+        if keys_doc is None:
+            raise UpdateError(
+                "找不到受管目录中的 bootstrap/trusted_keys.json",
+                code="verify_failed",
+                exit_code=EXIT_VERIFY_FAILED,
+            )
+        tx = self._load_tx()
+        min_seq = self._sequence_floor("preview") or None
+        verify_signed_manifest(manifest, signature, keys_doc, min_release_sequence=min_seq)
+
+        if manifest.get("repository") != "MGter/xStreamGent":
+            raise UpdateError("发布仓库不匹配", code="verify_failed", exit_code=EXIT_VERIFY_FAILED)
+        if not self.verified_lifecycle and manifest.get("repository_id") != 1511464444:
+            raise UpdateError(
+                "发布仓库 ID 不匹配", code="verify_failed", exit_code=EXIT_VERIFY_FAILED
+            )
+        if manifest.get("channel") != "preview":
+            raise UpdateError(
+                "发布通道不是 preview", code="verify_failed", exit_code=EXIT_VERIFY_FAILED
+            )
+        tag = str(manifest.get("tag") or "")
+        if not _PREVIEW_TAG_RE.fullmatch(tag):
+            raise UpdateError(
+                "预览版 tag 格式无效", code="verify_failed", exit_code=EXIT_VERIFY_FAILED
+            )
+        candidate_version = str(manifest.get("version") or "")
+        try:
+            Version(candidate_version)
+        except InvalidVersion as exc:
+            raise UpdateError(
+                "预览版版本号不合法", code="verify_failed", exit_code=EXIT_VERIFY_FAILED
+            ) from exc
+        if not tag.startswith(f"v{candidate_version}-preview.") or not _STABLE_TAG_RE.fullmatch(
+            f"v{candidate_version}"
+        ):
+            raise UpdateError("预览版 tag 与包版本不匹配", code="verify_failed")
+        cand_commit = str(manifest.get("commit") or "").lower()
+        if not _FULL_SHA_RE.fullmatch(cand_commit):
+            raise UpdateError("预览版 SHA 无效", code="verify_failed")
+        preview_available = self._candidate_available(manifest, info, "preview")
+
+        candidate_snapshot = {
+            "version": candidate_version,
+            "tag": tag,
+            "commit": cand_commit,
+            "shortCommit": cand_commit[:7],
+            "available": preview_available,
+            "channel": "preview",
+            "releaseSequence": int(manifest["release_sequence"]),
+            "publishedAt": str(manifest["published_at"]),
+            "keyId": str(manifest["key_id"]),
+            "verified": True,
+            "assets": list(manifest.get("assets") or []),
+            "checkedAt": _utc_now_iso(),
+        }
+        if (
+            self._supports_channels()
+            and not tx.get("pending_action")
+            and tx.get("state") in _IDLE_STATES
+        ):
+            tx["preview_candidate"] = candidate_snapshot
+            tx["preview_manifest"] = manifest
+            tx["preview_signature"] = signature
+            tx["last_error"] = None
+            self._save_tx(tx)
+        result = self.status(client_ip=client_ip)
+        result["previewReleaseFound"] = True
+        result["previewUpdateAvailable"] = preview_available and self._supports_channels()
+        result["previewCandidate"] = candidate_snapshot
+        return result
+
     @_serialize_mutation
     def request_install(
         self,
@@ -552,10 +1252,19 @@ class UpdateService:
         target_tag: str,
         expected_revision: int,
         operation_id: str,
+        channel: str = "stable",
+        proxy_url: str = "",
         client_ip: str = "127.0.0.1",
         trigger_systemd: bool = True,
     ) -> dict[str, Any]:
-        """校验授权、CAS 与候选快照绑定后，将安装事务交给监督器。"""
+        """校验授权、CAS 与候选快照绑定后，将安装事务交给监督器（支持 stable / preview）。"""
+        ch = str(channel or "stable").strip().lower()
+        if ch not in ("stable", "preview"):
+            raise UpdateError(
+                "不支持的发布渠道（仅支持 stable / preview）", code="invalid_argument"
+            )
+        pending_action = "install_preview" if ch == "preview" else "install"
+        normalized_proxy = normalize_update_proxy_url(proxy_url)
         info = self.install_info()
         if not info.update_supported:
             raise UpdateError(
@@ -571,7 +1280,7 @@ class UpdateService:
 
         tx = self._load_tx()
         # 幂等重放：相同 operation_id 直接返回当前事务状态
-        if tx.get("operation_id") == op_id and tx.get("pending_action") == "install":
+        if tx.get("operation_id") == op_id and tx.get("pending_action") == pending_action:
             out = self.status(client_ip=client_ip)
             out["idempotentReplay"] = True
             return out
@@ -584,31 +1293,59 @@ class UpdateService:
                 exit_code=EXIT_BUSY,
             )
 
-        if tx.get("pending_action") or tx.get("state") not in ("available", "staged"):
-            raise UpdateError(
-                f"当前状态 {tx.get('state')} 不允许发起安装",
-                code="invalid_state",
-                exit_code=EXIT_BUSY,
-            )
+        if ch == "preview":
+            self._require_channels()
+            if tx.get("pending_action") or tx.get("state") not in _IDLE_STATES:
+                raise UpdateError("已有升级事务", code="busy", exit_code=EXIT_BUSY)
+            candidate = tx.get("preview_candidate")
+            if (
+                not isinstance(candidate, dict)
+                or str(candidate.get("tag") or "") != target_tag.strip()
+            ):
+                raise UpdateError(
+                    f"目标预览版 {target_tag} 与已验签预览快照不匹配，请重新检查预览版",
+                    code="candidate_mismatch",
+                    exit_code=EXIT_VERIFY_FAILED,
+                )
+            manifest = tx.get("preview_manifest")
+            if not isinstance(manifest, dict) or not self._candidate_available(
+                manifest, info, "preview"
+            ):
+                raise UpdateError("预览版已安装、已处理或不兼容", code="candidate_mismatch")
+        else:
+            if tx.get("pending_action") or tx.get("state") not in ("available", "staged"):
+                raise UpdateError(
+                    f"当前状态 {tx.get('state')} 不允许发起安装",
+                    code="invalid_state",
+                    exit_code=EXIT_BUSY,
+                )
+            candidate = tx.get("candidate")
+            if (
+                not isinstance(candidate, dict)
+                or str(candidate.get("tag") or "") != target_tag.strip()
+            ):
+                raise UpdateError(
+                    f"目标版本 {target_tag} 与已验签候选快照不匹配，请重新检查更新",
+                    code="candidate_mismatch",
+                    exit_code=EXIT_VERIFY_FAILED,
+                )
+            manifest = tx.get("manifest")
+            if not isinstance(manifest, dict) or not self._candidate_available(
+                manifest, info, "stable"
+            ):
+                raise UpdateError("目标不是可用的正式版本", code="verify_failed")
 
-        candidate = tx.get("candidate")
-        if not isinstance(candidate, dict) or str(candidate.get("tag") or "") != target_tag.strip():
-            raise UpdateError(
-                f"目标版本 {target_tag} 与已验签候选快照不匹配，请重新检查更新",
-                code="candidate_mismatch",
-                exit_code=EXIT_VERIFY_FAILED,
-            )
-
-        if Version(str(candidate.get("version"))) <= Version(info.version):
-            raise UpdateError("目标不是更高的正式版本", code="verify_failed")
         tx["operation_id"] = op_id
         tx["state"] = "checking"
         tx["from_version"] = info.version
+        tx["from_version_dir"] = Path(info.current_dir).name
+        tx["target_channel"] = ch
         tx["target_version"] = str(candidate.get("version") or "")
         tx["target_tag"] = str(candidate.get("tag") or "")
         tx["target_commit"] = str(candidate.get("commit") or "")
         tx["target_sequence"] = int(candidate.get("releaseSequence") or 0)
-        tx["pending_action"] = "install"
+        tx["pending_action"] = pending_action
+        tx["proxy_url"] = normalized_proxy
         tx["started_at"] = _utc_now_iso()
         tx["last_error"] = None
         self._save_tx(tx)
@@ -686,6 +1423,19 @@ class UpdateService:
                 exit_code=EXIT_RECOVERY_REQUIRED,
             )
 
+        if not self.verified_lifecycle:
+            previous = _safe_pointer_target(self.root, "previous")
+            current_receipt = self._current_receipt()
+            previous_receipt = _read_json(previous / "install-receipt.json") if previous else None
+            if (
+                not previous_receipt
+                or current_receipt.get("rollback_safe_to") != previous_receipt.get("version")
+                or current_receipt.get("rollback_safe_dir", previous.name if previous else "")
+                != (previous.name if previous else "")
+            ):
+                raise UpdateError(
+                    "未证明数据回滚兼容，请在本地版本列表另行确认风险", code="incompatible_data"
+                )
         op_id = operation_id.strip()
         if not op_id:
             raise UpdateError("缺少 operationId", code="invalid_argument", exit_code=1)
@@ -720,3 +1470,253 @@ class UpdateService:
         out = self.status(client_ip=client_ip)
         out["trigger"] = trigger_info
         return out
+
+    @_serialize_mutation
+    def request_switch(
+        self,
+        *,
+        target_dir: str,
+        expected_revision: int,
+        operation_id: str,
+        allow_incompatible: bool = False,
+        client_ip: str = "127.0.0.1",
+        trigger_systemd: bool = True,
+    ) -> dict[str, Any]:
+        """请求监督器切换到本地已安装的指定版本并重启。"""
+        info = self.install_info()
+        if not info.update_supported:
+            raise UpdateError(
+                info.reason or "当前安装模式不支持在线切换版本",
+                code="unsupported",
+                exit_code=1,
+            )
+        allowed, auth_reason = authorize_update_mutation(client_ip, managed_root=self.root)
+        if not allowed:
+            raise UpdateError(auth_reason, code="forbidden_remote", exit_code=1)
+
+        self._require_channels()
+        dir_name = str(target_dir or "").strip()
+        if not dir_name or not _VERSION_DIR_RE.fullmatch(dir_name) or ".." in dir_name:
+            raise UpdateError("非法的目标版本目录名", code="invalid_argument", exit_code=1)
+
+        op_id = operation_id.strip()
+        if not op_id:
+            raise UpdateError("缺少 operationId", code="invalid_argument", exit_code=1)
+
+        installed = _list_installed_versions(self.root)
+        matched = next((item for item in installed if item["dir"] == dir_name), None)
+        if matched is None:
+            raise UpdateError("目标版本未安装或不可用", code="version_not_found", exit_code=1)
+        if matched["isCurrent"]:
+            raise UpdateError("当前已运行该版本，无需切换", code="already_current", exit_code=1)
+        if not matched["switchSafe"] and allow_incompatible is not True:
+            raise UpdateError(
+                "目标版本未声明与当前数据向后兼容，请勾选确认风险后再切换",
+                code="incompatible_data",
+                exit_code=1,
+            )
+
+        tx = self._load_tx()
+        if (
+            tx.get("operation_id") == op_id
+            and tx.get("pending_action") == "switch"
+            and tx.get("target_version_dir") == dir_name
+        ):
+            out = self.status(client_ip=client_ip)
+            out["idempotentReplay"] = True
+            return out
+
+        current_rev = int(tx.get("state_revision") or 0)
+        if current_rev != expected_revision:
+            raise UpdateError(
+                f"更新状态已变更（期望 revision={expected_revision}，当前={current_rev}）",
+                code="revision_conflict",
+                exit_code=EXIT_BUSY,
+            )
+
+        if tx.get("pending_action"):
+            raise UpdateError("已有升级事务", code="busy", exit_code=EXIT_BUSY)
+
+        tx["operation_id"] = op_id
+        tx["pending_action"] = "switch"
+        tx["from_version_dir"] = Path(info.current_dir).name
+        tx["target_version_dir"] = dir_name
+        tx["target_version"] = matched["version"]
+        tx["target_tag"] = matched["tag"]
+        tx["allow_incompatible"] = bool(allow_incompatible)
+        tx["state"] = "checking"
+        tx["last_error"] = None
+        self._save_tx(tx)
+
+        trigger_info = (
+            {"triggered": True, "mode": "supervisor", "reason": ""}
+            if trigger_systemd and not self.verified_lifecycle
+            else {"triggered": False, "mode": "deferred", "reason": ""}
+        )
+        out = self.status(client_ip=client_ip)
+        out["trigger"] = trigger_info
+        return out
+
+    @_serialize_mutation
+    def dev_check(
+        self,
+        *,
+        branch: str = "master",
+        proxy_url: str = "",
+        client_ip: str = "127.0.0.1",
+    ) -> dict[str, Any]:
+        """开发版检查：源码模式执行 git fetch 并返回落后摘要；受管模式查询 master 最新 commit。"""
+        normalized_proxy = normalize_update_proxy_url(proxy_url)
+        br = str(branch or "master").strip()
+        if br != "master":
+            raise UpdateError("非法的 Git 分支名", code="invalid_argument", exit_code=1)
+        info = self.install_info()
+        can_mutate, auth_reason = authorize_update_mutation(client_ip, managed_root=self.root)
+        if normalized_proxy and not can_mutate:
+            raise UpdateError("远端只读客户端不可指定代理", code="forbidden_remote")
+        if info.install_mode == "managed":
+            commit_info = _latest_master_commit(br, proxy_url=normalized_proxy)
+            tx = self._load_tx()
+            if (
+                self._supports_channels()
+                and can_mutate
+                and not tx.get("pending_action")
+                and tx.get("state") in _IDLE_STATES
+            ):
+                tx["dev_candidate"] = commit_info
+                self._save_tx(tx)
+            out = self.status(client_ip=client_ip)
+            out["devCandidate"] = commit_info
+            return out
+
+        git_info = _inspect_git_dev(
+            self._git_repo_root(),
+            install_mode=info.install_mode,
+            can_mutate_ip=can_mutate,
+            auth_reason=auth_reason,
+            fetch=True,
+            branch=br,
+            proxy_url=normalized_proxy,
+        )
+        if not git_info["available"]:
+            raise UpdateError(
+                git_info["blockedReason"] or "当前安装不支持开发版同步",
+                code="not_git_repo",
+                exit_code=1,
+            )
+        out = self.status(client_ip=client_ip)
+        out["gitDev"] = git_info
+        return out
+
+    @_serialize_mutation
+    def request_dev_install(
+        self,
+        *,
+        target_sha: str,
+        expected_revision: int,
+        operation_id: str,
+        allow_unverified_dev: bool = False,
+        proxy_url: str = "",
+        client_ip: str = "127.0.0.1",
+        trigger_systemd: bool = True,
+    ) -> dict[str, Any]:
+        """受管安装版切换到开发版（独立版本目录部署，复用监督器原子切换与失败自动回滚）。"""
+        normalized_proxy = normalize_update_proxy_url(proxy_url)
+        info = self.install_info()
+        if not info.update_supported:
+            raise UpdateError(
+                info.reason or "当前安装模式不支持受管开发版部署",
+                code="unsupported",
+                exit_code=1,
+            )
+        allowed, auth_reason = authorize_update_mutation(client_ip, managed_root=self.root)
+        if not allowed:
+            raise UpdateError(auth_reason, code="forbidden_remote", exit_code=1)
+        self._require_channels()
+        if allow_unverified_dev is not True:
+            raise UpdateError(
+                "开发版未经正式发版签名验证，请先勾选开启开发版渠道后再继续",
+                code="dev_opt_in_required",
+                exit_code=1,
+            )
+        sha = str(target_sha or "").strip().lower()
+        if not _FULL_SHA_RE.fullmatch(sha):
+            raise UpdateError(
+                "非法的目标提交 SHA（需 40 位十六进制）", code="invalid_argument", exit_code=1
+            )
+        op_id = operation_id.strip()
+        if not op_id:
+            raise UpdateError("缺少 operationId", code="invalid_argument", exit_code=1)
+
+        tx = self._load_tx()
+        if (
+            tx.get("operation_id") == op_id
+            and tx.get("pending_action") == "install_dev"
+            and tx.get("target_sha") == sha
+        ):
+            out = self.status(client_ip=client_ip)
+            out["idempotentReplay"] = True
+            return out
+
+        current_rev = int(tx.get("state_revision") or 0)
+        if current_rev != expected_revision:
+            raise UpdateError(
+                f"更新状态已变更（期望 revision={expected_revision}，当前={current_rev}）",
+                code="revision_conflict",
+                exit_code=EXIT_BUSY,
+            )
+        if tx.get("pending_action") or tx.get("state") not in _IDLE_STATES:
+            raise UpdateError("已有升级事务", code="busy", exit_code=EXIT_BUSY)
+
+        candidate = tx.get("dev_candidate")
+        if (
+            not isinstance(candidate, dict)
+            or candidate.get("sha") != sha
+            or candidate.get("branch") != "master"
+        ):
+            raise UpdateError("提交与已检查的 master 快照不匹配", code="candidate_mismatch")
+        if self._current_receipt().get("commit") == sha:
+            raise UpdateError("当前已运行该提交", code="already_current")
+        tx["from_version_dir"] = Path(info.current_dir).name
+        tx["from_version"] = info.version
+        tx["target_channel"] = "dev"
+        tx["target_commit"] = sha
+        tx["target_sequence"] = 0
+        tx["allow_unverified_dev"] = True
+        tx["operation_id"] = op_id
+        tx["pending_action"] = "install_dev"
+        tx["proxy_url"] = normalized_proxy
+        tx["target_sha"] = sha
+        tx["target_tag"] = f"dev-{sha[:7]}"
+        tx["target_version"] = f"dev-{sha[:7]}"
+        tx["state"] = "checking"
+        tx["last_error"] = None
+        self._save_tx(tx)
+
+        trigger_info = (
+            {"triggered": True, "mode": "supervisor", "reason": ""}
+            if trigger_systemd and not self.verified_lifecycle
+            else {"triggered": False, "mode": "deferred", "reason": ""}
+        )
+        out = self.status(client_ip=client_ip)
+        out["trigger"] = trigger_info
+        return out
+
+    @_serialize_mutation
+    def request_git_sync(
+        self,
+        *,
+        branch: str = "master",
+        run_uv_sync: bool = True,
+        allow_unverified_dev: bool = False,
+        proxy_url: str = "",
+        client_ip: str = "127.0.0.1",
+    ) -> dict[str, Any]:
+        """源码安装无独立监督器，禁止修改正在执行的源码及虚拟环境。"""
+        del branch, run_uv_sync, allow_unverified_dev, proxy_url, client_ip
+        raise UpdateError(
+            "源码工作树仅支持检查；请停止服务后手动 "
+            "git pull --ff-only origin master 与 uv sync --locked，"
+            "或迁移到受管安装后使用独立目录源码版一键更新。",
+            code="source_requires_supervisor",
+        )

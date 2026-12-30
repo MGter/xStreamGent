@@ -641,3 +641,7 @@ uv run pytest --testmon
 改 `src/xsgent/web/static/` 下的 JS、配置或其他文件输入时直接全跑。分层守卫通过 AST 读取源码，
 涉及分层的改动仍须单跑 `uv run pytest -q tests/test_layering.py`。
 覆盖率统计请单独全量运行，避免 `--cov` 或 `coverage run` 干扰 testmon 的依赖采集。
+
+
+### 更新中心（三渠道）
+点击 Web 版本号，可手动检查 Stable（默认）、签名 Preview 或官方 master Source。Preview 仅在人工生成并发布后出现。Source 需明确确认未经签名的风险，不提供使用后数据无损回滚保证。旧受管 Supervisor 必须先依照 [0046](designs/0046-release-distribution-and-self-update-PLAN.md) 使用正式签名发行刷新，不能用未验签的源码覆盖。源码工作树只查状态，停止服务后手动同步；受管模式才支持独立目录一键部署并重启。
