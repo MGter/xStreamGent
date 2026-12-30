@@ -25,16 +25,11 @@ from xsgent.agent.approval import (  # 审批服务、结果与审批记忆
     is_allowed,
     write_grant_rule_for,
 )
-from xsgent.agent.ask import AskOutcome  # 交互式提问服务（设计 0019）
-from xsgent.agent.ask_tool import (  # ask_user 内置提问工具
+from xsgent.agent.ask_tool import (
     ASK_TOOL_NAME,
-    ASK_UNAVAILABLE_RESULT,
-    MAX_ASKS_PER_TURN,
-    AskUserArgs,
     ask_tool_schema,
-    build_ask_options,
-    format_ask_result,
-)
+    execute_ask_user_tool,  # ask_user 内置提问工具
+    )
 from xsgent.agent.auto_review import AutoReviewHook
 from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     BRANCH_DEPTH_EXCEEDED,
@@ -219,18 +214,10 @@ from xsgent.agent.tools import (  # 工具注册表、工具错误与升权参�
     ToolRegistry,
     truncate_output,
 )
+from xsgent.agent.worktree_bridge import close_worktree, execute_worktree_tool
 from xsgent.agent.worktrees import (
-    ERR_CONFLICT,
-    WorktreeApplyArgs,
-    WorktreeDiffArgs,
     WorktreeError,
-    WorktreeIdArgs,
-    WorktreeListArgs,
-    WorktreeRecord,
-    WorktreeRmArgs,
     WorktreeStore,
-    apply_worktree_with_policy,
-    format_worktree_list,
     worktree_tool_schemas,
 )
 from xsgent.attachments import (
@@ -3150,41 +3137,8 @@ class Agent:
     async def _close_worktree(
         self, worktree: Any, label: str, description: str
     ) -> tuple[str, dict[str, Any] | None]:
-        """子代理结束：用 WorktreeStore.finish 提交改动或回收空树，返回 (结构化提示, 遥测摘要)。"""
-        wt_id = worktree.id if isinstance(worktree, WorktreeRecord) else worktree.path.name
-        try:
-            rec = await asyncio.to_thread(
-                self._worktree_store.finish,
-                wt_id,
-                f"xsgent {label}: {description}",
-                auto_discard_empty=True,
-            )
-        except (WorktreeError, OSError) as exc:
-            return f"\n\n[worktree] 提交 {wt_id} 失败：{exc}", None
-        summary: dict[str, Any] = {
-            "id": rec.id,
-            "branch": rec.branch,
-            "state": rec.state,
-            "changed_files": len(rec.changed_files),
-            "out_of_scope_files": list(rec.out_of_scope_files),
-            "merged": rec.state == "merged",
-            "conflict": rec.state == "conflict",
-            "empty_discarded": rec.state == "discarded",
-        }
-        if rec.state == "discarded":
-            return f"\n\n[worktree] {rec.id} 没有改动文件，已自动回收。", summary
-        oos_note = (
-            f"\n⚠ 越界文件：{', '.join(rec.out_of_scope_files)}" if rec.out_of_scope_files else ""
-        )
-        note = (
-            f"\n\n[worktree] 改动已提交：worktree_id={rec.id}"
-            f"（分支 {rec.branch}，未合入主工作区）\n"
-            f"{rec.diff_stat}{oos_note}\n"
-            f'审阅：worktree_diff(worktree_id="{rec.id}") · '
-            f'状态/重叠：worktree_status(worktree_id="{rec.id}") · '
-            f'合并：worktree_apply(worktree_id="{rec.id}", check_only=true)'
-        )
-        return note, summary
+        """委托 worktree_bridge.close_worktree 提交改动或回收空树。"""
+        return await close_worktree(self._worktree_store, worktree, label, description)
 
     async def _checkpoint(self, session: Session, question: str) -> None:
         """回合开始前的 git 检查点；失败只记日志，不影响回合。"""
@@ -4969,78 +4923,21 @@ class Agent:
     async def _run_ask_user_tool(
         self, call: ToolCall, session: Session, *, meta: ToolExecMeta | None = None
     ) -> str:
-        """ask_user：向用户提一个 3–4 选项的问题，阻塞等待回答后返回结果文本。"""
-        if session.depth > 0:
-            if meta is not None:
-                meta.status = ToolStatus.DENIED
-                meta.reason_code = ReasonCode.ASK_UNAVAILABLE
-            return "错误：子代理不能向用户提问"
-        if self._ask is None:
-            if meta is not None:
-                meta.status = ToolStatus.DENIED
-                meta.reason_code = ReasonCode.ASK_UNAVAILABLE
-            return ASK_UNAVAILABLE_RESULT
-        if self._asks_in_turn >= MAX_ASKS_PER_TURN:
-            if meta is not None:
-                meta.status = ToolStatus.DENIED
-                meta.reason_code = ReasonCode.ASK_LIMIT
-            return (
-                f"错误：本回合提问次数已达上限（{MAX_ASKS_PER_TURN} 次），"
-                "请自行决定并说明假设，不要再调用 ask_user。"
-            )
-        try:
-            args = AskUserArgs.model_validate_json(call.arguments or "{}")
-        except ValidationError as exc:
-            if meta is not None:
-                meta.status = ToolStatus.FAILED
-                meta.reason_code = ReasonCode.INVALID_ARGS
-            return f"错误：ask_user 的参数不合法：{exc}"
-
-        self._asks_in_turn += 1
-        request = self._ask.create_request(
-            call_id=call.id,
-            agent=self._agent_label,
-            header=args.header,
-            question=args.question,
-            options=build_ask_options(args),
+        """委托 ask_tool.execute_ask_user_tool 执行交互提问。"""
+        result, self._asks_in_turn = await execute_ask_user_tool(
+            ask=self._ask,
+            asks_in_turn=self._asks_in_turn,
+            agent_label=self._agent_label,
+            call=call,
+            session=session,
+            meta=meta,
+            active_turn=self._active_turn,
+            ask_intervals=_BATCH_ASK_INTERVALS.get(),
+            emit_status=self._emit_status,
+            emit_tool_activity=self._emit_tool_activity,
+            current_settlement=_current_tool_settlement,
         )
-        self._emit_status(StatusPhase.AWAITING_USER, ASK_TOOL_NAME)
-        settle_ctx = _current_tool_settlement(session, call)
-        if settle_ctx is not None:
-            settle_ctx[0].mark_ask_pending(settle_ctx[1])
-        if self._active_turn is not None:
-            self._active_turn.asks_asked += 1
-        started = time.monotonic()
-        try:
-            response = await self._ask.request(request)
-        finally:
-            ask_ended = time.monotonic()
-            waited = ms_since(started, ask_ended)
-            if meta is not None:
-                meta.ask_wait_ms += waited
-            ask_intervals = _BATCH_ASK_INTERVALS.get()
-            if ask_intervals is not None:
-                ask_intervals.append((started, ask_ended))
-            elif self._active_turn is not None:
-                self._active_turn.ask_wait_ms += waited
-        if settle_ctx is not None:
-            settle_ctx[0].mark_running(settle_ctx[1])
-        self._emit_status(StatusPhase.TOOL_RUNNING, ASK_TOOL_NAME)
-        self._emit_tool_activity(call)
-        if meta is not None:
-            if response.outcome in (AskOutcome.ANSWERED, AskOutcome.CUSTOM):
-                meta.status = ToolStatus.OK
-                meta.reason_code = ReasonCode.OK
-            elif response.outcome is AskOutcome.SKIPPED:
-                meta.status = ToolStatus.OK
-                meta.reason_code = ReasonCode.ASK_SKIPPED
-            elif response.outcome is AskOutcome.UNAVAILABLE:
-                meta.status = ToolStatus.DENIED
-                meta.reason_code = ReasonCode.ASK_UNAVAILABLE
-            elif response.outcome is AskOutcome.CANCELLED:
-                meta.status = ToolStatus.DENIED
-                meta.reason_code = ReasonCode.ASK_CANCELLED
-        return format_ask_result(request, response)
+        return result
 
     def _record_branch_receipt(self, call: ToolCall, content: str) -> None:
         if self._branch_engine and call.name in (BRANCH_SPAWN_TOOL, BRANCH_WAIT_TOOL):
@@ -5321,130 +5218,16 @@ class Agent:
         return f"错误：未知分支工具 {call.name}"
 
     async def _run_worktree_tool(self, call: ToolCall, session: Session) -> str:
-        """执行 worktree_list / status / diff / apply / rm 正交小工具。"""
-        if session.permission.strict_isolation:
-            return "错误：POLICY_UNAVAILABLE：严格隔离暂不支持宿主 worktree 操作"
-        raw = call.arguments or "{}"
-        mode = session.permission.sandbox
-        try:
-            if call.name == "worktree_list":
-                args = WorktreeListArgs.model_validate_json(raw)
-                rows = await asyncio.to_thread(self._worktree_store.list, include_all=args.all)
-                return format_worktree_list(rows)
-            if call.name == "worktree_status":
-                args = WorktreeIdArgs.model_validate_json(raw)
-                data = await asyncio.to_thread(self._worktree_store.status, args.worktree_id)
-                return json.dumps(data, ensure_ascii=False, indent=2)
-            if call.name == "worktree_diff":
-                args = WorktreeDiffArgs.model_validate_json(raw)
-                data = await asyncio.to_thread(
-                    self._worktree_store.diff,
-                    args.worktree_id,
-                    stat_only=args.stat_only,
-                    max_bytes=args.max_bytes,
-                )
-                parts = [f"worktree {data['id']} ({data['state']}) {data['branch']}"]
-                if data["stat"]:
-                    parts.append(data["stat"])
-                if data["out_of_scope_files"]:
-                    parts.append(f"⚠ 越界文件：{', '.join(data['out_of_scope_files'])}")
-                if data["diff"]:
-                    parts.append(data["diff"])
-                if data["truncated"]:
-                    parts.append(f"[已截断] {data['next_action']}")
-                return "\n\n".join(parts)
-            if call.name == "worktree_apply":
-                args = WorktreeApplyArgs.model_validate_json(raw)
-                if mode is SandboxMode.READ_ONLY and not args.check_only:
-                    return "错误：只读模式不能应用 worktree 改动，可先使用 check_only=true"
-                try:
-                    policy = self._security.build_sandbox_policy(mode=mode, session=session)
-                    context = replace(
-                        self._registry.context,
-                        policy=policy,
-                        provider=self._registry.provider,
-                        confine=mode is not SandboxMode.DANGER_FULL_ACCESS,
-                    )
-                    data = await apply_worktree_with_policy(
-                        self._worktree_store,
-                        args.worktree_id,
-                        context,
-                        check_only=args.check_only,
-                        cleanup=args.cleanup,
-                        session_id=session.id,
-                        verify_command=args.verify_command or self._worktree_post_apply_cmd,
-                    )
-                except WorktreeError as exc:
-                    conflict_files = (
-                        list(exc.data.get("conflicts", [])) if isinstance(exc.data, dict) else []
-                    )
-                    session.record_telemetry(
-                        "worktree/applied",
-                        {
-                            "worktree_id": args.worktree_id,
-                            "check_only": args.check_only,
-                            "ok": False,
-                            "conflict": exc.code == ERR_CONFLICT,
-                            "conflict_files": conflict_files,
-                            **self._worktree_trace_fields(args.worktree_id),
-                        },
-                    )
-                    raise
-                ok = (
-                    bool(data.get("applicable", True))
-                    if args.check_only
-                    else bool(data.get("applied", True))
-                )
-                conflict_files = (
-                    list(data.get("conflicts", []))
-                    if isinstance(data.get("conflicts"), list)
-                    else []
-                )
-                session.record_telemetry(
-                    "worktree/applied",
-                    {
-                        "worktree_id": str(data.get("id", args.worktree_id)),
-                        "check_only": args.check_only,
-                        "ok": ok,
-                        "conflict": bool(conflict_files) or (args.check_only and not ok),
-                        "conflict_files": conflict_files,
-                        **self._worktree_trace_fields(str(data.get("id", args.worktree_id)), data),
-                    },
-                )
-                composition = data.get("composition_check")
-                if isinstance(composition, dict) and composition.get("attempted"):
-                    session.record_telemetry(
-                        "worktree/composition_verified",
-                        {
-                            "worktrees": list(
-                                composition.get("worktrees") or [str(data.get("id", ""))]
-                            ),
-                            "command": " ".join(composition.get("command") or []),
-                            "ok": composition.get("status") == "passed",
-                            "status": composition.get("status"),
-                            "exit_code": composition.get("exit_code"),
-                            "duration_ms": composition.get("duration_ms", 0),
-                            "report_id": composition.get("report_id"),
-                            "checkpoint": composition.get("checkpoint"),
-                        },
-                    )
-                return json.dumps(data, ensure_ascii=False, indent=2)
-            if call.name == "worktree_rm":
-                args = WorktreeRmArgs.model_validate_json(raw)
-                if mode is SandboxMode.READ_ONLY:
-                    return "错误：只读模式不能删除 worktree"
-                data = await asyncio.to_thread(
-                    self._worktree_store.rm,
-                    args.worktree_id,
-                    force=args.force,
-                    keep_branch=args.keep_branch,
-                )
-                return json.dumps(data, ensure_ascii=False, indent=2)
-        except ValidationError as exc:
-            return f"错误：{call.name} 的参数不合法：{exc}"
-        except WorktreeError as exc:
-            return exc.to_tool_message()
-        return f"错误：未知 worktree 工具 {call.name}"
+        """委托 worktree_bridge.execute_worktree_tool 执行 worktree_* 工具。"""
+        return await execute_worktree_tool(
+            self._worktree_store,
+            call,
+            session,
+            registry=self._registry,
+            security=self._security,
+            post_apply_cmd=self._worktree_post_apply_cmd,
+            trace_fields=self._worktree_trace_fields,
+        )
 
     async def _run_sleep_tool(self, call: ToolCall, session: Session) -> str:
         """执行内置 sleep 工具：短等待 ≤ 120s，只读免审批，可被用户插话提前唤醒。"""

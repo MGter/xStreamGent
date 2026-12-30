@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -187,3 +187,99 @@ def summarize_ask_result(result: str | None) -> str:
     if first.startswith("错误："):
         return first.removeprefix("错误：")
     return first
+
+
+async def execute_ask_user_tool(
+    *,
+    ask: Any,
+    asks_in_turn: int,
+    agent_label: str,
+    call: Any,
+    session: Any,
+    meta: Any | None,
+    active_turn: Any | None,
+    ask_intervals: list[tuple[float, float]] | None,
+    emit_status: Any,
+    emit_tool_activity: Any,
+    current_settlement: Any,
+) -> tuple[str, int]:
+    """执行 ask_user 内置工具（PR-2，显式依赖注入，不传递 Agent 整对象）。"""
+    import time
+
+    from pydantic import ValidationError
+
+    from xsgent.agent.ask import AskOutcome
+    from xsgent.agent.telemetry import ReasonCode, ToolStatus, ms_since
+    from xsgent.status import StatusPhase
+
+    if session.depth > 0:
+        if meta is not None:
+            meta.status = ToolStatus.DENIED
+            meta.reason_code = ReasonCode.ASK_UNAVAILABLE
+        return "错误：子代理不能向用户提问", asks_in_turn
+    if ask is None:
+        if meta is not None:
+            meta.status = ToolStatus.DENIED
+            meta.reason_code = ReasonCode.ASK_UNAVAILABLE
+        return ASK_UNAVAILABLE_RESULT, asks_in_turn
+    if asks_in_turn >= MAX_ASKS_PER_TURN:
+        if meta is not None:
+            meta.status = ToolStatus.DENIED
+            meta.reason_code = ReasonCode.ASK_LIMIT
+        return (
+            f"错误：本回合提问次数已达上限（{MAX_ASKS_PER_TURN} 次），"
+            "请自行决定并说明假设，不要再调用 ask_user。",
+            asks_in_turn,
+        )
+    try:
+        args = AskUserArgs.model_validate_json(call.arguments or "{}")
+    except ValidationError as exc:
+        if meta is not None:
+            meta.status = ToolStatus.FAILED
+            meta.reason_code = ReasonCode.INVALID_ARGS
+        return f"错误：ask_user 的参数不合法：{exc}", asks_in_turn
+
+    asks_in_turn += 1
+    request = ask.create_request(
+        call_id=call.id,
+        agent=agent_label,
+        header=args.header,
+        question=args.question,
+        options=build_ask_options(args),
+    )
+    emit_status(StatusPhase.AWAITING_USER, ASK_TOOL_NAME)
+    settle_ctx = current_settlement(session, call)
+    if settle_ctx is not None:
+        settle_ctx[0].mark_ask_pending(settle_ctx[1])
+    if active_turn is not None:
+        active_turn.asks_asked += 1
+    started = time.monotonic()
+    try:
+        response = await ask.request(request)
+    finally:
+        ask_ended = time.monotonic()
+        waited = ms_since(started, ask_ended)
+        if meta is not None:
+            meta.ask_wait_ms += waited
+        if ask_intervals is not None:
+            ask_intervals.append((started, ask_ended))
+        elif active_turn is not None:
+            active_turn.ask_wait_ms += waited
+    if settle_ctx is not None:
+        settle_ctx[0].mark_running(settle_ctx[1])
+    emit_status(StatusPhase.TOOL_RUNNING, ASK_TOOL_NAME)
+    emit_tool_activity(call)
+    if meta is not None:
+        if response.outcome in (AskOutcome.ANSWERED, AskOutcome.CUSTOM):
+            meta.status = ToolStatus.OK
+            meta.reason_code = ReasonCode.OK
+        elif response.outcome is AskOutcome.SKIPPED:
+            meta.status = ToolStatus.OK
+            meta.reason_code = ReasonCode.ASK_SKIPPED
+        elif response.outcome is AskOutcome.UNAVAILABLE:
+            meta.status = ToolStatus.DENIED
+            meta.reason_code = ReasonCode.ASK_UNAVAILABLE
+        elif response.outcome is AskOutcome.CANCELLED:
+            meta.status = ToolStatus.DENIED
+            meta.reason_code = ReasonCode.ASK_CANCELLED
+    return format_ask_result(request, response), asks_in_turn
