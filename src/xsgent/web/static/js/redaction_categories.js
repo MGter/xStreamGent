@@ -57,6 +57,34 @@ export const CATEGORY_LABELS = Object.freeze({
     "label": "敏感键值",
     "tone": "secret"
   },
+  "webhook_url": {
+    "label": "Webhook URL",
+    "tone": "secret"
+  },
+  "gitlab_token": {
+    "label": "GitLab Token",
+    "tone": "secret"
+  },
+  "hf_token": {
+    "label": "HuggingFace Token",
+    "tone": "secret"
+  },
+  "npm_token": {
+    "label": "npm Token",
+    "tone": "secret"
+  },
+  "pypi_token": {
+    "label": "PyPI Token",
+    "tone": "secret"
+  },
+  "tailscale_key": {
+    "label": "Tailscale Key",
+    "tone": "secret"
+  },
+  "stripe_key": {
+    "label": "Stripe Key",
+    "tone": "secret"
+  },
   "url": {
     "label": "URL",
     "tone": "network"
@@ -121,6 +149,10 @@ export const CATEGORY_LABELS = Object.freeze({
     "label": "自定义规则",
     "tone": "term"
   },
+  "pii": {
+    "label": "个人信息",
+    "tone": "identity"
+  },
   "overlap": {
     "label": "重叠内容",
     "tone": "neutral"
@@ -141,7 +173,14 @@ export const LEGACY_CATEGORY_ALIASES = Object.freeze({
   "ip_cidr": "ip",
   "ssh_fingerprint": "ssh_target",
   "ssh_public_key": "ssh_target",
-  "mac": "host"
+  "mac": "host",
+  "phone": "pii",
+  "address": "pii",
+  "id_card": "pii",
+  "passport": "pii",
+  "bearer_token": "bearer",
+  "cookie": "cookie_header",
+  "url_password": "url_credential"
 });
 
 export function canonicalRedactionCategory(kind) {

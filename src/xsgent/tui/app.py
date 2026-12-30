@@ -1478,7 +1478,7 @@ class XsgentApp(App[None]):
                     self._settings, view.session
                 ):
                     return
-                from xsgent.agent.privacy_context import bind_session_privacy
+                from xsgent.agent.privacy_context import bind_session_privacy_async
                 from xsgent.app.privacy import privacy_policy_for_session_async
 
                 policy = await privacy_policy_for_session_async(settings, view.session)
@@ -1488,7 +1488,7 @@ class XsgentApp(App[None]):
                     or not suggest.suggestions_enabled(self._settings, view.session)
                 ):
                     return
-                with bind_session_privacy(view.session, policy, call_site="suggest"):
+                async with bind_session_privacy_async(view.session, policy, call_site="suggest"):
                     items = await suggest.suggest_followups(settings, view.session)
             except Exception:  # 建议只是锦上添花：失败不打扰用户
                 _log.exception("生成下一问建议失败 session=%s", view.session.id)

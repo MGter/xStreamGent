@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from xsgent.privacy_identity import (
+    LocalUserPrivacyIdentity,
+    PrivacyIdentityError,
+    load_or_create_local_user_identity,
+)
 from xsgent.privacy_proxy import (
     ACTIVE_PRIVACY_CONTEXT,
     ActivePrivacyContext,
     PrivacyPolicySnapshot,
+    PrivacyProxyError,
     PrivacyScope,
 )
 from xsgent.redaction_categories import project_redaction_counts
@@ -26,6 +33,7 @@ def bind_session_privacy(
     *,
     call_site: str = "main_turn",
     event_sink: Callable[[dict[str, Any]], None] | None = None,
+    _identity: LocalUserPrivacyIdentity | None = None,
 ) -> Iterator[ActivePrivacyContext | None]:
     """Per-turn call capabilities, reused session-local alias key and provider partitions.
 
@@ -39,8 +47,12 @@ def bind_session_privacy(
         finally:
             ACTIVE_PRIVACY_CONTEXT.reset(token)
         return
-    if session._privacy_scope is None:
-        session._privacy_scope = PrivacyScope()
+    try:
+        identity = _identity if _identity is not None else load_or_create_local_user_identity()
+    except PrivacyIdentityError as exc:
+        raise PrivacyProxyError(str(exc), code=exc.code) from None
+    if session._privacy_scope is None or session._privacy_scope.identity != identity:
+        session._privacy_scope = PrivacyScope(identity=identity)
 
     def sink(event: dict[str, Any]) -> None:
         if not policy.keep_safe_stats:
@@ -71,8 +83,28 @@ def bind_session_privacy(
         ACTIVE_PRIVACY_CONTEXT.reset(token)
 
 
-@contextlib.contextmanager
-def isolate_inherited_privacy(session: Session, *, root: str) -> Iterator[None]:
+@contextlib.asynccontextmanager
+async def bind_session_privacy_async(
+    session: Session,
+    policy: PrivacyPolicySnapshot,
+    *,
+    call_site: str = "main_turn",
+    event_sink: Callable[[dict[str, Any]], None] | None = None,
+) -> AsyncIterator[ActivePrivacyContext | None]:
+    identity = None
+    if policy.enabled:
+        try:
+            identity = await asyncio.to_thread(load_or_create_local_user_identity)
+        except PrivacyIdentityError as exc:
+            raise PrivacyProxyError(str(exc), code=exc.code) from None
+    with bind_session_privacy(
+        session, policy, call_site=call_site, event_sink=event_sink, _identity=identity
+    ) as active:
+        yield active
+
+
+@contextlib.asynccontextmanager
+async def isolate_inherited_privacy(session: Session, *, root: str) -> AsyncIterator[None]:
     active = ACTIVE_PRIVACY_CONTEXT.get()
     if active is None or active.session_id == session.id:
         yield
@@ -80,7 +112,7 @@ def isolate_inherited_privacy(session: Session, *, root: str) -> Iterator[None]:
     policy = replace(
         active.policy, workspaces=tuple(dict.fromkeys((*active.policy.workspaces, root)))
     )
-    with bind_session_privacy(session, policy, call_site="branch"):
+    async with bind_session_privacy_async(session, policy, call_site="branch"):
         yield
 
 
@@ -113,6 +145,9 @@ def safe_privacy_event(event: dict[str, Any]) -> dict[str, Any] | None:
         "restored_count",
         "previous_generation",
         "generation",
+        "cache_hits",
+        "cache_misses",
+        "cache_invalidations",
     ):
         value = event.get(name)
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:

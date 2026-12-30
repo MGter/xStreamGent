@@ -49,8 +49,8 @@ def test_r01_same_scope_same_value_independent_of_scan_order() -> None:
         scope=scope_b,
     )
 
-    ws_a = re.findall(r"\{\{WS_[a-z2-7]{12}\}\}", res_a.text)
-    ws_b = re.findall(r"\{\{WS_[a-z2-7]{12}\}\}", res_b.text)
+    ws_a = re.findall(r"\{\{WORKSPACE_[a-z2-7]{12}\}\}", res_a.text)
+    ws_b = re.findall(r"\{\{WORKSPACE_[a-z2-7]{12}\}\}", res_b.text)
     assert len(ws_a) == 2 and len(ws_b) == 2
     assert ws_a[0] == ws_b[1]
     assert ws_a[1] == ws_b[0]
@@ -134,7 +134,7 @@ def test_r05_exact_case_preservation_for_paths_emails_and_terms() -> None:
         "OrchidSecret orchidsecret"
     )
     res = redact(text, policy_snapshot=policy, scope=scope)
-    aliases = re.findall(r"\{\{[A-Z]+_[a-z2-7]{12}\}\}", res.text)
+    aliases = re.findall(r"\{\{[A-Z0-9]+(?:_[A-Z0-9]+)*_[a-z2-7]{12}\}\}", res.text)
     restored = [resolve_exact(a, scope=scope) for a in aliases]
     assert "/work/CaseA" in restored
     assert "/work/casea" in restored
@@ -191,7 +191,7 @@ def test_r07_ssh_ipv4_ipv6_cidr_internal_host_and_version_exceptions() -> None:
     assert "127.0.0.1" in res.text
     assert "198.51.100.7" in res.text
     assert "{{EMAIL_" in res.text
-    assert "{{SSH_" in res.text
+    assert "{{USER_" in res.text and "@{{IPV4_" in res.text and ":2222" in res.text
 
 
 def test_r08_windows_unc_remote_paths_unicode_and_crlf() -> None:
@@ -284,7 +284,7 @@ def test_r12_r13_r14_r15_project_auto_group_shared_code_and_boundary_safety() ->
     assert "OrchidDemo" not in line.text
     # R15: 通用短词 app 不应误伤 application，且路径内优先匹配 WS 而非把路径截断
     assert "application" in line.text
-    ws_aliases = re.findall(r"\{\{WS_[a-z2-7]{12}\}\}", line.text)
+    ws_aliases = re.findall(r"\{\{WORKSPACE_[a-z2-7]{12}\}\}", line.text)
     assert len(ws_aliases) == 2 and ws_aliases[0] != ws_aliases[1]
     assert "{{Project_" in line.text
 
@@ -311,4 +311,4 @@ def test_47_a_audit_session_workspace_plus_keyword_no_longer_collapses_whole_lin
     assert "OrchidDemo" not in out
     assert "demo.user" not in out
     assert "127.0.0.1" in out
-    assert "{{WS_" in out and "{{EMAIL_" in out
+    assert "{{WORKSPACE_" in out and "{{EMAIL_" in out

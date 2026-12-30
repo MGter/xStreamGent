@@ -30,7 +30,7 @@ def test_live_filename_term_can_still_be_restored(tmp_path: Path) -> None:
     view = transform_outbound_request(
         [{"role": "user", "content": "SyntheticPlugin.core.cpp"}], None, policy=policy, scope=scope
     )
-    term = next(a for a in view.issued_aliases if a.startswith("{{TERM_"))
+    term = next(a for a in view.issued_aliases if a.startswith("{{CUSTOM_TERM_"))
     assert not any(a.startswith("{{HOST_") for a in view.issued_aliases)
     prep = PrivacyExecution.prepare(
         ToolCall("c", "read_file", json.dumps({"path": term + ".core.cpp"})),

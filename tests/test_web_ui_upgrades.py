@@ -1062,7 +1062,7 @@ assert.equal(avatars.hasPersonaHeading("", "## 基础资料"), false);
 {
   const modalHost = { children: [], append(...nodes) { this.children.push(...nodes); } };
   const inModalAnchor = globalThis.document.createElement("button");
-  inModalAnchor.closest = (sel) => (sel === "dialog[open]" ? modalHost : null);
+  inModalAnchor.closest = (sel) => (sel.includes("dialog[open]") ? modalHost : null);
   util.openMenu(inModalAnchor, [{ label: "gpt-5", onclick() {} }]);
   assert.equal(modalHost.children.length, 1);
   assert.equal(globalThis.document.body.children.length, 0);

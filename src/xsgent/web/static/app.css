@@ -6934,3 +6934,30 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
 @media (max-width: 640px), (pointer: coarse) {
   .welcome-starters button, .welcome-overview-disclosure > summary { min-height: var(--touch-target); }
 }
+
+.experimental-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  margin-inline-start: 6px;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--yellow) 45%, var(--line-soft));
+  background: color-mix(in srgb, var(--yellow) 10%, transparent);
+  color: var(--yellow);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.experimental-badge svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}

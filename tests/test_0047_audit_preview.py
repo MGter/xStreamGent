@@ -69,7 +69,7 @@ def test_r16_r20_audit_redact_test_returns_structured_preview_and_no_l1_leak(
     # Project 与工作区均脱敏
     assert "OrchidDemo" not in body["redacted_text"]
     assert "{{Project_" in body["redacted_text"]
-    assert "{{WS_" in body["redacted_text"]
+    assert "{{WORKSPACE_" in body["redacted_text"]
 
     # L1 凭据绝不泄露原文、首字符、长度或去重数，且两个不同 sk- 合并为同一类别卡计数=2
     raw_dump = resp.text

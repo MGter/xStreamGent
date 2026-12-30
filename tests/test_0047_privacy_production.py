@@ -97,7 +97,7 @@ async def test_privacy_real_app_turn_and_switch_off(
             assert "OrchidDemoSynthetic" not in wire
             assert "SyntheticCodenameZeta" not in wire
             if len(calls) == 1:
-                match = re.search(r"\{\{WS_[a-z2-7]{12}\}\}", wire)
+                match = re.search(r"\{\{WORKSPACE_[a-z2-7]{12}\}\}", wire)
                 assert match is not None
                 alias = match.group()
                 aliases.append(alias)

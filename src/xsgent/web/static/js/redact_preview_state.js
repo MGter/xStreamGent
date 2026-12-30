@@ -12,8 +12,8 @@ import {
   CATEGORY_LABELS, canonicalRedactionCategory, projectRedactionCounts,
 } from "./redaction_categories.js";
 
-const ALIAS_PATTERN = /^(?:\{\{(?:Project|[A-Z]+)_[a-z2-7]{12}\}\}|Project_[a-z2-7]{12})$/;
-const IRREVERSIBLE_PATTERN = /^<REDACTED:(?:private_key|jwt|api_key_sk|github_token|slack_token|google_api_key|aws_key|secret|url|url_secret|custom|overlap)>$/;
+const ALIAS_PATTERN = /^(?:\{\{(?:Project|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*)_[a-z2-7]{12}\}\}|Project_[a-z2-7]{12})$/;
+const IRREVERSIBLE_PATTERN = /^<REDACTED:(?:private_key|jwt|api_key_sk|github_token|slack_token|google_api_key|aws_key|bearer_token|cookie|url_password|webhook_url|gitlab_token|hf_token|npm_token|pypi_token|tailscale_key|stripe_key|secret|url|url_secret|phone|address|id_card|passport|custom|overlap)>$/;
 
 function canonicalCardId(raw) {
   if (typeof raw !== "string") return null;

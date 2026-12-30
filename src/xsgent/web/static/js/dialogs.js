@@ -1741,13 +1741,20 @@ export async function settingsDialog(options = null) {
       canRestart ? button("重启服务", () => restartServer(), "danger") : null,
       button("快捷键与命令帮助", () => openAfterSettings(helpDialog))],
     ...(normalizePrivacyProxy(data.privacyProxy) ? {
-      隐私与脱敏: () => [
-        h("div.settings-section-title", {}, "模型请求隐私代理"),
-        flag(data.privacyProxy, "enabled", "启用模型请求脱敏（默认关闭）"),
-        flag(data.privacyProxy, "mask_project_titles", "自动脱敏 Project 名称（启用代理后生效，默认开启）"),
-        h("p.dim", {}, "开启后，受支持的模型请求文本在本地脱敏。工具参数仅按受控字段还原，再执行现有权限与沙箱检查。密钥类信息不还原。"),
-        h("p.warning", {}, "脱敏不是匿名化保证。未支持的内容或无法安全还原的命令可能被拦截；审计导出规则与此开关独立。"),
-      ],
+      隐私与脱敏: () => {
+        const expBadge = h("span.experimental-badge", {
+          title: "实验性功能：开启后可能影响软件性能与 LLM 理解",
+        }, icon("flask"), "实验性");
+        return [
+          h("div.settings-section-title", {}, h("span", {}, "模型请求隐私代理"), expBadge),
+          flag(data.privacyProxy, "enabled", "启用模型请求脱敏（实验性，默认关闭）"),
+          flag(data.privacyProxy, "mask_project_titles", "自动脱敏 Project 名称（可单独开启）"),
+          flag(data.privacyProxy, "mask_private_ipv4", "脱敏内网 IPv4（RFC1918）"),
+          flag(data.privacyProxy, "mask_private_ipv6", "脱敏内网 IPv6（ULA）"),
+          h("p.dim", {}, "开启后，受支持的模型请求文本在本地脱敏。工具参数仅按受控字段还原，再执行现有权限与沙箱检查。密钥类信息不还原。"),
+          h("p.warning", {}, "实验性功能：开启后可能会影响软件性能（本地脱敏计算耗时）以及 LLM 对上下文的理解；脱敏不是匿名化保证，未支持的内容或无法安全还原的命令可能被拦截；审计导出规则与此开关独立。"),
+        ];
+      },
     } : {}),
     身份: () => {
       const current = getAvatars();

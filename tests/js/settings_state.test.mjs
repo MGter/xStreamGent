@@ -449,15 +449,15 @@ test("profile edits preserve invalid drafts and deterministically derive legal l
 test("0047 privacy toggles participate in dirty detection and CAS, omit untouched or unsupported settings", () => {
   const draft = makeSampleDraft();
   draft.privacyProxy = { enabled: false, mask_project_titles: true, providers: ["configured-only"], keep_safe_stats: false };
-  const opts = { privacyProxyInitialSerialized: '{"enabled":false,"mask_project_titles":true}' };
+  const opts = { privacyProxyInitialSerialized: '{"enabled":false,"mask_private_ipv4":true,"mask_private_ipv6":true,"mask_project_titles":true}' };
   const initial = buildSettingsSubmission(draft, opts);
   assert.equal(Object.hasOwn(initial.payload, "privacyProxy"), false);
-  assert.deepEqual(initial.comparable.privacyProxy, { enabled: false, mask_project_titles: true });
+  assert.deepEqual(initial.comparable.privacyProxy, { enabled: false, mask_project_titles: true, mask_private_ipv4: true, mask_private_ipv6: true });
   draft.privacyProxy.enabled = true;
   draft.privacyProxy.mask_project_titles = false;
   const next = buildSettingsSubmission(draft, opts);
   assert.equal(isSettingsDirty(initial.comparable, next.comparable), true);
-  assert.deepEqual(next.payload.privacyProxy, { enabled: true, mask_project_titles: false });
+  assert.deepEqual(next.payload.privacyProxy, { enabled: true, mask_project_titles: false, mask_private_ipv4: true, mask_private_ipv6: true });
   const clean = advanceBaselineToSubmitted(next.comparable);
   assert.equal(reconcileAfterUnknownOutcome(clean, next.comparable), "confirmed");
   assert.equal(reconcileAfterUnknownOutcome(clean, initial.comparable), "diverged");

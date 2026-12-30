@@ -1156,7 +1156,7 @@ export class ChatPane {
         await this.addFiles(files);
       },
     });
-    this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息" });
+    this.prompt = h("textarea.prompt", { rows: 1, readOnly: true, placeholder: "正在打开会话…", "data-hint": "panel.chat", ariaLabel: "输入消息" });
     this.speech = new SpeechController({
       api,
       getSession: () => this.session,
@@ -1825,9 +1825,11 @@ export class ChatPane {
   }
 
   showSnapshot(snapshot, { previous = this.session, skipStash = false, listDirty = false } = {}) {
-    // A reconnect/resync of the same session must not overwrite a live draft
-    // with its older debounced copy while audio is still being captured.
-    if (this.speech?.run && this.meta && this.session === snapshot.meta?.id) this.#flushDraft();
+    // A reconnect/resync must preserve the live text and attachment draft,
+    // including edits made inside the debounce window. Initial open has no
+    // confirmed session and must not overwrite the saved draft.
+    const preserveDraft = Boolean(this.meta && this.session === snapshot.meta?.id);
+    if (preserveDraft) this.#flushDraft();
     if (this.session && snapshot.meta?.id !== this.session) {
       this._closePermissionPopover?.();
       this._closeEffortPopover?.();
@@ -1845,7 +1847,7 @@ export class ChatPane {
     const reduced = reduceSnapshot(this.#stateSnapshot(), snapshot, { previous });
     this.#commitState(reduced.state);
     this.meta = snapshot.meta;
-    this.showTranscript(snapshot.items);
+    this.showTranscript(snapshot.items, { preserveDraft });
     this.showStatus(snapshot.status);
     this.refreshChat();
     this.hooks.changed(this, { snapshot, previous, listDirty });
@@ -2020,7 +2022,7 @@ export class ChatPane {
     }
   }
 
-  showTranscript(items) {
+  showTranscript(items, { preserveDraft = false } = {}) {
     this.#cancelPrefixRender();
     if (this.refTimer) {
       clearTimeout(this.refTimer);
@@ -2046,7 +2048,7 @@ export class ChatPane {
     this.#syncAllProcessDocks(this.transcript);
     this.refreshWelcome(items);
     this.toBottom();
-    this.resetInput(false);
+    this.resetInput(false, preserveDraft);
     this.#scheduleLocateRefs();
     if (this.pendingPrefix.length) this.#schedulePrefixRender();
   }
@@ -2858,19 +2860,22 @@ export class ChatPane {
     this.stage.hidden = !dual;
     this.inject.hidden = !dual;
     this.send.hidden = running && (empty || dual);
-    this.prompt.readOnly = archived;
+    const sessionReady = Boolean(this.session && this.meta?.id === this.session);
+    this.prompt.readOnly = archived || !sessionReady;
     if (archived && this.speech?.run) this.speech.cancel();
-    this.prompt.placeholder = archived
+    this.prompt.placeholder = !sessionReady
+      ? "正在打开会话…"
+      : archived
       ? "会话已归档，请先恢复再运行"
       : running
         ? "继续输入、粘贴文件或截图：Enter 暂存（本轮后自动发送）· Ctrl+Enter 直接插入"
         : "描述任务、直接粘贴文件或截图，或输入 / 使用命令";
     const canResumeQueue = !running && empty && Boolean(this.meta?.queuePaused) && Boolean(this.meta?.queuedItems?.length);
-    this.send.disabled = archived || uploading || (empty && !canResumeQueue);
+    this.send.disabled = !sessionReady || archived || uploading || (empty && !canResumeQueue);
     this.send.title = uploading ? "正在上传附件，请稍候…" : canResumeQueue ? "恢复发送队列中的消息（Enter）" : "发送（Enter）";
     this.send.ariaLabel = uploading ? "正在上传附件" : canResumeQueue ? "恢复发送队列" : "发送";
-    this.stage.disabled = archived || uploading || empty;
-    this.inject.disabled = archived || uploading || empty;
+    this.stage.disabled = !sessionReady || archived || uploading || empty;
+    this.inject.disabled = !sessionReady || archived || uploading || empty;
   }
 
   /** 模型、思考强度菜单：候选与斜杠补全同源，选中即执行对应命令。 */
@@ -3792,15 +3797,17 @@ export class ChatPane {
     this.onEdited();
   }
 
-  resetInput(rebuildHistory = true) {
+  resetInput(rebuildHistory = true, preserveDraft = false) {
     if (rebuildHistory) {
       this.history = [...this.nodes.values()].filter(({ item }) => item.kind === "user").map(({ item }) => item.text);
     }
     this.historyIndex = null;
-    this.attachments = [];
-    this.drawAttachments();
-    this.prompt.value = store("draft:" + this.session) ?? "";
-    this.speech?.draftChanged();
+    if (!preserveDraft) {
+      this.attachments = [];
+      this.drawAttachments();
+      this.prompt.value = store("draft:" + this.session) ?? "";
+      this.speech?.draftChanged();
+    }
     this.resize();
     this.drawSend();
     this.cycled = null;
@@ -3896,6 +3903,7 @@ export class ChatPane {
   }
 
   async submit(mode = "stage") {
+    if (!this.session || this.meta?.id !== this.session) return;
     if (this.meta?.archived) return toast("会话已归档，请先恢复再运行");
     if (this.attachments.some((item) => item.uploading)) {
       return toast("正在上传附件，请稍候", "warning");

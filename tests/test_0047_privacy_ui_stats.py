@@ -25,7 +25,7 @@ def test_r44_r45_privacy_proxy_settings_default_off_and_cas_roundtrip(
         model="synthetic-test",
     )
     assert base.privacy_proxy.enabled is False
-    assert base.privacy_proxy.mask_project_titles is True
+    assert base.privacy_proxy.mask_project_titles is False
 
     # 校验 Web protocol schema 接受 privacyProxy 别名
     web_req = WebSettingsSaveRequest.model_validate(

@@ -11,7 +11,9 @@
 
 from __future__ import annotations
 
+import base64
 import contextvars
+import hashlib
 import hmac
 import json
 import re
@@ -19,11 +21,14 @@ import secrets
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
+from xsgent.privacy_alias import ALIAS_EXACT_RE, MAX_ALIAS_TOKEN_LEN
+from xsgent.privacy_identity import LocalUserPrivacyIdentity
 from xsgent.redact_engine import (
     CustomRegexRule,
     CustomTermRule,
@@ -37,11 +42,12 @@ from xsgent.redact_engine import (
 )
 from xsgent.redaction_categories import SECRET_REDACTION_CATEGORIES, canonical_redaction_category
 
-# 仅匹配可能的别名起始前缀，用于 StreamRehydrator 有限前瞻（最大长度 32 字符）
-_MAX_ALIAS_LEN = 36
-_RE_EXACT_ALIAS = re.compile(
-    r"(?:\{\{(?:(?:WS|PATH|USER|HOST|IP|EMAIL|URL|SSH|TERM|KEY)_[a-z2-7]{12}|Project_[a-z2-7]{12})\}\}|(?<![A-Za-z0-9_])Project_[a-z2-7]{12}(?![A-Za-z0-9_]))"
-)
+# 统一从 L0 privacy_alias 派生缓冲窗口与完整锚定正则
+_MAX_ALIAS_LEN = MAX_ALIAS_TOKEN_LEN
+_RE_EXACT_ALIAS = ALIAS_EXACT_RE
+_SEGMENT_CACHE_SCHEMA_REVISION = "v2.2-seg-1"
+_MAX_SEGMENT_CACHE_ENTRIES = 1024
+_MAX_SEGMENT_CACHE_BYTES = 16 * 1024 * 1024
 _RE_DATA_BINARY_URL = re.compile(
     r"data:[^,\s]*;base64,",
     re.I,
@@ -87,6 +93,14 @@ class PrivacyPolicySnapshot:
     mask_urls: bool = True
     mask_hosts: bool = True
     mask_ips: bool = True
+    mask_private_ipv4: bool | None = None
+    mask_private_ipv6: bool | None = None
+    mask_link_local: bool | None = None
+    mask_cgnat: bool | None = None
+    mask_macs: bool | None = None
+    mask_ssh_identities: bool | None = None
+    mask_labeled_pii: bool = True
+    preserve_url_structure: bool = True
     mask_custom_terms: bool = True
     providers: tuple[str, ...] = ()
     workspaces: tuple[str, ...] = field(default=(), repr=False)
@@ -107,6 +121,7 @@ class PrivacyPolicySnapshot:
         return norm in {p.strip().lower() for p in self.providers if p.strip()}
 
     def to_redaction_policy(self) -> RedactionPolicySnapshot:
+        strict_default = self.profile == "strict"
         return RedactionPolicySnapshot(
             profile=self.profile,
             mask_secrets=True,  # 开启代理时 L1 强制开启
@@ -116,37 +131,138 @@ class PrivacyPolicySnapshot:
             mask_urls=self.mask_urls,
             mask_hosts=self.mask_hosts,
             mask_ips=self.mask_ips,
+            mask_private_ipv4=self.mask_private_ipv4,
+            mask_private_ipv6=self.mask_private_ipv6,
+            mask_link_local=self.mask_link_local,
+            mask_cgnat=self.mask_cgnat,
+            mask_macs=strict_default if self.mask_macs is None else self.mask_macs,
+            mask_ssh_identities=(
+                strict_default if self.mask_ssh_identities is None else self.mask_ssh_identities
+            ),
+            mask_labeled_pii=self.mask_labeled_pii,
+            preserve_url_structure=self.preserve_url_structure,
             mask_custom_terms=self.mask_custom_terms,
             workspaces=self.workspaces if self.mask_workspaces else (),
             project_titles=self.project_titles,
             custom_terms=self.custom_terms,
             custom_regexes=self.custom_regexes,
             home_dir=self.home_dir,
+            revision=self.config_revision,
         )
 
 
+@dataclass(frozen=True)
+class _CachedSegment:
+    """Layer A 脱敏段缓存条目（仅存脱敏后结果、计数与必要别名元数据，绝不绑定接收方授权）。"""
+
+    value: Any
+    counts: tuple[tuple[str, int], ...]
+    issued_aliases: frozenset[str]
+    alias_entries: tuple[tuple[str, str, str], ...]  # (category, raw_value, canonical_value)
+
+
+class _SegmentCache:
+    """有界 LRU Layer A 脱敏段缓存（线程安全，可跨同身份接收方复用）。"""
+
+    def __init__(
+        self,
+        max_entries: int = _MAX_SEGMENT_CACHE_ENTRIES,
+        max_bytes: int = _MAX_SEGMENT_CACHE_BYTES,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max(16, int(max_entries))
+        self._entries: OrderedDict[bytes, tuple[_CachedSegment, int]] = OrderedDict()
+        self._max_bytes = max(1024, max_bytes)
+        self._bytes = 0
+        self._last_env_fp: bytes | None = None
+
+    def check_env_fingerprint(self, env_fp: bytes) -> int:
+        """返回因策略/known-secrets 变化产生的失效计数（0 或 1）。"""
+        with self._lock:
+            if self._last_env_fp is not None and self._last_env_fp != env_fp:
+                self._entries.clear()
+                self._bytes = 0
+                self._last_env_fp = env_fp
+                return 1
+            self._last_env_fp = env_fp
+            return 0
+
+    def get(self, key: bytes) -> _CachedSegment | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+            return entry[0] if entry is not None else None
+
+    def put(self, key: bytes, entry: _CachedSegment) -> None:
+        # Conservative size budget includes sanitized JSON and reverse mapping
+        # metadata; oversized entries are never retained.
+        size = (
+            len(
+                json.dumps(
+                    [entry.value, entry.counts, sorted(entry.issued_aliases), entry.alias_entries],
+                    ensure_ascii=True,
+                ).encode("utf-8")
+            )
+            * 3
+            + 512
+        )
+        if size > self._max_bytes:
+            return
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._bytes -= old[1]
+            self._entries[key] = (entry, size)
+            self._bytes += size
+            while len(self._entries) > self._max_entries or self._bytes > self._max_bytes:
+                _, (_, removed_bytes) = self._entries.popitem(last=False)
+                self._bytes -= removed_bytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+            self._last_env_fp = None
+
+
 class PrivacyScope:
-    """仅内存会话级隐私短码作用域，支持 generation 轮换与精确查找。"""
+    """三层分离的隐私代理作用域：MachineAliasIdentity / LocalSessionMapping / ReceiverGrant。"""
 
     def __init__(
         self,
         *,
         scope_id: str | None = None,
         key: bytes | None = None,
+        identity: LocalUserPrivacyIdentity | None = None,
+        segment_cache: _SegmentCache | None = None,
     ) -> None:
         self.scope_id: str = scope_id or f"proxy-{uuid.uuid4().hex[:12]}"
         self._lock = threading.RLock()
-        self._generation: int = 1
-        self._root_key = key if key is not None else secrets.token_bytes(32)
+        self._identity: LocalUserPrivacyIdentity | None = identity
+        self._generation: int = identity.key_generation if identity is not None else 1
+        self._root_key = (
+            bytes(identity.key)
+            if identity is not None
+            else (key if key is not None else secrets.token_bytes(32))
+        )
         self._partitions: dict[bytes, PrivacyScope] = {}
         self._accepted_aliases: set[str] = set()
         self.chat_reasoning: dict[str, str] = {}
         self.protocol_states: dict[str, dict[str, Any]] = {}
+        self._segment_cache: _SegmentCache = (
+            segment_cache if segment_cache is not None else _SegmentCache()
+        )
         self._engine_scope = RedactionScope(
-            key=self._root_key,
+            key=None if identity is not None else self._root_key,
+            identity=identity,
             purpose="proxy",
             scope_id=f"{self.scope_id}:g{self._generation}",
         )
+
+    @property
+    def identity(self) -> LocalUserPrivacyIdentity | None:
+        return self._identity
 
     @property
     def generation(self) -> int:
@@ -167,40 +283,62 @@ class PrivacyScope:
         *,
         session_id: str = "",
     ) -> PrivacyScope:
-        """Receiver scopes; keys and endpoint/account never enter metadata."""
+        """ReceiverGrant 分区：隔离授权与协议状态；有持久身份时共享别名派生与 Layer A 缓存。"""
         payload = json.dumps(
             [session_id, provider_id, endpoint, credential, protocol], ensure_ascii=False
         )
         with self._lock:
-            identity = hmac.digest(self._root_key, payload.encode(), "sha256")
-            child = self._partitions.get(identity)
+            recv_id = hmac.digest(self._root_key, payload.encode(), "sha256")
+            child = self._partitions.get(recv_id)
             if child is None:
                 # Limit retained receiver endpoints rather than ever recycling a live scope.
                 if len(self._partitions) >= 64:
                     raise PrivacyProxyError(
                         "Privacy receiver scope limit exceeded", code="PRIVACY_LIMIT"
                     )
-                child = PrivacyScope(
-                    key=hmac.digest(self._root_key, b"receiver:" + identity, "sha256"),
-                    scope_id=f"{self.scope_id}:receiver:{identity.hex()[:24]}",
-                )
-                self._partitions[identity] = child
+                if self._identity is not None:
+                    # 0047-RC v2.2：同 OS 用户切换模型产出一致别名，授权状态严格隔离
+                    child = PrivacyScope(
+                        identity=self._identity,
+                        scope_id=f"{self.scope_id}:receiver:{recv_id.hex()[:24]}",
+                        segment_cache=self._segment_cache,
+                    )
+                else:
+                    # 兼容无持久身份的临时会话作用域
+                    child = PrivacyScope(
+                        key=hmac.digest(self._root_key, b"receiver:" + recv_id, "sha256"),
+                        scope_id=f"{self.scope_id}:receiver:{recv_id.hex()[:24]}",
+                    )
+                self._partitions[recv_id] = child
             return child
 
-    def reset(self, *, reason: str = "manual") -> dict[str, Any]:
-        """轮换内存随机密钥并递增 generation，使旧别名立即失效。"""
+    def reset(
+        self,
+        *,
+        reason: str = "manual",
+        new_identity: LocalUserPrivacyIdentity | None = None,
+    ) -> dict[str, Any]:
+        """递增授权 generation 并清空缓存；持久身份仅在显式传入新身份时轮换。"""
         with self._lock:
             old_gen = self._generation
             self._generation += 1
             for child in self._partitions.values():
-                child.reset(reason=reason)
+                child.reset(reason=reason, new_identity=new_identity)
             self._partitions.clear()
             self._accepted_aliases.clear()
             self.chat_reasoning.clear()
             self.protocol_states.clear()
-            self._root_key = secrets.token_bytes(32)
+            self._segment_cache.clear()
+            if new_identity is not None:
+                self._identity = new_identity
+                self._root_key = bytes(new_identity.key)
+                self._generation = max(self._generation, new_identity.key_generation)
+            elif self._identity is None:
+                self._root_key = secrets.token_bytes(32)
+            # Clearing authorization is not rotation of a persistent OS key.
             self._engine_scope = RedactionScope(
-                key=self._root_key,
+                key=None if self._identity is not None else self._root_key,
+                identity=self._identity,
                 purpose="proxy",
                 scope_id=f"{self.scope_id}:g{self._generation}",
             )
@@ -700,6 +838,17 @@ def _redact_response_format(
     raise PrivacyProxyError("Unsupported response format", code="PRIVACY_UNSUPPORTED")
 
 
+def _identity_secret_values(scope: PrivacyScope) -> tuple[str, ...]:
+    if scope.identity is None:
+        return ()
+    key = scope.identity.key
+    b64 = base64.b64encode(key).decode("ascii")
+    urlsafe = base64.urlsafe_b64encode(key).decode("ascii")
+    return tuple(
+        sorted({b64, b64.rstrip("="), urlsafe, urlsafe.rstrip("="), key.hex(), key.hex().upper()})
+    )
+
+
 def transform_outbound_request(
     messages: Sequence[Mapping[str, Any]],
     tools: Sequence[Mapping[str, Any]] | None,
@@ -728,8 +877,13 @@ def transform_outbound_request(
     started = time.monotonic()
     red_policy = replace(
         policy.to_redaction_policy(),
-        secret_values=_collect_credential_values(
-            list(messages), [list(tools or ()), response_format]
+        secret_values=tuple(
+            sorted(
+                set(
+                    _collect_credential_values(list(messages), [list(tools or ()), response_format])
+                )
+                | set(_identity_secret_values(scope))
+            )
         ),
     )
     engine_scope = scope.engine_scope
@@ -765,27 +919,180 @@ def transform_outbound_request(
             return {k: filter_history(v) for k, v in value.items()}
         return value
 
+    # Layer A 缓存环境指纹：覆盖完整策略、known_secrets、key_generation、principal、schema_revision
+    # 绝不绑定 receiver/provider/model/protocol，以便切换模型时复用安全脱敏段
+    policy_fingerprint_payload = json.dumps(
+        {
+            "profile": red_policy.profile,
+            "mask_secrets": red_policy.mask_secrets,
+            "mask_project_titles": red_policy.mask_project_titles,
+            "mask_paths": red_policy.mask_paths,
+            "mask_hosts": red_policy.mask_hosts,
+            "mask_ips": red_policy.mask_ips,
+            "mask_private_ipv4": red_policy.mask_private_ipv4,
+            "mask_private_ipv6": red_policy.mask_private_ipv6,
+            "mask_link_local": red_policy.mask_link_local,
+            "mask_cgnat": red_policy.mask_cgnat,
+            "mask_macs": red_policy.mask_macs,
+            "mask_ssh_identities": red_policy.mask_ssh_identities,
+            "mask_labeled_pii": red_policy.mask_labeled_pii,
+            "preserve_url_structure": red_policy.preserve_url_structure,
+            "mask_users": red_policy.mask_users,
+            "mask_emails": red_policy.mask_emails,
+            "mask_urls": red_policy.mask_urls,
+            "mask_custom_terms": red_policy.mask_custom_terms,
+            "expand_custom_fqdn": red_policy.expand_custom_fqdn,
+            "workspaces": red_policy.workspaces,
+            "project_titles": red_policy.project_titles,
+            "home_dir": red_policy.home_dir,
+            "custom_terms": [
+                (r.term, r.case_sensitive, r.word_boundary, r.enabled)
+                for r in red_policy.custom_terms
+            ],
+            "custom_regexes": [
+                (r.pattern.pattern, r.pattern.flags, r.kind, r.reversible)
+                for r in red_policy.custom_regexes
+            ],
+            "public_doc_hosts": sorted(red_policy.public_doc_hosts),
+            "max_text_bytes": red_policy.max_text_bytes,
+            "max_scan_ms": red_policy.max_scan_ms,
+            "revision": red_policy.revision,
+            "schema_revision": _SEGMENT_CACHE_SCHEMA_REVISION,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    ).encode("utf-8")
+    policy_digest = hashlib.sha256(policy_fingerprint_payload).digest()
+    secrets_payload = json.dumps(red_policy.secret_values, ensure_ascii=False).encode("utf-8")
+    secrets_fp = hmac.digest(scope._root_key, b"known-secrets:" + secrets_payload, "sha256")
+    principal_tag = (
+        scope._identity.principal_hash.encode("ascii")
+        if scope._identity is not None
+        else scope.scope_id.encode("utf-8")
+    )
+    env_fp = hmac.digest(
+        scope._root_key,
+        policy_digest + secrets_fp + str(gen).encode("ascii") + b":" + principal_tag,
+        "sha256",
+    )
+    cache_hits = 0
+    cache_misses = 0
+    cache_invalidations = scope._segment_cache.check_env_fingerprint(env_fp)
+
+    def _hydrate_cached_aliases(entry: _CachedSegment) -> None:
+        for cat, raw_val, canon_val in entry.alias_entries:
+            engine_scope.alias_for(
+                cat,
+                raw_val,
+                canonical_value=canon_val,
+                free_text=True,
+                reversible=True,
+            )
+
+    def _capture_alias_entries(aliases: AbstractSet[str]) -> tuple[tuple[str, str, str], ...]:
+        captured: list[tuple[str, str, str]] = []
+        with engine_scope._lock:
+            for al in sorted(aliases):
+                rev = engine_scope._reverse.get(al)
+                if rev is not None:
+                    cat, raw_val = rev
+                    canon = engine_scope._reverse_canonical.get(al, raw_val)
+                    captured.append((cat, raw_val, canon))
+        return tuple(captured)
+
+    def _segment_key(kind: str, obj: Any) -> bytes | None:
+        try:
+            raw_bytes = json.dumps(
+                obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+        except (TypeError, ValueError):
+            return None
+        content_digest = hashlib.sha256(raw_bytes).digest()
+        return hmac.digest(
+            scope._root_key, kind.encode("ascii") + b":" + env_fp + content_digest, "sha256"
+        )
+
     red_messages = []
     for message in messages:
-        if message.get("role") == "assistant":
-            # Only model-authored data channels are eligible; never IDs or signatures.
-            message = {
+        is_assistant = message.get("role") == "assistant"
+        if is_assistant:
+            # Assistant 历史受当前接收方 confirmed_aliases 约束，不走跨接收方 Layer A 缓存
+            filtered_msg = {
                 k: filter_history(v) if k in {"content", "tool_calls", "reasoning_content"} else v
                 for k, v in message.items()
             }
-        red_messages.append(
-            _redact_message(
-                message, policy=red_policy, scope=engine_scope, counts=counts, issued=issued
+            red_messages.append(
+                _redact_message(
+                    filtered_msg,
+                    policy=red_policy,
+                    scope=engine_scope,
+                    counts=counts,
+                    issued=issued,
+                )
             )
-        )
+            cache_misses += 1
+            continue
+        seg_key = _segment_key("msg", message)
+        cached = scope._segment_cache.get(seg_key) if seg_key is not None else None
+        if cached is not None:
+            cache_hits += 1
+            _hydrate_cached_aliases(cached)
+            _merge_counts(counts, dict(cached.counts))
+            issued.update(cached.issued_aliases)
+            red_messages.append(json.loads(json.dumps(cached.value, ensure_ascii=False)))
+        else:
+            cache_misses += 1
+            seg_counts: dict[str, int] = {}
+            seg_issued: set[str] = set()
+            red_msg = _redact_message(
+                message, policy=red_policy, scope=engine_scope, counts=seg_counts, issued=seg_issued
+            )
+            _merge_counts(counts, seg_counts)
+            issued.update(seg_issued)
+            if seg_key is not None:
+                scope._segment_cache.put(
+                    seg_key,
+                    _CachedSegment(
+                        value=json.loads(json.dumps(red_msg, ensure_ascii=False)),
+                        counts=tuple(sorted(seg_counts.items())),
+                        issued_aliases=frozenset(seg_issued),
+                        alias_entries=_capture_alias_entries(seg_issued),
+                    ),
+                )
+            red_messages.append(red_msg)
+
     red_tools: list[dict[str, Any]] | None = None
     if tools is not None:
-        red_tools = [
-            _redact_tool_schema(
-                t, policy=red_policy, scope=engine_scope, counts=counts, issued=issued
-            )
-            for t in tools
-        ]
+        red_tools = []
+        for t in tools:
+            seg_key = _segment_key("tool", t)
+            cached = scope._segment_cache.get(seg_key) if seg_key is not None else None
+            if cached is not None:
+                cache_hits += 1
+                _hydrate_cached_aliases(cached)
+                _merge_counts(counts, dict(cached.counts))
+                issued.update(cached.issued_aliases)
+                red_tools.append(json.loads(json.dumps(cached.value, ensure_ascii=False)))
+            else:
+                cache_misses += 1
+                seg_counts = {}
+                seg_issued = set()
+                red_tool = _redact_tool_schema(
+                    t, policy=red_policy, scope=engine_scope, counts=seg_counts, issued=seg_issued
+                )
+                _merge_counts(counts, seg_counts)
+                issued.update(seg_issued)
+                if seg_key is not None:
+                    scope._segment_cache.put(
+                        seg_key,
+                        _CachedSegment(
+                            value=json.loads(json.dumps(red_tool, ensure_ascii=False)),
+                            counts=tuple(sorted(seg_counts.items())),
+                            issued_aliases=frozenset(seg_issued),
+                            alias_entries=_capture_alias_entries(seg_issued),
+                        ),
+                    )
+                red_tools.append(red_tool)
 
     red_format = _redact_response_format(
         response_format, policy=red_policy, scope=engine_scope, counts=counts, issued=issued
@@ -814,6 +1121,9 @@ def transform_outbound_request(
         "total_hits": total_hits,
         "secret_hits": secret_hits,
         "project_hits": project_hits,
+        "cache_hits": cache_hits,
+        "cache_misses": cache_misses,
+        "cache_invalidations": cache_invalidations,
         "processing_ms": round((time.monotonic() - started) * 1000, 3),
         "outcome": "checked",
         "timestamp": now,
@@ -854,33 +1164,49 @@ def guard_protocol_body(
     messages/schemas. The signed thinking replay is the one exception: it cannot be
     modified without corrupting its signature, so reject detected sensitive values.
     """
-    red_policy = policy.to_redaction_policy()
+    master_secrets = _identity_secret_values(scope)
+    red_policy = replace(policy.to_redaction_policy(), secret_values=master_secrets)
 
-    def walk(value: Any) -> None:
-        if isinstance(value, Mapping):
+    def walk(value: Any, *, content: bool = False) -> None:
+        if isinstance(value, str):
+            if any(secret in value for secret in master_secrets):
+                raise PrivacyProxyError(
+                    "Sensitive identity material in wire body", code="PRIVACY_UNSUPPORTED"
+                )
+        elif isinstance(value, Mapping):
+            for field_name in value:
+                walk(field_name)
             kind = value.get("type")
-            if isinstance(kind, str) and kind in {
-                "image",
-                "input_image",
-                "audio",
-                "file",
-                "document",
-            }:
+            if (
+                content
+                and isinstance(kind, str)
+                and kind
+                in {
+                    "image",
+                    "input_image",
+                    "audio",
+                    "file",
+                    "document",
+                }
+            ):
                 raise PrivacyProxyError("Unsupported protocol binary", code="PRIVACY_UNSUPPORTED")
-            if "inlineData" in value or "image_url" in value:
+            if content and ("inlineData" in value or "image_url" in value):
                 raise PrivacyProxyError("Unsupported protocol binary", code="PRIVACY_UNSUPPORTED")
-            if value.get("type") == "thinking":
+            if content and value.get("type") == "thinking":
                 thought = value.get("thinking")
                 _assert_safe_control(thought, policy=red_policy, scope=scope.engine_scope)
-            for child in value.values():
-                walk(child)
+            for key, child in value.items():
+                walk(
+                    child,
+                    content=content or (value is body and key in ("messages", "input", "contents")),
+                )
         elif isinstance(value, list):
             for child in value:
-                walk(child)
+                walk(child, content=content)
 
-    for key in ("messages", "input", "contents"):
-        if key in body:
-            walk(body[key])
+    # All body fields can carry identity material, including provider-specific
+    # extensions outside messages. Binary / thinking validation remains intact.
+    walk(body)
 
 
 class StreamRehydrator:

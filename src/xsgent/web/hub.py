@@ -1738,7 +1738,7 @@ class Hub:
             return
         structured: list[dict[str, Any]] = []
         try:
-            from xsgent.agent.privacy_context import bind_session_privacy
+            from xsgent.agent.privacy_context import bind_session_privacy_async
             from xsgent.app.privacy import privacy_policy_for_session_async
 
             settings = self.settings
@@ -1747,7 +1747,7 @@ class Hub:
                 if view.suggest_gen == gen:
                     view.suggest_task = None
                 return
-            with bind_session_privacy(
+            async with bind_session_privacy_async(
                 view.session, pp, call_site="suggest", event_sink=view.renderer.privacy_event
             ):
                 if suggest.suggest_followups is not suggest._DEFAULT_SUGGEST_FOLLOWUPS:

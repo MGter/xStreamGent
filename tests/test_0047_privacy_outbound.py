@@ -63,10 +63,10 @@ class _RecordingFakeClient:
 
 
 def test_r21_default_off_and_upgrade_never_auto_enables() -> None:
-    """R21: 默认配置下代理关闭，mask_project_titles 默认开启，L1 凭据不可关闭。"""
+    """R21: 默认配置下代理关闭，mask_project_titles 默认关闭，L1 凭据不可关闭。"""
     s = Settings(api_key=SecretStr("sk-synthetic-0000"), model="test-model")
     assert s.privacy_proxy.enabled is False
-    assert s.privacy_proxy.mask_project_titles is True
+    assert s.privacy_proxy.mask_project_titles is False
     assert s.privacy_proxy.mask_secrets is True
 
     # 即使显式尝试在 config 中关闭 mask_secrets 也会被强制修正为 True
@@ -211,7 +211,7 @@ def test_r24_protocol_fields_preserved_and_caller_unmutated() -> None:
     assert set(parsed_args.keys()) == {"path", "offset"}
     assert parsed_args["offset"] == 1
     assert "OrchidDemo" not in parsed_args["path"]
-    assert "{{WS_" in parsed_args["path"]
+    assert "{{WORKSPACE_" in parsed_args["path"]
 
     m1 = view.redacted_messages[1]
     assert m1["tool_call_id"] == "call_123"
@@ -259,7 +259,7 @@ def test_r27_scope_reset_rotates_generation_and_invalidates_old_aliases() -> Non
         policy=policy,
         scope=scope,
     )
-    ws_alias = next(a for a in view.issued_aliases if a.startswith("{{WS_"))
+    ws_alias = next(a for a in view.issued_aliases if a.startswith("{{WORKSPACE_"))
     assert scope.resolve_alias(ws_alias, expected_generation=1) == "/home/demo/OrchidDemo"
 
     ev = scope.reset(reason="user_requested")
@@ -284,7 +284,7 @@ def test_r28_stream_rehydrator_handles_split_chunks_and_leaves_l1_and_unknown_un
         policy=policy,
         scope=scope,
     )
-    ws_alias = next(a for a in view.issued_aliases if a.startswith("{{WS_"))
+    ws_alias = next(a for a in view.issued_aliases if a.startswith("{{WORKSPACE_"))
     proj_alias = next(a for a in view.issued_aliases if "Project_" in a)
 
     rehydrator = StreamRehydrator(scope, expected_generation=view.scope_generation)
@@ -323,7 +323,7 @@ async def test_r25_r28_r29_end_to_end_llm_stream_redacts_wire_rehydrates_display
         policy=policy,
         scope=receiver,
     )
-    ws_alias = next(a for a in probe.issued_aliases if a.startswith("{{WS_"))
+    ws_alias = next(a for a in probe.issued_aliases if a.startswith("{{WORKSPACE_"))
 
     # 模拟上游流式逐片返回别名
     client = _RecordingFakeClient(["Found ", ws_alias[:7], ws_alias[7:], "/src.py"])
@@ -485,7 +485,7 @@ async def test_sdk_wire_masks_structured_credentials_schema_and_remembered_reaso
     ):
         assert secret not in wire
     assert "<REDACTED:secret>" in wire
-    assert "{{WS_" in wire
+    assert "{{WORKSPACE_" in wire
     assert "reasoning_content" in wire
     assert "response_format" in client.calls[0]
 

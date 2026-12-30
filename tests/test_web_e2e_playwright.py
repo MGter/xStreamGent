@@ -154,7 +154,9 @@ def test_web_e2e_streaming_readonly_tool_and_persistence(
             console_errors, page_errors, _ = _login_and_wait_hello(
                 page, server.base_url, server.token
             )
-            _send_chat_message(page, "请读取 sample.txt")
+            box = page.locator("textarea.prompt").first
+            box.fill("请读取 sample.txt")
+            page.get_by_role("button", name="发送", exact=True).click()
             page.get_by_text("E02_FINAL_ANSWER: hello-from-sample").wait_for(timeout=10000)
 
             # 后端 SessionStore 持久化校验：tool_call_id 成对且仅出现一次
@@ -1454,16 +1456,22 @@ def test_web_e2e_privacy_settings_stats_and_audit_preview(
             enabled = box.get_by_role("checkbox", name="启用模型请求脱敏", exact=False)
             project = box.get_by_role("checkbox", name="自动脱敏 Project 名称", exact=False)
             assert not enabled.is_checked()
-            assert project.is_checked()
+            assert not project.is_checked()
+            ipv4 = box.get_by_role("checkbox", name="脱敏内网 IPv4", exact=False)
+            ipv6 = box.get_by_role("checkbox", name="脱敏内网 IPv6", exact=False)
+            assert not ipv4.is_checked() and not ipv6.is_checked()
             enabled.check()
-            project.uncheck()
+            project.check()
+            ipv4.check()
             box.get_by_role("button", name="保存", exact=True).click()
             box.wait_for(state="hidden", timeout=10000)
             box = open_privacy_settings()
             assert box.get_by_role("checkbox", name="启用模型请求脱敏", exact=False).is_checked()
-            assert not box.get_by_role(
+            assert box.get_by_role(
                 "checkbox", name="自动脱敏 Project 名称", exact=False
             ).is_checked()
+            assert box.get_by_role("checkbox", name="脱敏内网 IPv4", exact=False).is_checked()
+            assert not box.get_by_role("checkbox", name="脱敏内网 IPv6", exact=False).is_checked()
             box.get_by_role("button", name="取消", exact=True).click()
             box.wait_for(state="hidden")
 

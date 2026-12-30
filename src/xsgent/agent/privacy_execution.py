@@ -23,25 +23,23 @@ from typing import Any
 from xsgent.agent.sandbox_linux import path_has_junction
 from xsgent.agent.tools import validate_run_command_payload
 from xsgent.llm import ToolCall
+from xsgent.privacy_alias import (
+    ALIAS_EXACT_RE,
+    ALIAS_LIKE_RE,
+    DATA_ALIAS_KINDS,
+    PATH_ALIAS_KINDS,
+    ROOT_PATH_ALIAS_KINDS,
+    parse_alias_kind,
+)
 from xsgent.privacy_proxy import PrivacyPolicySnapshot, PrivacyScope
 
-_TYPES = r"WS|PATH|USER|HOST|IP|EMAIL|URL|SSH|TERM|KEY"
-_RE_ALIAS = re.compile(
-    rf"\{{\{{(?:(?:{_TYPES})_[a-z2-7]{{12}}|Project_[a-z2-7]{{12}})\}}\}}"
-    r"|(?<![\w{])Project_[a-z2-7]{12}(?![\w}])"
-)
+_RE_ALIAS = ALIAS_EXACT_RE
 _RE_L1 = re.compile(r"<REDACTED(?::|>)", re.I)
-# Catch recognizable malformed/truncated/unwrapped placeholders. Do not treat
-# ordinary source-code identifiers such as WS_ROOT as secret references.
-_RE_ALIAS_LIKE = re.compile(
-    r"\{{1,2}(?:" + _TYPES + r"|Project)_|(?<!\w)(?:" + _TYPES + r"|Project)_[a-z2-7]{8,}",
-    re.I,
-)
-_ROOT_PATH_KINDS = frozenset({"WS", "PATH", "USER"})
-_PATH_KINDS = frozenset({"WS", "PATH", "USER", "TERM"})
-_DATA_KINDS = frozenset(
-    {"WS", "PATH", "USER", "HOST", "IP", "EMAIL", "URL", "SSH", "TERM", "PROJECT"}
-)
+_RE_ALIAS_LIKE = ALIAS_LIKE_RE
+_ROOT_PATH_KINDS = ROOT_PATH_ALIAS_KINDS
+_PATH_KINDS = PATH_ALIAS_KINDS
+_DATA_KINDS = DATA_ALIAS_KINDS
+_TERM_ALIAS_KINDS = frozenset({"TERM", "CUSTOM_TERM"})
 _PASSTHROUGH_LOCAL_TOOLS = frozenset({"todo_write"})
 _TERM_FILENAME_NEIGHBOR = re.compile(r"^[\w .()/\\\[\]-]$")
 # Native argv is not shell source. Keep ambiguous command syntax blocked for
@@ -184,7 +182,7 @@ def _parse_arguments(raw: str) -> dict[str, Any]:
 
 
 def _alias_kind(token: str) -> str:
-    return token.removeprefix("{{").split("_", 1)[0].upper()
+    return parse_alias_kind(token) or ""
 
 
 def _validate_path_term_value(value: str) -> None:
@@ -345,7 +343,7 @@ def _restore_string(
                 code="PRIVACY_ALIAS_UNRESOLVED",
             )
         if kinds == _PATH_KINDS:
-            if kind == "TERM":
+            if kind in _TERM_ALIAS_KINDS:
                 _validate_path_term_value(value)
             elif any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
                 raise PrivacyExecutionError(
@@ -535,7 +533,7 @@ def _restore_argv(
         is_mixed_path = bool(matches and not _RE_ALIAS.fullmatch(token))
         if is_mixed_path:
             stripped = _RE_ALIAS.sub("", token)
-            has_term = any(_alias_kind(m.group(0)) == "TERM" for m in matches)
+            has_term = any(_alias_kind(m.group(0)) in _TERM_ALIAS_KINDS for m in matches)
             if has_term and (
                 _TERM_ARGV_META.search(stripped)
                 or (os.name != "nt" and "\\" in stripped)
@@ -573,7 +571,7 @@ def _restore_argv(
         # separate from paths, and don't try to infer arbitrary CLI grammars.
         standalone_path = bool(
             _RE_ALIAS.fullmatch(token)
-            and _alias_kind(token) == "TERM"
+            and _alias_kind(token) in _TERM_ALIAS_KINDS
             and (prog in {"ls", "cat", "wc"} or (prog == "git" and tokens[index - 1] == "-C"))
         )
         path_operand = is_mixed_path or standalone_path
@@ -589,7 +587,7 @@ def _restore_argv(
                 "恢复后的参数可能改变选项或显示语义，已阻止执行。",
                 code="PRIVACY_CMD_UNSUPPORTED",
             )
-        if path_operand and "TERM" in restored_kinds:
+        if path_operand and (restored_kinds & _TERM_ALIAS_KINDS):
             _validate_restored_path_boundary(
                 raw,
                 workspace_root=workspace_root,
@@ -751,7 +749,7 @@ class PrivacyExecution:
                 kinds=_PATH_KINDS if key in _PATH_FIELDS else _DATA_KINDS,
                 escape=escape,
             )
-            if key in _PATH_FIELDS and "TERM" in restored_kinds:
+            if key in _PATH_FIELDS and (restored_kinds & _TERM_ALIAS_KINDS):
                 _validate_restored_path_boundary(
                     val,
                     workspace_root=workspace_root,

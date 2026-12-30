@@ -45,6 +45,7 @@ from xsgent.config import (
     resolve_model,
 )
 from xsgent.errors import ErrorKind, classify_error
+from xsgent.privacy_identity import PrivacyIdentityError, load_or_create_local_user_identity
 from xsgent.privacy_proxy import (
     ACTIVE_PRIVACY_CONTEXT,
     CallPrivacyBinding,
@@ -975,7 +976,7 @@ class LLM:
         if event_sink is not None:
             self._privacy_event_sink = event_sink
 
-    def _resolve_privacy_runtime(
+    async def _resolve_privacy_runtime(
         self,
         options: _RequestOptions,
     ) -> (
@@ -996,7 +997,12 @@ class LLM:
         elif self._privacy_policy_override is not None:
             policy = self._privacy_policy_override
             if self._privacy_scope is None:
-                self._privacy_scope = PrivacyScope()
+                try:
+                    self._privacy_scope = PrivacyScope(
+                        identity=load_or_create_local_user_identity()
+                    )
+                except PrivacyIdentityError as exc:
+                    raise PrivacyProxyError(str(exc), code=exc.code) from None
             scope = self._privacy_scope
             call_site = "main_turn"
             sink = self._privacy_event_sink
@@ -1015,13 +1021,26 @@ class LLM:
                 mask_urls=cfg.mask_urls,
                 mask_hosts=cfg.mask_hosts,
                 mask_ips=cfg.mask_ips,
+                mask_private_ipv4=cfg.mask_private_ipv4,
+                mask_private_ipv6=cfg.mask_private_ipv6,
+                mask_link_local=cfg.mask_link_local,
+                mask_cgnat=cfg.mask_cgnat,
+                mask_macs=cfg.mask_macs,
+                mask_ssh_identities=cfg.mask_ssh_identities,
+                mask_labeled_pii=cfg.mask_labeled_pii,
+                preserve_url_structure=cfg.preserve_url_structure,
                 mask_custom_terms=cfg.mask_custom_terms,
                 providers=tuple(cfg.providers),
                 keep_safe_stats=cfg.keep_safe_stats,
                 rehydrate_display_stream=cfg.rehydrate_display_stream,
             )
-            # Without an explicitly bound session, never reuse a previous implicit scope.
-            scope = PrivacyScope()
+            # Without an explicitly bound session, never reuse a previous implicit scope,
+            # while still deriving deterministic aliases from the local OS user identity.
+            try:
+                identity = await asyncio.to_thread(load_or_create_local_user_identity)
+            except PrivacyIdentityError as exc:
+                raise PrivacyProxyError(str(exc), code=exc.code) from None
+            scope = PrivacyScope(identity=identity)
             call_site = "main_turn"
             sink = self._privacy_event_sink
 
@@ -1830,7 +1849,7 @@ class LLM:
                 )
 
         try:
-            privacy_runtime = self._resolve_privacy_runtime(options)
+            privacy_runtime = await self._resolve_privacy_runtime(options)
         except PrivacyProxyError as exc:
             emit_blocked(exc.code)
             raise LLMError(str(exc), kind=exc.code, retryable=False, recoverable=False) from None

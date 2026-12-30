@@ -26,6 +26,13 @@ SECRET_REDACTION_CATEGORIES = frozenset(
         "url_credential",
         "url_secret_query",
         "secret_kv",
+        "webhook_url",
+        "gitlab_token",
+        "hf_token",
+        "npm_token",
+        "pypi_token",
+        "tailscale_key",
+        "stripe_key",
     }
 )
 
@@ -46,6 +53,7 @@ SAFE_REDACTION_CATEGORIES = SECRET_REDACTION_CATEGORIES | {
     "project",
     "custom_keyword",
     "custom_pattern",
+    "pii",
     "overlap",
 }
 
@@ -64,6 +72,13 @@ LEGACY_CATEGORY_ALIASES = {
     "ssh_fingerprint": "ssh_target",
     "ssh_public_key": "ssh_target",
     "mac": "host",
+    "phone": "pii",
+    "address": "pii",
+    "id_card": "pii",
+    "passport": "pii",
+    "bearer_token": "bearer",
+    "cookie": "cookie_header",
+    "url_password": "url_credential",
 }
 
 MAX_REDACTION_COUNT = 2**31 - 1

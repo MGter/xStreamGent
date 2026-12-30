@@ -397,16 +397,18 @@ export function sourceTestTarget(kind, row, savedProviders, currentProviders) {
   return { draft, origin: url.origin, host: url.hostname.toLowerCase().replace(/^\[|\]$/g, "") };
 }
 
-/** Serialize only the two supported privacy toggles, never unrelated backend options.
+/** Serialize only supported privacy toggles, never unrelated backend options.
  * @param {unknown} raw
- * @returns {{enabled: boolean, mask_project_titles: boolean} | null}
+ * @returns {{enabled: boolean, mask_project_titles: boolean, mask_private_ipv4: boolean, mask_private_ipv6: boolean} | null}
  */
 export function normalizePrivacyProxy(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const config = /** @type {Record<string, unknown>} */ (raw);
   return {
     enabled: config.enabled === true,
-    mask_project_titles: config.mask_project_titles !== false,
+    mask_project_titles: config.mask_project_titles === true,
+    mask_private_ipv4: config.mask_ips !== false && config.mask_private_ipv4 !== false,
+    mask_private_ipv6: config.mask_ips !== false && config.mask_private_ipv6 !== false,
   };
 }
 

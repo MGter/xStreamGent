@@ -696,10 +696,20 @@ class SettingsScreen(ModalScreen[SettingsResult]):
     def _compose_chat(self) -> ComposeResult:
         with Horizontal(classes="switch-row"):
             yield Switch(self.current.privacy_proxy.enabled, id="privacy-proxy")
-            yield Static("模型请求脱敏 · 默认关闭；本地工具按权限还原")
+            yield Static("模型请求脱敏 · 实验性，默认关闭；可能影响性能和 LLM 理解")
         with Horizontal(classes="switch-row"):
             yield Switch(self.current.privacy_proxy.mask_project_titles, id="privacy-project")
             yield Static("Project 标题脱敏 · 仅开启代理后生效")
+        with Horizontal(classes="switch-row"):
+            yield Switch(
+                self.current.privacy_proxy.mask_private_ipv4 is not False, id="privacy-ipv4"
+            )
+            yield Static("脱敏内网 IPv4（RFC1918）")
+        with Horizontal(classes="switch-row"):
+            yield Switch(
+                self.current.privacy_proxy.mask_private_ipv6 is not False, id="privacy-ipv6"
+            )
+            yield Static("脱敏内网 IPv6（ULA）")
         with Horizontal(classes="switch-row"):
             yield Switch(self.current.suggest_next, id="suggest-next")
             yield Static("下一问建议 · 每次回答后额外请求一次模型，生成可能的后续提问")
@@ -906,6 +916,12 @@ class SettingsScreen(ModalScreen[SettingsResult]):
             self.query_one(
                 "#privacy-project", Switch
             ).value = self.base.privacy_proxy.mask_project_titles
+            self.query_one("#privacy-ipv4", Switch).value = (
+                self.base.privacy_proxy.mask_private_ipv4 is not False
+            )
+            self.query_one("#privacy-ipv6", Switch).value = (
+                self.base.privacy_proxy.mask_private_ipv6 is not False
+            )
             self.query_one("#suggest-next", Switch).value = self.base.suggest_next
             with self.query_one("#suggest-count", Select).prevent(Select.Changed):
                 self.query_one("#suggest-count", Select).value = str(
@@ -1017,6 +1033,8 @@ class SettingsScreen(ModalScreen[SettingsResult]):
                     privacy_proxy={
                         "enabled": self.query_one("#privacy-proxy", Switch).value,
                         "mask_project_titles": self.query_one("#privacy-project", Switch).value,
+                        "mask_private_ipv4": self.query_one("#privacy-ipv4", Switch).value,
+                        "mask_private_ipv6": self.query_one("#privacy-ipv6", Switch).value,
                     },
                     suggest_count=self.query_one("#suggest-count", Select).value,
                     animate_status=self.query_one("#animate-status", Switch).value,

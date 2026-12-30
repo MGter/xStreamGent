@@ -5,7 +5,7 @@
 ## 1. 交付物和测试口径
 
 - [strict-sharing-canaries.json](../../../tests/fixtures/privacy/strict-sharing-canaries.json)：可直接作手工样本、数据驱动测试的 48 项合成输入，附 hide/preserve/irreversible、项目词与自定义词配置。所有模拟密码和 token 仅用于形式匹配，均非生产凭据；手机号形态为人工构造数字，**不作为真实联系方式、不声称号码已分配或未分配，不联系、不登录、不探测**。
-- [test_strict_sharing_canaries.py](../../../tests/test_strict_sharing_canaries.py)：使用真实 strict RedactionSession + redact_text；30 个已通过的功能 canary、1 个样本契约测试，18 个严格 xfail（当前明确未修复，XPASS 将要求移除 known_gap）。不得将 xfail 称为已通过或把合成测试替代真实出口复验。
+- [test_strict_sharing_canaries.py](../../../tests/test_strict_sharing_canaries.py)：使用真实 strict RedactionSession + redact_text；30 个已通过的功能 canary、1 个样本契约测试，18 个原始严格 xfail（v0.35.0 已逐项修复并删除 known_gap，48 个 canary + 1 语料契约通过）。不得将 xfail 称为已通过或把合成测试替代真实出口复验。
 - 复用已有 [上一批回归](../../../tests/test_audit_1230_privacy_regressions.py)，不新增脱敏引擎、在线 LLM 子系统或向量库。既有脱敏效果不退化。
 
 证据类型：实际私有审计上观察到的形态，已在当前源码用独立合成数据复现；计量信息和实际值仅留在私有审查。任何实际全文都可能含未知业务秘密，即使 canary 全绿也不能承诺绝对匿名。

@@ -4,6 +4,7 @@
  * 全部 DOM 写入仅使用 textContent，绝不展示任何原文、首字符或 L1 秘密去重数。
  */
 
+import { h, icon } from "./util.js";
 import { CATEGORY_LABELS, canonicalRedactionCategory } from "./redaction_categories.js";
 
 export function renderPrivacyStatsPanel(container, state) {
@@ -15,12 +16,21 @@ export function renderPrivacyStatsPanel(container, state) {
 
   const statusLine = document.createElement("div");
   statusLine.className = "privacy-stats-status";
-  statusLine.textContent = !state.sessionId
+  const statusText = !state.sessionId
     ? "请先打开会话"
     : state.statusKnown
       ? `最近收到的隐私代理状态：${state.enabled ? "已开启" : "关闭"}`
       : "隐私代理：尚未收到该会话的配置状态（默认关闭）";
+  statusLine.appendChild(document.createTextNode(statusText));
+  const expBadge = h("span.experimental-badge", {
+    title: "实验性功能：开启后可能影响软件性能与 LLM 理解",
+  }, icon("flask"), "实验性");
+  statusLine.appendChild(expBadge);
   wrap.appendChild(statusLine);
+  const expNotice = document.createElement("p");
+  expNotice.className = "dim";
+  expNotice.textContent = "提示：在线隐私代理为实验性功能，开启后可能会影响软件性能及 LLM 对上下文的理解。";
+  wrap.appendChild(expNotice);
   if (typeof state.configuredEnabled === "boolean") {
     const configured = document.createElement("p");
     configured.className = "dim";

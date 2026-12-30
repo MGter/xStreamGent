@@ -48,7 +48,7 @@ def _setup_scope_with_workspace(
         policy=policy,
         scope=scope,
     )
-    ws_alias = next(a for a in view.issued_aliases if a.startswith("{{WS_"))
+    ws_alias = next(a for a in view.issued_aliases if a.startswith("{{WORKSPACE_"))
     proj_alias = next(a for a in view.issued_aliases if "Project_" in a)
     return policy, scope, ws_alias, proj_alias
 
@@ -761,8 +761,8 @@ def test_native_argv_accepts_literal_filename_punctuation(
         policy=policy,
         scope=scope,
     )
-    ws = next(a for a in view.issued_aliases if a.startswith("{{WS_"))
-    term = next(a for a in view.issued_aliases if a.startswith("{{TERM_"))
+    ws = next(a for a in view.issued_aliases if a.startswith("{{WORKSPACE_"))
+    term = next(a for a in view.issued_aliases if a.startswith("{{CUSTOM_TERM_"))
     name = "合成SyntheticPlugin (9)[test].txt" if with_term else "capture (9)[test].txt"
     path = tmp_path / name
     path.write_text("fixture", encoding="utf-8")

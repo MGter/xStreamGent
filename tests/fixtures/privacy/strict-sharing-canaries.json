@@ -350,8 +350,7 @@
         "CANARY_RELATIVE_SECRET_09@fixture-tail"
       ],
       "preserve": [],
-      "irreversible": true,
-      "known_gap": "RP-01"
+      "irreversible": true
     },
     {
       "id": "relative-uri-encoded-repeat",
@@ -362,8 +361,7 @@
         "CANARY_REL_TWO"
       ],
       "preserve": [],
-      "irreversible": true,
-      "known_gap": "RP-01"
+      "irreversible": true
     },
     {
       "id": "tcpdump-ip-dot-port",
@@ -379,8 +377,7 @@
         "Flags [P.]",
         "length 120"
       ],
-      "irreversible": false,
-      "known_gap": "RP-02"
+      "irreversible": false
     },
     {
       "id": "ssh-five-dot-target",
@@ -390,8 +387,7 @@
         "10.20.30.40.50"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-02"
+      "irreversible": false
     },
     {
       "id": "mac-hyphen",
@@ -401,8 +397,7 @@
         "02-1A-2B-3C-4D-5E"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-03"
+      "irreversible": false
     },
     {
       "id": "mac-json",
@@ -412,8 +407,7 @@
         "02-2a-3b-4c-5d-6e"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-03"
+      "irreversible": false
     },
     {
       "id": "labeled-phone",
@@ -424,8 +418,7 @@
         "canary-person@fixture.invalid"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-04"
+      "irreversible": false
     },
     {
       "id": "labeled-mobile-en",
@@ -435,8 +428,7 @@
         "19900000001"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-04"
+      "irreversible": false
     },
     {
       "id": "labeled-native-place",
@@ -448,8 +440,7 @@
       "preserve": [
         "2099-01-01"
       ],
-      "irreversible": false,
-      "known_gap": "RP-04"
+      "irreversible": false
     },
     {
       "id": "short-hostname",
@@ -459,8 +450,7 @@
         "fixture-node42"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-05"
+      "irreversible": false
     },
     {
       "id": "ssh-bare-host",
@@ -470,8 +460,7 @@
         "testoperator@fixture-node42"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-05"
+      "irreversible": false
     },
     {
       "id": "embedded-email-path",
@@ -481,8 +470,7 @@
         "audit-fixture@example.invalid"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-06"
+      "irreversible": false
     },
     {
       "id": "chinese-punct-home",
@@ -492,8 +480,7 @@
         "syntheticuser"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-07"
+      "irreversible": false
     },
     {
       "id": "unicode-posix-home",
@@ -505,8 +492,7 @@
       "preserve": [
         "secret.txt"
       ],
-      "irreversible": false,
-      "known_gap": "RP-07"
+      "irreversible": false
     },
     {
       "id": "unicode-windows-home",
@@ -518,8 +504,7 @@
       "preserve": [
         "data.txt"
       ],
-      "irreversible": false,
-      "known_gap": "RP-07"
+      "irreversible": false
     },
     {
       "id": "truncated-home",
@@ -529,8 +514,7 @@
         "CANARYUSER"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-07"
+      "irreversible": false
     },
     {
       "id": "adjacent-url",
@@ -540,8 +524,7 @@
         "fixture.invalid/private/endpoint"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-08"
+      "irreversible": false
     },
     {
       "id": "escaped-newline-url",
@@ -551,8 +534,7 @@
         "fixture.invalid/private/endpoint"
       ],
       "preserve": [],
-      "irreversible": false,
-      "known_gap": "RP-08"
+      "irreversible": false
     }
   ]
 }

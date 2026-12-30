@@ -886,12 +886,12 @@ async def run_agent_turn_unlocked(
             on_schedules_changed=on_schedules_changed,
         ),
     )
-    from xsgent.agent.privacy_context import bind_session_privacy
+    from xsgent.agent.privacy_context import bind_session_privacy_async
 
     privacy_emit = getattr(printer, "privacy_event", None)
     if callable(privacy_emit):
         privacy_emit({"type": "privacy/status", "enabled": privacy_policy.enabled})
-    with bind_session_privacy(
+    async with bind_session_privacy_async(
         session,
         privacy_policy,
         event_sink=cast(Callable[[dict[str, Any]], None] | None, privacy_emit),
@@ -1074,11 +1074,11 @@ async def compact_session_turn(
     try:
         try:
             try:
-                from xsgent.agent.privacy_context import bind_session_privacy
+                from xsgent.agent.privacy_context import bind_session_privacy_async
                 from xsgent.app.privacy import privacy_policy_for_session_async
 
                 privacy_policy = await privacy_policy_for_session_async(settings, session)
-                with bind_session_privacy(
+                async with bind_session_privacy_async(
                     session,
                     privacy_policy,
                     call_site="compaction",

@@ -865,23 +865,23 @@ def test_strict_redact_ssh_target_and_public_ipv4_with_safe_exclusions() -> None
     assert report.by_kind["ssh_target"] == 3
     # 0047: entire nonpublic URLs are one reversible entity, not fragmented IPs.
     assert report.by_kind["url"] == 2
-    assert report.by_kind["public_ip"] == 1
+    assert report.by_kind["public_ip"] == 3
     assert report.by_kind["host"] == 1
     assert "secret_kv" not in report.by_kind  # writer port is not a numeric credential
 
     c1 = redact_text(payload["cmd1"], profile="strict")
     assert "deploy@1.2.3.4:2222" not in c1
-    assert re.search(r"\{\{SSH_[a-z2-7]{12}\}\}", c1)
+    assert re.search(r"\{\{USER_[a-z2-7]{12}\}\}@\{\{IPV4_[a-z2-7]{12}\}\}:2222", c1)
 
     c2 = redact_text(payload["cmd2"], profile="strict")
     assert "ops@8.8.4.4" not in c2
-    assert re.search(r"\{\{SSH_[a-z2-7]{12}\}\}:/tmp/a\.txt", c2)
+    assert re.search(r"\{\{USER_[a-z2-7]{12}\}\}@\{\{IPV4_[a-z2-7]{12}\}\}:/tmp/a\.txt", c2)
 
     c3 = redact_text(payload["cmd3"], profile="strict")
     assert "45.67.89.10" not in c3
     assert "11.22.33.44" not in c3
     assert re.search(r"curl \{\{URL_[a-z2-7]{12}\}\}", c3)
-    assert re.search(r"ping \{\{IP_[a-z2-7]{12}\}\}\.", c3)
+    assert re.search(r"ping \{\{IPV4_[a-z2-7]{12}\}\}\.", c3)
 
     safe_out = redact_text(payload["safe"], profile="strict")
     assert safe_out == payload["safe"]

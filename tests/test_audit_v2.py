@@ -757,7 +757,7 @@ def test_multi_cohort_rsi_and_redaction(tmp_path: Path) -> None:
         payload, profile="strict", workspace="/home/alice/repo", home="/home/alice"
     )
     path = cleaned["repeat_edited_files"][0]["path"]
-    match = re.fullmatch(r"(\{\{WS_[a-z2-7]{12}\}\})/src/a\.py", path)
+    match = re.fullmatch(r"(\{\{WORKSPACE_[a-z2-7]{12}\}\})/src/a\.py", path)
     assert match is not None
     scope = match.group(1)
     assert cleaned["sample_files"] == [f"{scope}/src/b.py"]

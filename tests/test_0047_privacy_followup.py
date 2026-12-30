@@ -96,7 +96,7 @@ async def test_actual_model_wire_masks_extra_directory_and_reports_exact_block_c
             assert extra.name not in wire
             assert str(extra) not in wire
             if calls == 1:
-                assert "{{WS_" in wire
+                assert "{{WORKSPACE_" in wire
                 assert "{{Project_" in wire
                 # Deliberately never-issued alias. The execution path must deny.
                 return FakeStream(
@@ -226,7 +226,7 @@ async def test_e2e_turn_todo_write_list_dir_and_read_file_with_custom_term_paths
             wire = json.dumps(kwargs["messages"], ensure_ascii=False)
             assert "SecretRootDir" not in wire
             assert "SecretPlugin" not in wire
-            terms = list(dict.fromkeys(re.findall(r"\{\{TERM_[a-z2-7]{12}\}\}", wire)))
+            terms = list(dict.fromkeys(re.findall(r"\{\{CUSTOM_TERM_[a-z2-7]{12}\}\}", wire)))
             assert len(terms) >= 2
             root_alias, plug_alias = terms[0], terms[1]
             if step == 1:

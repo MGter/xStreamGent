@@ -2332,7 +2332,7 @@ class Agent:
             async def run_child() -> str:
                 from xsgent.agent.privacy_context import isolate_inherited_privacy
 
-                with isolate_inherited_privacy(prepared.child, root=prepared.child.cwd):
+                async with isolate_inherited_privacy(prepared.child, root=prepared.child.cwd):
                     return await prepared.child_agent.run(prepared.child, prepared.prompt)
 
             child_task = asyncio.create_task(run_child())

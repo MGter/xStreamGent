@@ -458,7 +458,6 @@ class ProviderConfig(BaseModel):
         )
 
 
-
 ORCHESTRATION_MODES: tuple[str, ...] = (
     "direct",
     "planner_executor",
@@ -561,7 +560,6 @@ def parse_model_context_profiles(raw: object) -> dict[str, ModelContextProfile]:
     return profiles
 
 
-
 class PrivacyProxySettings(BaseModel):
     """运行时 LLM 隐私脱敏代理配置（设计 0047：默认关闭，绝不因升级自动开启）。"""
 
@@ -570,17 +568,39 @@ class PrivacyProxySettings(BaseModel):
     enabled: bool = False
     profile: Literal["standard", "strict"] = "strict"
     mask_secrets: bool = True
-    mask_project_titles: bool = True
+    mask_project_titles: bool = False
     mask_workspaces: bool = True
     mask_paths: bool = True
     mask_emails: bool = True
     mask_urls: bool = True
     mask_hosts: bool = True
     mask_ips: bool = True
+    mask_private_ipv4: bool | None = False
+    mask_private_ipv6: bool | None = False
+    mask_link_local: bool | None = None
+    mask_cgnat: bool | None = None
+    mask_macs: bool | None = None
+    mask_ssh_identities: bool | None = None
+    mask_labeled_pii: bool = True
+    preserve_url_structure: bool = True
     mask_custom_terms: bool = True
     providers: list[str] = Field(default_factory=list)
     keep_safe_stats: bool = True
     rehydrate_display_stream: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _preserve_legacy_policy(cls, value: Any) -> Any:
+        # Existing installations explicitly using all-IP masking must not be
+        # weakened silently. New settings can preserve RFC1918 and IPv6 ULA.
+        if isinstance(value, dict) and (
+            value.get("mask_ips") is True or value.get("enabled") is True
+        ):
+            value = dict(value)
+            value.setdefault("mask_private_ipv4", None)
+            value.setdefault("mask_private_ipv6", None)
+            value.setdefault("mask_project_titles", True)
+        return value
 
     @model_validator(mode="after")
     def _enforce_l1_secrets(self) -> PrivacyProxySettings:
@@ -600,6 +620,7 @@ def parse_privacy_proxy(raw: object) -> PrivacyProxySettings:
         return PrivacyProxySettings.model_validate(raw)
     except ValidationError as exc:
         raise ConfigError(f"privacy_proxy 配置非法：{exc}") from exc
+
 
 class Settings(BaseModel):
     """最终交给 LLM 使用的配置；继承 BaseModel 后字段会在创建时自动校验。"""
@@ -1963,8 +1984,15 @@ def load_speech_sources_store() -> dict[str, Any]:
     ):
         raise ConfigError("语音来源配置版本或结构不支持，需人工核对")
     fields = {
-        "id", "name", "company", "protocol", "endpoint", "model", "tier",
-        "api_key_name", "api_key",
+        "id",
+        "name",
+        "company",
+        "protocol",
+        "endpoint",
+        "model",
+        "tier",
+        "api_key_name",
+        "api_key",
     }
     for row in data["sources"]:
         if (
@@ -2222,10 +2250,11 @@ def save_web_search_sources_store(data: Mapping[str, object]) -> None:
         raise ConfigError("不支持的网页搜索配置版本，拒绝覆盖")
     rows = data.get("sources")
     if (
-        not isinstance(rows, list) or len(rows) > MAX_SEARCH_SOURCES
+        not isinstance(rows, list)
+        or len(rows) > MAX_SEARCH_SOURCES
         or any(
-            not isinstance(row, Mapping) or not isinstance(row.get("id"), str)
-            or not row["id"] for row in rows
+            not isinstance(row, Mapping) or not isinstance(row.get("id"), str) or not row["id"]
+            for row in rows
         )
         or type(data.get("enabled")) is not bool
         or not isinstance(data.get("default_source_id"), str)

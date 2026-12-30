@@ -146,6 +146,17 @@ def test_actual_scanner_kinds_survive_live_telemetry_projection() -> None:
         "slack_token": "xoxb-" + "A" * 15,
         "google_api_key": "AIza" + "A" * 35,
         "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl1234",
+        "webhook_url": "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXX",
+        "gitlab_token": "glpat-" + "A" * 24,
+        "hf_token": "hf_" + "A" * 24,
+        "npm_token": "npm_" + "A" * 24,
+        "pypi_token": "pypi-AgEI" + "A" * 24,
+        "tailscale_key": "tskey-auth-" + "A" * 16,
+        "stripe_key": "sk_live_" + "A" * 20,
+        "phone": "phone: +1-555-019-2834",
+        "address": "address: 123 Example Lane, Apt 4B",
+        "id_card": "id_card: 110101199001011234",
+        "passport": "passport: E12345678",
     }
     markers: set[str] = set()
     for engine_kind, sample in fixtures.items():

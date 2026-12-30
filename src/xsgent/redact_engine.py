@@ -26,6 +26,9 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from xsgent.privacy_alias import ALIAS_CODE_LENGTH, ALIAS_EXACT_RE
+from xsgent.privacy_identity import LocalUserPrivacyIdentity, derive_machine_alias_code
+
 RedactProfile = Literal["standard", "strict", "none"]
 
 # ---------- 常量与上限 ----------
@@ -34,11 +37,9 @@ MAX_DEFAULT_TEXT_BYTES = 8 * 1024 * 1024  # 8 MiB
 MAX_DEFAULT_SCOPE_ENTRIES = 100_000
 MAX_DEFAULT_SCOPE_MEMORY_BYTES = 16 * 1024 * 1024  # 16 MiB
 DEFAULT_MAX_SCAN_MS = 2_000.0
-ALIAS_HASH_CHARS = 12  # 60 bits (RFC4648 lowercase Base32: a-z2-7)
+ALIAS_HASH_CHARS = ALIAS_CODE_LENGTH  # 60 bits (RFC4648 lowercase Base32: a-z2-7)
 
-ALIAS_PATTERN = re.compile(
-    r"(?:\{\{(?:(?:WS|PATH|USER|HOST|IP|EMAIL|URL|SSH|TERM|KEY)_[a-z2-7]{12}|Project_[a-z2-7]{12})\}\}|Project_[a-z2-7]{12})"
-)
+ALIAS_PATTERN = ALIAS_EXACT_RE
 
 # 公开文档域名白名单（仅放行 host 本身，绝不放行同 URL 内的私密 path/query/fragment）
 DEFAULT_PUBLIC_DOC_HOSTS: frozenset[str] = frozenset(
@@ -141,15 +142,14 @@ class RedactionError(ValueError):
 
 _SECRET_KEY = (
     r"[\w.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|"
-    r"access[_-]?key|private[_-]?key|credential|cookie|session[_-]?id)[\w.-]*"
+    r"access[_-]?key|private[_-]?key|key_b64|credential|cookie|session[_-]?id)[\w.-]*"
 )
 _RE_KEY_VALUE = re.compile(
-    rf"""(?ix)
-    (?P<key>["']?{_SECRET_KEY}["']?)
-    (?P<sep>\s*[=:]\s*)
-    (?P<quote>["']?)
-    (?P<value>(?!\d+(?:[\s"',;&)}}\]]|$))(?!\*\*\*)(?!<REDACTED:)(?![=\w.]*\()[^\s"',;&)}}\]=][^\s"',;&)}}\]]*)
-    """
+    r"(?ix)"
+    r'(?P<key>["\']?' + _SECRET_KEY + r'["\']?)'
+    r"(?P<sep>\s*[=:]\s*)"
+    r'(?P<quote>["\']?)'
+    "(?P<value>(?!\\d+(?:[\\s\"\\',;&)}\\]]|\\\\[nr]|$))(?!\\*\\*\\*)(?!<REDACTED:)(?![=\\w.]*\\()(?!\\\\[nr])[^\\s\"\\',;&)}\\]=](?:(?!\\\\[nr])[^\\s\"\\',;&)}\\]])*)"
 )
 # Quoted values may contain whitespace, escaped quote characters, or delimiters.
 _RE_QUOTED_SECRET = re.compile(
@@ -181,13 +181,50 @@ _RE_PRIVATE_KEY = re.compile(
 _RE_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 _RE_SK_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
 _RE_GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
+_RE_GITLAB_TOKEN = re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")
+_RE_HF_TOKEN = re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")
+_RE_NPM_TOKEN = re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b")
+_RE_PYPI_TOKEN = re.compile(r"\bpypi-AgEI[A-Za-z0-9_-]{20,}\b")
+_RE_TAILSCALE_KEY = re.compile(r"\btskey-(?:auth|api|client)-[A-Za-z0-9_-]{10,}\b")
+_RE_STRIPE_KEY = re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b")
 _RE_SLACK_TOKEN = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
 _RE_GOOGLE_API_KEY = re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")
+_RE_WEBHOOK_URL = re.compile(
+    r"https?://(?:"
+    r"hooks\.slack\.com/services/[A-Za-z0-9/_-]+"
+    r"|(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9._-]+"
+    r"|oapi\.dingtalk\.com/robot/send\?(?:(?!\\[nr])[^\s\"'<>`()\[\]{}])+"
+    r"|qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?(?:(?!\\[nr])[^\s\"'<>`()\[\]{}])+"
+    r"|open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9-]+"
+    r")",
+    re.I,
+)
+_RE_RELATIVE_URI_QUERY = re.compile(
+    r"(?<![A-Za-z0-9_:])/(?:[A-Za-z0-9._~%-]+/)*[A-Za-z0-9._~%-]*\?(?:(?!\\[nr])[^\s\"'<>`()\[\]{}])+"
+)
+
+# 显式标签上下文 PII（零裸数字/时间戳/版本/SHA/UUID 误伤）
+_RE_LABELED_PHONE = re.compile(
+    r"(?i)(?P<head>(?:\b(?:phone|tel|telephone|mobile|cell)|电话|手机|联系电话|手机号|座机)\s*[:=：]\s*[\"']?)"
+    r"(?P<value>(?!<REDACTED:)\+?\d[\d\s().-]{6,18}\d)"
+)
+_RE_LABELED_ADDRESS = re.compile(
+    r"(?i)(?P<head>(?:\b(?:mailing\s+address|home\s+address|street\s+address|residential\s+address)|收货地址|联系地址|家庭住址|住址|籍贯|出生地)\s*[:=：]\s*[\"']?)"
+    r"(?P<value>(?!<REDACTED:)[^\r\n\"';；，。]{4,160})"
+)
+_RE_LABELED_ID_CARD = re.compile(
+    r"(?i)(?P<head>(?:\b(?:id[_\s-]?card|national[_\s-]?id|ssn|social[_\s-]?security)|身份证号|身份证|证件号)\s*[:=：]\s*[\"']?)"
+    r"(?P<value>(?!<REDACTED:)[A-Za-z0-9-]{6,22})"
+)
+_RE_LABELED_PASSPORT = re.compile(
+    r"(?i)(?P<head>(?:\bpassport(?:\s*(?:no|num|number))?|护照号|护照)\s*[:=：]\s*[\"']?)"
+    r"(?P<value>(?!<REDACTED:)[A-Za-z0-9-]{5,20})"
+)
 
 
 _CREDENTIAL_FIELD = re.compile(
     r"(?:^|_)(?:password|passwd|passphrase|pwd|secret|token|apikey|api_key|"
-    r"access_key|private_key|credential|authorization|cookie|session_id|client_secret)"
+    r"access_key|private_key|key_b64|credential|authorization|cookie|session_id|client_secret)"
     r"(?:$|_)",
     re.I,
 )
@@ -303,19 +340,21 @@ def fast_redact_secrets(text: str) -> str:
 # ---------- L2 / L3 正则 ----------
 
 _RE_URL = re.compile(
-    r"\b(?:https?|wss?|s?ftp|ssh|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://[^\s\"'<>`()\[\]{}]+"
+    r"(?:(?<![A-Za-z0-9+.-])|(?<=GET)|(?<=POST)|(?<=PUT)|(?<=DELETE)|(?<=PATCH)|(?<=HEAD)|(?<=OPTIONS)|(?<=\\n)|(?<=\\r))"
+    r"(?:https?|wss?|s?ftp|ssh|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://"
+    r"(?:(?!\\[nr])[^\s\"'<>`()\[\]{}])+"
 )
 _RE_WRITER_HOST = re.compile(r"\b(tui|web|cli)@([^:\s\"']+):(\d+)\b")
 _RE_SSH_TARGET = re.compile(
     r"(?<![A-Za-z0-9_.])"
     r"([A-Za-z_][A-Za-z0-9._-]{0,31})@"
-    r"(\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intranet|home\.arpa))"
+    r"(\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intranet|home\.arpa)|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
     r"(?::(\d{1,5}))?"
-    r"(?!(?:\.\d|[A-Za-z0-9_]))",
+    r"(?!(?:\.[A-Za-z0-9]|[A-Za-z0-9_]))",
     re.I,
 )
 _RE_EMAIL = re.compile(
-    r"(?<![A-Za-z0-9._%+-/])([A-Za-z0-9._%+-]{1,64})@"
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]{1,64})@"
     r"((?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24})"
     r"(?![A-Za-z0-9._%+-])"
 )
@@ -327,7 +366,7 @@ _RE_INTERNAL_DOMAIN = re.compile(
 )
 _RE_HOSTNAME_CONFIG = re.compile(
     r"(?i)\bHostName\s+([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)"
     r"(?=$|[\s\"'`,;:\)\]\}])"
 )
 _RE_FQDN_TOKEN = re.compile(
@@ -338,7 +377,7 @@ _RE_FQDN_TOKEN = re.compile(
     r"(?![A-Za-z0-9_.-])"
 )
 _RE_SSH_FINGERPRINT = re.compile(
-    r"\b(?:SHA256:[A-Za-z0-9+/]{43}=?|MD5:(?:[0-9A-Fa-f]{2}:){15}[0-9A-Fa-f]{2})\b"
+    r"\b(?P<algo>SHA256:|MD5:)(?P<fp>[A-Za-z0-9+/]{43}=?|(?:[0-9A-Fa-f]{2}:){15}[0-9A-Fa-f]{2})\b"
 )
 _RE_SSH_PUBLIC_KEY = re.compile(
     r"\b(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)"
@@ -346,25 +385,35 @@ _RE_SSH_PUBLIC_KEY = re.compile(
     r"\s+(?P<blob>AAAA[A-Za-z0-9+/]{32,}={0,2})(?=$|[\s\"'`,;)\]\}])"
 )
 _RE_MAC_ADDRESS = re.compile(
-    r"(?<![A-Fa-f0-9:-])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![A-Fa-f0-9:-])"
+    r"(?<![A-Fa-f0-9:-])(?:(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2})(?![A-Fa-f0-9:-])"
+)
+_RE_IPV4_MAPPED_IPV6 = re.compile(
+    r"(?<![A-Za-z0-9_:.])(::ffff:(\d{1,3}(?:\.\d{1,3}){3}))(?![A-Za-z0-9_:.])",
+    re.I,
 )
 _RE_IPV4_CIDR = re.compile(
     r"(?<![A-Za-z0-9_.])"
-    r"(\d{1,3}(?:\.\d{1,3}){3})(?:/(\d{1,2}))?"
-    r"(?!(?:\.\d|[A-Za-z0-9_]))"
+    r"(\d{1,3}(?:\.\d{1,3}){3})"
+    r"(?:(?=/(\d{1,2})(?![A-Za-z0-9_]))|(?=\.(\d{1,5})(?!(?:\.\d|[A-Za-z0-9_])))|(?!(?:\.\d|[A-Za-z0-9_])))"
 )
 _RE_IPV6 = re.compile(
-    r"(?<![A-Za-z0-9_:])"
+    r"(?<![A-Za-z0-9_:.])"
     r"(?:(?:[A-Fa-f0-9]{1,4}:){2,7}[A-Fa-f0-9]{1,4}"
     r"|(?:[A-Fa-f0-9]{1,4}:){1,6}:(?:[A-Fa-f0-9]{1,4}:){0,5}[A-Fa-f0-9]{0,4}"
     r"|::[A-Fa-f0-9]{1,4}(?::[A-Fa-f0-9]{1,4}){0,5}"
     r"|fe80:[A-Fa-f0-9:]+|fc[0-9a-f]{2}:[A-Fa-f0-9:]+|fd[0-9a-f]{2}:[A-Fa-f0-9:]+)"
-    r"(?:/(\d{1,3}))?"
-    r"(?![A-Za-z0-9_:])",
+    r"(?![A-Za-z0-9_:.])",
     re.I,
 )
-_RE_UNIX_USER_PATH = re.compile(r"(/(?:Users|home)/)([A-Za-z0-9._-]{1,64})(?=/|$|[\s\"'`,;:])")
-_RE_WIN_USER_PATH = re.compile(r"([A-Za-z]:\\Users\\)([A-Za-z0-9._-]{1,64})(?=\\|$|[\s\"'`,;:])")
+_RE_UNIX_USER_PATH = re.compile(
+    r"(/(?:Users|home)/)((?:(?!\.\.\.)[\w.-]){1,64})(?=/|$|\.\.\.|[\s\"'`,;:，。；：！？）])"
+)
+_RE_WIN_USER_PATH = re.compile(
+    r"([A-Za-z]:\\{1,2}Users\\{1,2})"
+    r"((?:(?!\.\.\.)[\w. -]){1,64}(?=\\)"
+    r"|(?:(?!\.\.\.)[\w.-]){1,64}(?=$|\.\.\.|[\s\"'`,;:，。；：！？）]))",
+    re.I,
+)
 _RE_UNC_PATH = re.compile(r"(\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+(?:\\[^\s\"'`,;:<>|*?]+)*)")
 _RE_VERSION_PREFIX = re.compile(r"(?:^|[\s(\[=:/-])v$", re.I)
 
@@ -519,9 +568,36 @@ class RedactionPolicySnapshot:
     mask_emails: bool = True
     mask_urls: bool = True
     mask_custom_terms: bool = True
+    mask_private_ipv4: bool | None = None
+    mask_private_ipv6: bool | None = None
+    mask_link_local: bool | None = None
+    mask_cgnat: bool | None = None
     mask_ssh_identities: bool = False
     mask_macs: bool = False
+    mask_labeled_pii: bool = True
+    preserve_url_structure: bool = False
     expand_custom_fqdn: bool = False  # Strict sharing only, never live tool-path masking.
+
+    @property
+    def effective_mask_private_ipv4(self) -> bool:
+        return self.mask_ips and (
+            True if self.mask_private_ipv4 is None else self.mask_private_ipv4
+        )
+
+    @property
+    def effective_mask_private_ipv6(self) -> bool:
+        return self.mask_ips and (
+            True if self.mask_private_ipv6 is None else self.mask_private_ipv6
+        )
+
+    @property
+    def effective_mask_link_local(self) -> bool:
+        return self.mask_ips and (True if self.mask_link_local is None else self.mask_link_local)
+
+    @property
+    def effective_mask_cgnat(self) -> bool:
+        return self.mask_ips and (True if self.mask_cgnat is None else self.mask_cgnat)
+
     workspaces: tuple[str, ...] = field(default=(), repr=False)
     project_titles: tuple[str, ...] = field(default=(), repr=False)
     home_dir: str = field(default="", repr=False)
@@ -567,13 +643,18 @@ class RedactionScope:
         self,
         *,
         key: bytes | None = None,
+        identity: LocalUserPrivacyIdentity | None = None,
         version: str = "v1",
         purpose: str = "audit",
         scope_id: str = "ephemeral",
         max_entries: int = MAX_DEFAULT_SCOPE_ENTRIES,
         max_memory_bytes: int = MAX_DEFAULT_SCOPE_MEMORY_BYTES,
     ) -> None:
-        self._key: bytes = bytes(key) if key is not None else secrets.token_bytes(32)
+        self._identity: LocalUserPrivacyIdentity | None = identity
+        if identity is not None:
+            self._key = bytes(identity.key)
+        else:
+            self._key = bytes(key) if key is not None else secrets.token_bytes(32)
         if len(self._key) < 16:
             raise RedactionError(
                 "Scope key must be at least 16 bytes", code="PRIVACY_SCOPE_INVALID"
@@ -588,6 +669,8 @@ class RedactionScope:
         self._forward: dict[tuple[str, str], str] = {}
         # formatted alias -> (category, raw_value)
         self._reverse: dict[str, tuple[str, str]] = {}
+        # formatted alias -> canonical derivation value (for canonical-entity collision checks)
+        self._reverse_canonical: dict[str, str] = {}
         self._memory_bytes = 0
 
     def __repr__(self) -> str:
@@ -602,6 +685,7 @@ class RedactionScope:
         with self._lock:
             self._forward.clear()
             self._reverse.clear()
+            self._reverse_canonical.clear()
             self._memory_bytes = 0
 
     def entry_count(self) -> int:
@@ -617,6 +701,8 @@ class RedactionScope:
             return counts
 
     def _derive_code(self, category: str, derivation_value: str) -> str:
+        if self._identity is not None:
+            return derive_machine_alias_code(self._identity, category.upper(), derivation_value)
         return derive_short_code(
             self._key,
             version=self.version,
@@ -664,13 +750,15 @@ class RedactionScope:
                 if cat == "PROJECT":
                     return formatted
                 return existing
-            # 检查不同原值映射到同一别名（碰撞或非法归并）
+            # 检查不同规范实体映射到同一别名（等价格式共享同一短码，真正碰撞严格 fail-closed）
             prev = self._reverse.get(formatted)
             if prev is not None:
                 prev_cat, prev_raw = prev
-                # 对于 HOST 允许同一 host 的不同大小写映射到同一短码（保留首次原值）
-                same_host = cat == "HOST" and prev_raw.lower() == raw_value.lower()
-                if prev_cat == cat and (prev_raw == raw_value or same_host):
+                prev_canon = self._reverse_canonical.get(formatted, prev_raw)
+                same_entity = prev_cat == cat and (
+                    prev_raw == raw_value or prev_canon == derivation_val
+                )
+                if same_entity:
                     self._forward[fwd_key] = formatted
                     return formatted
                 raise RedactionError(
@@ -688,11 +776,13 @@ class RedactionScope:
                 )
             self._forward[fwd_key] = formatted
             self._reverse[formatted] = (cat, raw_value)
+            self._reverse_canonical[formatted] = derivation_val
             # Project 同时支持 {{Project_xxx}} 与 Project_xxx 精确查找
             if cat == "PROJECT":
                 alt = self.format_alias(cat, code, free_text=not free_text)
                 if alt not in self._reverse:
                     self._reverse[alt] = (cat, raw_value)
+                    self._reverse_canonical[alt] = derivation_val
             self._memory_bytes += added_bytes
             return formatted
 
@@ -755,8 +845,58 @@ def _is_private_ipv4(octets: tuple[int, int, int, int]) -> bool:
     return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
 
 
+def _is_link_local_ipv4(octets: tuple[int, int, int, int]) -> bool:
+    return octets[0] == 169 and octets[1] == 254
+
+
+def _is_cgnat_ipv4(octets: tuple[int, int, int, int]) -> bool:
+    return octets[0] == 100 and 64 <= octets[1] <= 127
+
+
+def _should_mask_ipv4(
+    octets: tuple[int, int, int, int], policy: RedactionPolicySnapshot
+) -> str | None:
+    """返回需要脱敏的 IPv4 kind，返回 None 表示按策略保留。"""
+    if not policy.mask_ips or _is_preserved_ipv4(octets):
+        return None
+    if _is_private_ipv4(octets):
+        return "private_ip" if policy.effective_mask_private_ipv4 else None
+    if _is_link_local_ipv4(octets):
+        return "private_ip" if policy.effective_mask_link_local else None
+    if _is_cgnat_ipv4(octets):
+        return "private_ip" if policy.effective_mask_cgnat else None
+    return "public_ip"
+
+
 def _is_preserved_ipv6(addr: ipaddress.IPv6Address) -> bool:
     return addr.is_loopback or addr.is_unspecified or addr in ipaddress.IPv6Network("2001:db8::/32")
+
+
+def _should_mask_ipv6(addr: ipaddress.IPv6Address, policy: RedactionPolicySnapshot) -> bool:
+    if not policy.mask_ips or _is_preserved_ipv6(addr):
+        return False
+    if addr.is_link_local:
+        return policy.effective_mask_link_local
+    if addr in ipaddress.IPv6Network("fc00::/7"):
+        return policy.effective_mask_private_ipv6
+    return True
+
+
+def classify_mac_address(mac: str) -> tuple[str, str]:
+    """按 IEEE 802 首字节 I/G 与 U/L 位分类 MAC，并返回 (canonical_colon_mac, mac_class)。"""
+    canon = mac.strip().lower().replace("-", ":")
+    if canon == "00:00:00:00:00:00":
+        return canon, "unspecified"
+    if canon == "ff:ff:ff:ff:ff:ff":
+        return canon, "broadcast"
+    if canon.startswith("01:80:c2:"):
+        return canon, "ieee_link_local_multicast"
+    first_byte = int(canon[:2], 16)
+    is_multicast = bool(first_byte & 0x01)
+    is_local = bool(first_byte & 0x02)
+    if is_multicast:
+        return canon, "multicast"
+    return canon, ("local_unicast" if is_local else "global_unicast")
 
 
 def _check_deadline(deadline: float | None) -> None:
@@ -773,7 +913,7 @@ def _collect_l1_spans(
     """收集所有 L1 不可逆凭据区间（优先级 100）。"""
     spans: list[Span] = []
 
-    def _add(start: int, end: int, kind: str, replacement: str) -> None:
+    def _add(start: int, end: int, kind: str, replacement: str, *, priority: int = 100) -> None:
         if end > start:
             if len(spans) >= 8192:
                 raise RedactionError("Credential span limit exceeded", code="PRIVACY_LIMIT")
@@ -784,7 +924,7 @@ def _collect_l1_spans(
                     start=start,
                     end=end,
                     kind=kind,
-                    priority=100,
+                    priority=priority,
                     reversible=False,
                     source="builtin",
                     replacement=replacement,
@@ -796,29 +936,42 @@ def _collect_l1_spans(
         ("jwt", _RE_JWT, "<REDACTED:jwt>"),
         ("api_key_sk", _RE_SK_KEY, "<REDACTED:api_key_sk>"),
         ("github_token", _RE_GITHUB_TOKEN, "<REDACTED:github_token>"),
+        ("gitlab_token", _RE_GITLAB_TOKEN, "<REDACTED:gitlab_token>"),
+        ("hf_token", _RE_HF_TOKEN, "<REDACTED:hf_token>"),
+        ("npm_token", _RE_NPM_TOKEN, "<REDACTED:npm_token>"),
+        ("pypi_token", _RE_PYPI_TOKEN, "<REDACTED:pypi_token>"),
+        ("tailscale_key", _RE_TAILSCALE_KEY, "<REDACTED:tailscale_key>"),
+        ("stripe_key", _RE_STRIPE_KEY, "<REDACTED:stripe_key>"),
         ("slack_token", _RE_SLACK_TOKEN, "<REDACTED:slack_token>"),
         ("google_api_key", _RE_GOOGLE_API_KEY, "<REDACTED:google_api_key>"),
         ("aws_key", _RE_AWS_KEY, "<REDACTED:aws_key>"),
+        ("webhook_url", _RE_WEBHOOK_URL, "<REDACTED:webhook_url>"),
     ):
         _check_deadline(deadline)
         for m in pattern.finditer(text):
-            _add(m.start(), m.end(), kind, repl)
+            _add(m.start(), m.end(), kind, repl, priority=101 if kind == "webhook_url" else 100)
 
     _check_deadline(deadline)
     for m in _RE_AUTH_HEADER.finditer(text):
         val_start = m.start("value")
         val_end = m.end("value")
-        _add(val_start, val_end, "auth_header", "<REDACTED:secret>")
+        scheme = (m.group("scheme") or "").strip().lower()
+        _add(
+            val_start,
+            val_end,
+            "auth_header",
+            "<REDACTED:bearer_token>" if scheme == "bearer" else "<REDACTED:secret>",
+        )
 
     for m in _RE_COOKIE_HEADER.finditer(text):
         val_start = m.end("head")
         val_end = m.end()
-        _add(val_start, val_end, "cookie_header", "<REDACTED:secret>")
+        _add(val_start, val_end, "cookie_header", "<REDACTED:cookie>")
 
     for m in _RE_BEARER.finditer(text):
         val_start = m.end("head")
         val_end = m.end()
-        _add(val_start, val_end, "bearer", "<REDACTED:secret>")
+        _add(val_start, val_end, "bearer", "<REDACTED:bearer_token>")
 
     for m in _RE_QUOTED_SECRET.finditer(text):
         if (
@@ -848,8 +1001,57 @@ def _collect_l1_spans(
         _add(val_start, val_end, "secret_kv", "<REDACTED:secret>")
 
     for m in _RE_URL_CREDENTIAL.finditer(text):
-        _add(m.start("secret"), m.end("secret"), "url_credential", "<REDACTED:secret>")
+        _add(m.start("secret"), m.end("secret"), "url_credential", "<REDACTED:url_password>")
 
+    for m in _RE_RELATIVE_URI_QUERY.finditer(text):
+        _check_deadline(deadline)
+        raw_uri = m.group(0).rstrip(".,;:!?")
+        if not raw_uri or "?" not in raw_uri:
+            continue
+        query_str = raw_uri.split("?", 1)[1].split("#", 1)[0]
+        if any(
+            unquote(k).strip().lower() in _SENSITIVE_QUERY_KEYS
+            for k, _ in parse_qsl(query_str, keep_blank_values=True)
+        ):
+            _add(m.start(), m.start() + len(raw_uri), "url_secret_query", "<REDACTED:url_secret>")
+
+    return spans
+
+
+def _collect_labeled_pii_spans(
+    text: str,
+    policy: RedactionPolicySnapshot,
+    deadline: float | None,
+) -> list[Span]:
+    """收集显式标签上下文 PII（phone/address/id_card/passport），零裸数字误伤。"""
+    if not policy.mask_labeled_pii:
+        return []
+    spans: list[Span] = []
+    for kind, pattern, repl in (
+        ("phone", _RE_LABELED_PHONE, "<REDACTED:phone>"),
+        ("address", _RE_LABELED_ADDRESS, "<REDACTED:address>"),
+        ("id_card", _RE_LABELED_ID_CARD, "<REDACTED:id_card>"),
+        ("passport", _RE_LABELED_PASSPORT, "<REDACTED:passport>"),
+    ):
+        _check_deadline(deadline)
+        for m in pattern.finditer(text):
+            val = m.group("value").strip()
+            if not val:
+                continue
+            start = m.start("value")
+            end = start + len(m.group("value").rstrip())
+            if end > start:
+                spans.append(
+                    Span(
+                        start=start,
+                        end=end,
+                        kind=kind,
+                        priority=95,
+                        reversible=False,
+                        source="builtin",
+                        replacement=repl,
+                    )
+                )
     return spans
 
 
@@ -912,7 +1114,9 @@ def _collect_url_spans(
                     priority=100,
                     reversible=False,
                     source="builtin",
-                    replacement="<REDACTED:url_secret>",
+                    replacement=(
+                        "<REDACTED:url_password>" if has_userinfo_pass else "<REDACTED:url_secret>"
+                    ),
                 )
             )
             continue
@@ -920,12 +1124,78 @@ def _collect_url_spans(
         if not policy.mask_urls:
             continue
 
+        # Userinfo without a password still carries a private user identity.
+        # Locate it separately from the host, even if the host is preserved.
+        if (
+            (is_public_doc or policy.preserve_url_structure)
+            and policy.mask_users
+            and parsed.username
+        ):
+            auth_start = stripped.find("://") + 3
+            authority = stripped[auth_start:].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+            userinfo, sep, _ = authority.rpartition("@")
+            if sep and userinfo:
+                spans.append(
+                    Span(
+                        start=url_start + auth_start,
+                        end=url_start + auth_start + len(userinfo),
+                        kind="username",
+                        priority=80,
+                        reversible=True,
+                        source="builtin",
+                        alias_category="USER",
+                    )
+                )
+
         if is_public_doc:
             # 公开文档域名仅放行 host 本身；若 path/query/fragment 含自定义词或可疑私密片段，
             # 交由后续扫描器或单独遮盖非 host 部分；纯公开文档链接放行。
             continue
 
-        # 非公开文档 URL 整体作为可恢复 URL 别名
+        if policy.preserve_url_structure and parsed.hostname:
+            # 在线模式保留 URL 骨架（scheme/port/path/非敏感 query），仅脱敏 host 部分
+            raw_host = parsed.hostname
+            scheme_sep = stripped.find("://")
+            if scheme_sep != -1:
+                auth_start = scheme_sep + 3
+                authority = stripped[auth_start:].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+                host_rel = authority.lower().find(raw_host.lower(), authority.rfind("@") + 1)
+                if host_rel != -1:
+                    h_start = url_start + auth_start + host_rel
+                    h_end = h_start + len(raw_host)
+                    host_cat = "HOST"
+                    canon_host: str | None = raw_host.lower()
+                    octets = _parse_ipv4_octets(raw_host)
+                    if octets is not None:
+                        if _should_mask_ipv4(octets, policy) is None:
+                            continue
+                        host_cat = "IPV4"
+                        canon_host = raw_host
+                    else:
+                        try:
+                            v6_addr = ipaddress.IPv6Address(raw_host)
+                        except ValueError:
+                            v6_addr = None
+                        if v6_addr is not None:
+                            if not _should_mask_ipv6(v6_addr, policy):
+                                continue
+                            host_cat = "IPV6"
+                            canon_host = v6_addr.compressed
+                    spans.append(
+                        Span(
+                            start=h_start,
+                            end=h_end,
+                            kind="url",
+                            priority=80,
+                            reversible=True,
+                            source="builtin",
+                            alias_category=host_cat,
+                            canonical_value=canon_host,
+                        )
+                    )
+                    continue
+
+        # 严格审计/非结构保留模式：非公开文档 URL 整体作为可恢复 URL 别名
         spans.append(
             Span(
                 start=url_start,
@@ -965,14 +1235,14 @@ def _collect_composite_and_infra_spans(
                 )
             )
 
-    # 2. SSH target (user@ip[:port] 或 user@internal-host[:port])
-    if policy.mask_hosts or policy.mask_ips:
+    # 2. SSH target (user@ip[:port] / user@host[:port])：拆分为 USER + HOST/IPV4
+    ssh_target_ranges: list[tuple[int, int]] = []
+    if policy.mask_hosts or policy.mask_ips or policy.mask_users:
         for m in _RE_SSH_TARGET.finditer(text):
             _check_deadline(deadline)
             # 避免匹配 writer host (tui/web/cli@...)
             if m.group(1).lower() in ("tui", "web", "cli") and m.group(3):
                 continue
-            # 无端口的 user@internal-domain 仅在明确 ssh/scp/sftp/rsync 上下文判为 SSH
             host_part = m.group(2)
             has_port = bool(m.group(3))
             is_ipv4_host = bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host_part))
@@ -980,27 +1250,61 @@ def _collect_composite_and_infra_spans(
                 octets = _parse_ipv4_octets(host_part)
                 if octets is None or _is_preserved_ipv4(octets):
                     continue
+            else:
+                octets = None
             if not is_ipv4_host and not has_port:
                 before = text[max(0, m.start() - 24) : m.start()]
                 ssh_ctx = r"(?:\b(?:ssh|scp|sftp|rsync)\s+(?:-[A-Za-z0-9]+\s+)*|ssh://)$"
                 if not re.search(ssh_ctx, before, re.I):
                     continue
-            spans.append(
-                Span(
-                    start=m.start(),
-                    end=m.end(),
-                    kind="ssh_target",
-                    priority=81,
-                    reversible=True,
-                    source="builtin",
-                    alias_category="SSH",
+            ssh_target_ranges.append((m.start(), m.end()))
+            if policy.mask_users:
+                spans.append(
+                    Span(
+                        start=m.start(1),
+                        end=m.end(1),
+                        kind="ssh_target",
+                        priority=81,
+                        reversible=True,
+                        source="builtin",
+                        alias_category="USER",
+                    )
                 )
-            )
+            if is_ipv4_host and octets is not None:
+                ip_kind = _should_mask_ipv4(octets, policy)
+                if ip_kind is not None:
+                    spans.append(
+                        Span(
+                            start=m.start(2),
+                            end=m.end(2),
+                            kind=ip_kind,
+                            priority=81,
+                            reversible=True,
+                            source="builtin",
+                            alias_category="IPV4",
+                        )
+                    )
+            elif not is_ipv4_host and policy.mask_hosts:
+                spans.append(
+                    Span(
+                        start=m.start(2),
+                        end=m.end(2),
+                        kind="ssh_target",
+                        priority=81,
+                        reversible=True,
+                        source="builtin",
+                        alias_category="HOST",
+                        canonical_value=host_part.lower(),
+                    )
+                )
 
     # 3. Email（优先级 80，高于内部域名 60，根治 demo@corp.internal 被拆分泄露 local-part 的问题）
     if policy.mask_emails:
         for m in _RE_EMAIL.finditer(text):
             _check_deadline(deadline)
+            # 排除已拆分的 SSH target，避免 user@host:port 触发 overlap 折叠
+            if any(s <= m.start() and m.end() <= e for s, e in ssh_target_ranges):
+                continue
             # 排除 git@github.com:org/repo 等 Git SSH 简写
             if m.group(1).lower() == "git" and m.end() < len(text) and text[m.end()] == ":":
                 continue
@@ -1036,7 +1340,7 @@ def _collect_composite_and_infra_spans(
                         priority=68,
                         reversible=True,
                         source="builtin",
-                        alias_category="WS",
+                        alias_category="WORKSPACE",
                     )
                 )
 
@@ -1054,7 +1358,7 @@ def _collect_composite_and_infra_spans(
                         priority=65,
                         reversible=True,
                         source="builtin",
-                        alias_category="PATH",
+                        alias_category="HOME",
                     )
                 )
 
@@ -1091,7 +1395,7 @@ def _collect_composite_and_infra_spans(
                     )
                 )
 
-    # 7b. SSH 公钥与指纹（仅出口 strict 开启，优先级 85，保留算法语义）
+    # 7b. SSH 公钥与指纹（优先级 85，保留算法前缀 ssh-ed25519 / SHA256: / MD5: 语义骨架）
     if policy.mask_ssh_identities:
         for m in _RE_SSH_PUBLIC_KEY.finditer(text):
             _check_deadline(deadline)
@@ -1103,20 +1407,20 @@ def _collect_composite_and_infra_spans(
                     priority=85,
                     reversible=True,
                     source="builtin",
-                    alias_category="KEY",
+                    alias_category="SSH_PUBKEY",
                 )
             )
         for m in _RE_SSH_FINGERPRINT.finditer(text):
             _check_deadline(deadline)
             spans.append(
                 Span(
-                    start=m.start(),
-                    end=m.end(),
+                    start=m.start("fp"),
+                    end=m.end("fp"),
                     kind="ssh_fingerprint",
                     priority=85,
                     reversible=True,
                     source="builtin",
-                    alias_category="KEY",
+                    alias_category="SSH_FINGERPRINT",
                 )
             )
 
@@ -1152,16 +1456,37 @@ def _collect_composite_and_infra_spans(
                 )
             )
 
-    # 9. IPv4 / CIDR 与 IPv6（优先级 60）
+    # 9. IPv4-mapped IPv6（优先级 62）、IPv4 与 IPv6（优先级 60，保留 /CIDR、.port、%zone 骨架）
     if policy.mask_ips:
+        for m in _RE_IPV4_MAPPED_IPV6.finditer(text):
+            _check_deadline(deadline)
+            ip_str = m.group(2)
+            octets = _parse_ipv4_octets(ip_str)
+            if octets is None:
+                continue
+            if _should_mask_ipv4(octets, policy) is None:
+                continue
+            spans.append(
+                Span(
+                    start=m.start(1),
+                    end=m.end(1),
+                    kind="ipv6",
+                    priority=62,
+                    reversible=True,
+                    source="builtin",
+                    alias_category="IPV6",
+                    canonical_value=f"::ffff:{ip_str}",
+                )
+            )
+
         for m in _RE_IPV4_CIDR.finditer(text):
             _check_deadline(deadline)
             ip_str = m.group(1)
-            prefix_ctx = text[max(0, m.start() - 2) : m.start()]
+            prefix_ctx = text[max(0, m.start(1) - 2) : m.start(1)]
             if _RE_VERSION_PREFIX.search(prefix_ctx):
                 continue
             octets = _parse_ipv4_octets(ip_str)
-            if octets is None or _is_preserved_ipv4(octets):
+            if octets is None:
                 continue
             cidr = m.group(2)
             if cidr is not None:
@@ -1171,28 +1496,41 @@ def _collect_composite_and_infra_spans(
                         continue
                 except ValueError:
                     continue
-            kind = "private_ip" if _is_private_ipv4(octets) else "public_ip"
+            dot_port = m.group(3)
+            if dot_port is not None:
+                # Explicit version/chain labels are not tcpdump address.port.
+                prefix = text[max(0, m.start(1) - 32) : m.start(1)]
+                if re.search(r"(?i)\b(?:chain|version|ver|build)\s*[:=]\s*$", prefix):
+                    continue
+                try:
+                    p_int = int(dot_port)
+                    if not (1 <= p_int <= 65535):
+                        continue
+                except ValueError:
+                    continue
+            kind = _should_mask_ipv4(octets, policy)
+            if kind is None:
+                continue
             spans.append(
                 Span(
-                    start=m.start(),
-                    end=m.end(),
+                    start=m.start(1),
+                    end=m.end(1),
                     kind=kind,
                     priority=60,
                     reversible=True,
                     source="builtin",
-                    alias_category="IP",
+                    alias_category="IPV4",
                 )
             )
 
         for m in _RE_IPV6.finditer(text):
             _check_deadline(deadline)
             raw_v6 = m.group(0)
-            addr_part = raw_v6.split("/", 1)[0]
             try:
-                addr = ipaddress.IPv6Address(addr_part)
+                addr = ipaddress.IPv6Address(raw_v6)
             except ValueError:
                 continue
-            if _is_preserved_ipv6(addr):
+            if not _should_mask_ipv6(addr, policy):
                 continue
             spans.append(
                 Span(
@@ -1202,16 +1540,17 @@ def _collect_composite_and_infra_spans(
                     priority=60,
                     reversible=True,
                     source="builtin",
-                    alias_category="IP",
+                    alias_category="IPV6",
+                    canonical_value=addr.compressed,
                 )
             )
 
-    # 10. MAC 地址（仅出口 strict 开启，排除全零与广播地址）
+    # 10. MAC 地址（冒号/连字符归一化，严格放行 00:00:00:00:00:00、ff:ff:ff:ff:ff:ff、01:80:c2:*）
     if policy.mask_macs:
         for m in _RE_MAC_ADDRESS.finditer(text):
             _check_deadline(deadline)
-            low = m.group(0).lower()
-            if low in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+            canon_mac, mac_class = classify_mac_address(m.group(0))
+            if mac_class in ("unspecified", "broadcast", "ieee_link_local_multicast"):
                 continue
             spans.append(
                 Span(
@@ -1221,7 +1560,8 @@ def _collect_composite_and_infra_spans(
                     priority=60,
                     reversible=True,
                     source="builtin",
-                    alias_category="HOST",
+                    alias_category="MAC",
+                    canonical_value=canon_mac,
                 )
             )
 
@@ -1314,7 +1654,7 @@ def _collect_project_and_custom_spans(
                             priority=25,
                             reversible=True,
                             source="custom",
-                            alias_category="TERM",
+                            alias_category="CUSTOM_TERM",
                         )
                     )
 
@@ -1332,7 +1672,7 @@ def _collect_project_and_custom_spans(
                             priority=20,
                             reversible=rule.reversible,
                             source="custom",
-                            alias_category="TERM" if rule.reversible else "",
+                            alias_category="CUSTOM_TERM" if rule.reversible else "",
                             replacement=None if rule.reversible else "<REDACTED:custom>",
                         )
                     )
@@ -1496,15 +1836,23 @@ def redact(
         )
 
     candidates: list[Span] = []
-    # L1 凭据：standard 与 strict 均强制开启
+    # L1 凭据与显式标签 PII：standard 与 strict 均开启
     candidates.extend(_collect_l1_spans(text, deadline, policy_snapshot.secret_values))
+    candidates.extend(_collect_labeled_pii_spans(text, policy_snapshot, deadline))
 
     if policy_snapshot.profile == "strict":
         candidates.extend(_collect_url_spans(text, policy_snapshot, deadline))
         candidates.extend(_collect_composite_and_infra_spans(text, policy_snapshot, deadline))
         candidates.extend(_collect_project_and_custom_spans(text, policy_snapshot, deadline))
     else:
-        # standard：L1 凭据 + L4 自定义词/正则 + 显式开启的 Project 标题
+        # standard：L1 凭据（含 URL 凭据/查询参数）+ 标签 PII + L4 自定义词/正则 + Project
+        url_secret_only_policy = RedactionPolicySnapshot(
+            profile="standard",
+            mask_secrets=True,
+            mask_urls=False,
+            public_doc_hosts=policy_snapshot.public_doc_hosts,
+        )
+        candidates.extend(_collect_url_spans(text, url_secret_only_policy, deadline))
         candidates.extend(_collect_project_and_custom_spans(text, policy_snapshot, deadline))
 
     final_spans = _arbitrate_spans(candidates, deadline)

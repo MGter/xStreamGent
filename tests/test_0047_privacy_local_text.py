@@ -24,7 +24,7 @@ from xsgent.llm import LLM, AssistantTurn, LLMError, ReasoningDelta, TextDelta, 
 from xsgent.privacy_proxy import CallPrivacyBinding, PrivacyPolicySnapshot, PrivacyScope
 from xsgent.redact_engine import CustomTermRule
 
-_ALIAS = re.compile(r"\{\{(?:WS|TERM|Project)_[a-z2-7]{12}\}\}")
+_ALIAS = re.compile(r"\{\{(?:WORKSPACE|CUSTOM_TERM|WS|TERM|Project)_[a-z2-7]{12}\}\}")
 _PROJECT = "OrchidLocalFixture"
 
 
@@ -93,7 +93,11 @@ async def test_sdk_stream_final_and_reloaded_history(
     tmp_path: Path,
     local_settings: Settings,
     answer: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    home = tmp_path / "xsg-home"
+    home.mkdir()
+    monkeypatch.setenv("XSGENT_HOME", str(home))
     workspace = tmp_path / _PROJECT
     workspace.mkdir()
     store = SessionStore(tmp_path / "sessions")
@@ -153,7 +157,8 @@ async def test_sdk_stream_final_and_reloaded_history(
         reopened.append_message({"role": "user", "content": "Continue inspection"})
         async for _ in LLM(local_settings, client=cast(Any, second)).stream_turn(reopened.messages):
             pass
-    assert second.aliases[0] != client.aliases[0]
+    # 0047-RC v2.2: same local OS user gets identical aliases across session reload
+    assert second.aliases[0] == client.aliases[0]
 
 
 @pytest.mark.asyncio
