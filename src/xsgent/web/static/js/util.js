@@ -84,6 +84,7 @@ export const iconButton = (name, label, onclick, className = "", hint = null) =>
  * 用浏览器原生 popover：再点一次按钮、点外面或按 Esc 关闭；↑↓ Home End 移动。
  */
 export function openMenu(anchor, items) {
+  anchor.setAttribute("aria-haspopup", "menu");
   const box = h("div.menu", { popover: "auto", role: "menu" }, ...items.map((item) => (item === null ? h("hr") :
     h("button" + (item.danger ? ".danger" : ""), {
       type: "button", role: "menuitem", onclick: () => { box.hidePopover(); item.onclick(); },
@@ -115,7 +116,7 @@ export function openMenu(anchor, items) {
   });
   // 若触发按钮位于已打开的模态 <dialog> 内，popover 必须挂进该 dialog 内部，
   // 否则浏览器会把 dialog 外的 document.body 标为 inert，导致弹出菜单无法点击或聚焦。
-  const host = anchor?.closest?.("dialog[open]") ?? document.body;
+  const host = anchor?.closest?.('dialog[open], [role="dialog"][aria-modal="true"]') ?? document.body;
   box.addEventListener("toggle", (event) => {
     if (event.newState !== "closed") return;
     if (

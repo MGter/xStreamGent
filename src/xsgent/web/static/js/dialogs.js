@@ -36,6 +36,7 @@ import {
 } from "./settings_state.js";
 import { getAvatars, openAvatarDialog } from "./avatars.js";
 import { sourceEditor } from "./source_editor.js";
+import { openPresetManagerDialog } from "./preset_manager.js";
 import { modelContextEditor } from "./model_context_editor.js";
 import { createUpdateDialog } from "./update_dialog.js";
 import { $, attempt, diffView, h, highlight, icon, iconButton, isFunctionKey, keyLabel, keyName, makeDialogDraggable, openMenu, pathSeparatorOf, toast } from "./util.js";
@@ -44,18 +45,22 @@ import { $, attempt, diffView, h, highlight, icon, iconButton, isFunctionKey, ke
  * 打开一个模态框；返回 dialog 元素，关闭时自动移除并调用 onclose(returnValue)。
  * guard() 返回 false 时不关（有未保存的修改）；dismiss 为真时点窗口外面也关闭。
  */
+let dialogTitleSerial = 0;
 export function modal(title, body, { className = "", buttons = [], onclose, guard = null, dismiss = false, draggable = true } = {}) {
-  const header = h("header", {}, h("b", {}, title), h("span.spacer"), iconButton("close", "关闭（Esc）", () => box.leave()));
-  const box = h("dialog" + (className && "." + className.trim().replace(/\s+/g, ".")), {},
+  const id = `xsgent-dialog-title-${++dialogTitleSerial}`;
+  const header = h("header", {}, h("b", { id }, title), h("span.spacer"), iconButton("close", "关闭（Esc）", () => box.leave()));
+  const box = h("dialog" + (className && "." + className.trim().replace(/\s+/g, ".")), { "aria-labelledby": id },
     header,
     h("div.dialog-body", {}, ...body), buttons.length ? h("footer", {}, ...buttons) : null);
-  if (draggable) makeDialogDraggable(box, header);
+  if (draggable && !matchMedia("(max-width: 900px)").matches) makeDialogDraggable(box, header);
   let asking = false;
   box.leave = async () => {
     if (asking) return;
     asking = true;
-    if (!guard || await guard()) box.close();
-    asking = false;
+    try {
+      if (!guard || await guard()) { box.close(); return true; }
+      return false;
+    } finally { asking = false; }
   };
   box.addEventListener("cancel", (event) => { if (guard && event.target === box) { event.preventDefault(); box.leave(); } });
   if (dismiss) box.addEventListener("pointerdown", (event) => {
@@ -90,12 +95,12 @@ export function promptText(title, value, action = "保存") {
   });
 }
 
-export function confirmBox(text, action) {
+export function confirmBox(text, action, { danger = true, title = "请确认" } = {}) {
   return new Promise((resolve) => {
     const cancel = button("取消", () => box.close(""));
-    const box = modal("请确认", [h("p.prewrap", {}, text)], {
+    const box = modal(title, [h("p.prewrap", {}, text)], {
       className: "small",
-      buttons: [cancel, button(action, () => box.close("yes"), "danger")],
+      buttons: [cancel, button(action, () => box.close("yes"), danger ? "danger" : "primary")],
       onclose: (value) => resolve(value === "yes"),
     });
     cancel.focus();
@@ -1727,8 +1732,14 @@ export async function settingsDialog(options = null) {
     ...(hasSearchSourceStore ? { 搜索来源: () => [sourcePanel("searchSources", data.searchPresets)] } : {}),
     对话: () => [
       flag(data, "suggestNext", "下一问建议：每次回答后额外请求一次模型，生成可能的后续提问（会多消耗少量 Token）"),
-      ...suggestCountField(),
+      ...suggestCountField()],
+    工作区权限: () => [
       text("additionalDirs", "额外工作区目录（每行一个路径；read-only 可读，workspace-write 可写）", { rows: 4, placeholder: "/path/to/shared-lib" })],
+    系统与维护: () => [
+      h("p.dim", {}, `当前版本：${state.hello?.version ?? "未知"}；版本、发行渠道、签名验收及回滚由更新中心管理。`),
+      button("检查版本与更新", () => openAfterSettings(openVersionDialog), "primary"),
+      canRestart ? button("重启服务", () => restartServer(), "danger") : null,
+      button("快捷键与命令帮助", () => openAfterSettings(helpDialog))],
     ...(normalizePrivacyProxy(data.privacyProxy) ? {
       隐私与脱敏: () => [
         h("div.settings-section-title", {}, "模型请求隐私代理"),
@@ -1764,6 +1775,10 @@ export async function settingsDialog(options = null) {
         h("p.dim", {}, "两份 Markdown 每轮注入系统提示词，留空即不设置。"),
       ];
     },
+    外观预设: () => [
+      h("p.dim", {}, "皮肤与头像资源独立于当前设置草稿；先预览再应用，用户包可导入、导出与删除。"),
+      button("管理皮肤预设…", () => openAfterSettings(() => openPresetManagerDialog({ initialTab: "skins" }))),
+      button("管理头像预设…", () => openAfterSettings(() => openPresetManagerDialog({ initialTab: "avatars" })))],
     快捷键: () => keyEditor(data),
     专家: () => listEditor(data.experts, {
       label: (item) => `${item.pinned ? "★" : "·"} ${item.title || item.name}`,
@@ -1944,17 +1959,44 @@ export async function settingsDialog(options = null) {
       ];
     },
   };
-  const body = h("div.settings-body");
-  const bar = h("div.tabs");
-  const select = (name) => {
-    bar.replaceChildren(...Object.keys(tabs).map((key) => button(key, () => select(key), key === name ? "active" : "")));
-    body.replaceChildren(...tabs[name]().filter(Boolean));
-  };
+  const body = h("div.settings-body", { role: "region", ariaLabel: "设置内容" });
+  const bar = h("nav.settings-nav", { ariaLabel: "设置导航" });
+  const groupMap = [
+    ["模型与连接", ["模型与网络", "模型来源", "语音来源", "搜索来源"]],
+    ["对话与执行", ["对话", "子代理"]],
+    ["安全与隐私", ["工作区权限", "隐私与脱敏", "访问与安全"]],
+    ["外观与身份", ["身份", "外观预设"]],
+    ["扩展与快捷键", ["专家", "Skills", "Hooks", "快捷键"]],
+    ["系统与维护", ["系统与维护"]],
+  ].map(([label, keys]) => ({ label, keys: keys.filter(key => Object.hasOwn(tabs, key)) }))
+    .filter(group => group.keys.length);
   let pendingExpandProvider = options?.expandProvider ?? null;
-  const initialTab = options?.tab && Object.prototype.hasOwnProperty.call(tabs, options.tab)
-    ? options.tab
-    : "模型与网络";
-  select(initialTab);
+  let selectedTab = options?.tab && Object.hasOwn(tabs, options.tab) ? options.tab : "模型与网络";
+  const select = (name) => {
+    selectedTab = name;
+    const activeGroup = groupMap.find(group => group.keys.includes(name));
+    const groupSelect = h("select", { ariaLabel: "设置分类", onchange: (event) => {
+      select(groupMap.find(group => group.label === event.target.value)?.keys[0] ?? selectedTab);
+      bar.querySelector('[aria-label="设置分类"]')?.focus();
+    } }, ...groupMap.map(group => h("option", { value: group.label }, group.label)));
+    groupSelect.value = activeGroup.label;
+    const tabSelect = h("select", { ariaLabel: "分类内设置", onchange: (event) => {
+      select(event.target.value);
+      bar.querySelector('[aria-label="分类内设置"]')?.focus();
+    } }, ...activeGroup.keys.map(key => h("option", { value: key }, key)));
+    tabSelect.value = name;
+    bar.replaceChildren(h("div.tabs", {},
+      ...groupMap.map(group => h("div.settings-nav-group", { role: "group", ariaLabel: group.label },
+        h("div.settings-nav-group-title", {}, group.label),
+        ...group.keys.map(key => h("button", {
+          type: "button", className: key === name ? "active" : "", "aria-current": key === name ? "page" : null,
+          onclick: () => { select(key); [...bar.querySelectorAll(".tabs button")].find(el => el.textContent === key)?.focus(); },
+        }, key))))), h("div.settings-mobile-select", {}, groupSelect, tabSelect));
+    body.setAttribute("aria-label", name);
+    body.replaceChildren(...tabs[name]().filter(Boolean));
+    body.scrollTop = 0;
+  };
+  select(selectedTab);
   if (data.webNetwork) {
     const net = data.webNetwork;
     if (typeof net.bindHostsText !== "string") {
@@ -1984,7 +2026,7 @@ export async function settingsDialog(options = null) {
   let baselineComparable = buildCurrentSubmission().comparable;
   if (options?.reapplyPatch) {
     Object.assign(data, options.reapplyPatch);
-    select(initialTab);
+    select(selectedTab);
   }
   const isDirty = () => isSettingsDirty(baselineComparable, buildCurrentSubmission().comparable);
   // Once the exact submitted source store is known committed, scrub its write-only
@@ -2013,7 +2055,7 @@ export async function settingsDialog(options = null) {
     button("重新加载最新设置", async () => {
       if (!await confirmBox("重新加载将放弃当前草稿，是否继续？", "重新加载")) return;
       if (settingsCoord.saving || !isActiveSettingsDialog(settingsCoord, binding.dialogId)) return;
-      box.addEventListener("close", () => settingsDialog({ tab: initialTab }), { once: true });
+      box.addEventListener("close", () => settingsDialog({ tab: selectedTab }), { once: true });
       box.close();
     }),
     button("在最新设置上重新应用我的修改", async () => {
@@ -2028,7 +2070,7 @@ export async function settingsDialog(options = null) {
       }
       if (!await confirmBox("仅把独立、无冲突的修改应用到最新设置，尚不会保存。是否继续？", "重新应用")) return;
       if (!isActiveSettingsDialog(settingsCoord, binding.dialogId)) return;
-      box.addEventListener("close", () => settingsDialog({ freshData: latest, reapplyPatch: proposed.patch, tab: initialTab }), { once: true });
+      box.addEventListener("close", () => settingsDialog({ freshData: latest, reapplyPatch: proposed.patch, tab: selectedTab }), { once: true });
       box.close();
     }),
   );
@@ -2160,10 +2202,23 @@ export async function settingsDialog(options = null) {
     }
     return !isDirty() || confirmBox("设置有未保存的修改，要放弃吗？", "放弃修改");
   };
+  const openAfterSettings = async (action) => {
+    // Wait for the old dialog's close settlement; cancelling the guard must
+    // not open another dialog or discard a settings draft.
+    let onClose;
+    const closed = new Promise(resolve => { onClose = resolve; });
+    box.addEventListener("close", onClose, { once: true });
+    if (!await box.leave()) {
+      box.removeEventListener("close", onClose);
+      return;
+    }
+    await closed;
+    action();
+  };
   const versionText = state.hello?.version
     ? `xSgent v${state.hello.version}${state.hello.gitSha ? ` · ${state.hello.gitSha}` : ""}`
     : "";
-  const versionLabel = versionText ? h("button.dim.dialog-version", { type: "button", onclick: openVersionDialog }, versionText) : null;
+  const versionLabel = versionText ? h("button.dim.dialog-version", { type: "button", onclick: () => openAfterSettings(openVersionDialog) }, versionText) : null;
   let restarting = false;
   const restartServer = async () => {
     if (restarting || settingsCoord.saving || saveOutcomeUnknown || !isActiveSettingsDialog(settingsCoord, binding.dialogId)) return;

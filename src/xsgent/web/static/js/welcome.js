@@ -127,7 +127,8 @@ export function invalidateWelcomeCache({ refresh = false } = {}) {
     const chatEl = root.closest?.(".chat");
     if (chatEl && !chatEl.classList.contains("blank")) continue;
     const ctx = containerStates.get(root);
-    if (ctx) fetchOverview(root, ctx, { force: true });
+    if (ctx?.overviewOpen) fetchOverview(root, ctx, { force: true });
+    else if (ctx) { ctx.data = null; ctx.lastKey = ""; }
   }
 }
 
@@ -549,7 +550,25 @@ function renderWelcomeShell(root, ctx) {
       onclick: () => onSuggest(text, starters),
     }, text)));
 
-  root.replaceChildren(header, renderCardContent(root, ctx), starterGrid);
+  const hadSummaryFocus = root.querySelector(".welcome-overview-disclosure > summary") === document.activeElement;
+  const overview = h("details.welcome-overview-disclosure", { open: Boolean(ctx.overviewOpen) },
+    h("summary", {}, "使用概览（本机统计）"),
+    ctx.overviewOpen ? renderCardContent(root, ctx) : null);
+  overview.addEventListener("toggle", () => {
+    if (!overview.isConnected || ctx.overviewOpen === overview.open) return;
+    ctx.overviewOpen = overview.open;
+    if (overview.open) {
+      if (ctx.data && ctx.lastKey === filterKeyOf(ctx.filters, workspaceKeyOf(ctx.meta))) {
+        renderWelcomeShell(root, ctx);
+      } else fetchOverview(root, ctx);
+    } else {
+      ctx.reqSeq += 1;
+      ctx.loading = false;
+      renderWelcomeShell(root, ctx);
+    }
+  });
+  root.replaceChildren(header, starterGrid, overview);
+  if (hadSummaryFocus) overview.querySelector("summary")?.focus({ preventScroll: true });
 }
 
 async function fetchOverview(root, ctx, { force = false } = {}) {
@@ -603,6 +622,7 @@ export function renderWelcome(root, { meta, starters, onSuggest }) {
   if (!ctx) {
     ctx = {
       reqSeq: 0,
+      overviewOpen: false,
       pinnedDay: null,
       tiersOpen: false,
       loading: false,
@@ -623,7 +643,7 @@ export function renderWelcome(root, { meta, starters, onSuggest }) {
   const currentWs = workspaceKeyOf(meta);
   const key = filterKeyOf(ctx.filters, currentWs);
   renderWelcomeShell(root, ctx);
-  if (!ctx.data || ctx.lastKey !== key) {
+  if (ctx.overviewOpen && (!ctx.data || ctx.lastKey !== key)) {
     fetchOverview(root, ctx);
   }
 }

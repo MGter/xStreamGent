@@ -1218,9 +1218,12 @@ export class ChatPane {
     this.promptWrap = h("div.prompt-wrap", {}, this.promptMirror, this.prompt);
     this.attachBtn = iconButton("paperclip", "添加文件或图片（也可直接粘贴或拖入）", () => this.fileInput.click(), "composer-attach-btn");
     this.composerBox = h("div.composer-box", {}, this.attachBar, this.composerFoldRow, this.speech.row, this.promptWrap, h("div.composer-bar", {},
-      iconButton("slash", "命令", () => this.toggleCommands()),
-      this.model, this.effort, this.permission,
-      h("span.spacer"), this.composerQuickTools, this.attachBtn, this.speech.button, this.stage, this.inject, this.freezeBtn, this.stop, this.send), this.fileInput);
+      h("div.composer-config", { role: "group", ariaLabel: "当前会话配置" },
+        this.model, this.effort, this.permission),
+      h("div.composer-actions", { role: "group", ariaLabel: "输入与运行操作" },
+        iconButton("slash", "命令", () => this.toggleCommands()),
+        this.composerQuickTools, this.attachBtn, this.speech.button,
+        this.stage, this.inject, this.freezeBtn, this.stop, this.send)), this.fileInput);
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerMetaBar, this.composerBox);
     this.freezeBanner = h("div.freeze-banner", { hidden: true, role: "status" });
     this.setupBanner = h("div.model-setup-banner", { hidden: true, role: "status" });

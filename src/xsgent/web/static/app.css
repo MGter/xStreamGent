@@ -1,3 +1,4 @@
+:root { --touch-target: 44px; --shell-header: 44px; }
 /* 配色与结构：克制中性底色 + 底部柔和多色氛围微光，内置 7 套皮肤（默认 nebula 星云微光，另保留 P5R 怪盗团）。
    层次：bg 主对话画布 → sidebar 侧栏凹槽底 → surface 圆角面板/悬浮输入卡 → card-inner 嵌套子卡片 → boost 悬停与选中 → raised 浮层。 */
 :root,
@@ -376,7 +377,7 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 44px;
+  height: var(--shell-header);
   padding: 0 12px;
   background: var(--sidebar);
   border-bottom: 1px solid var(--line-soft);
@@ -3249,7 +3250,15 @@ dialog.image-lightbox img { display: block; max-width: 92vw; max-height: 92vh; b
 
 .prompt { display: block; resize: none; border: none; background: none !important; padding: 2px 0 8px !important; line-height: 24px; font-size: 14px; }
 .prompt:focus { outline: none; box-shadow: none; }
-.composer-bar { display: flex; align-items: center; gap: 3px; margin-left: -6px; min-width: 0; flex-wrap: nowrap; }
+.composer-bar { display: flex; align-items: center; gap: 4px 8px; min-width: 0; flex-wrap: wrap; }
+.composer-config, .composer-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
+.composer-config { flex: 1 1 280px; }
+.composer-actions { flex: 1 1 auto; justify-content: flex-end; }
+.composer-config .chip { min-width: var(--control); max-width: 100%; }
+.composer-config .chip.model { flex: 0 1 auto; max-width: min(100%, 190px); }
+.composer-config .chip.perm { flex: 0 1 auto; max-width: 100%; }
+.composer-config .chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.composer-config .chip.effort { flex: none; }
 .chip { background: none; border-color: transparent; padding: 0 8px; min-width: 0; min-height: 26px; font-size: 12px; color: var(--dim); gap: 4px; border-radius: var(--radius); }
 .chip:hover { background: var(--boost); color: var(--fg); }
 .chip > span:not(.icon) { overflow: hidden; text-overflow: ellipsis; }
@@ -4265,7 +4274,7 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
   .msg-body pre, .msg-body table, .pane-tab-strip, .xterm, .st-scroll, .archive-scroll, .table-wrap, .audit-table-wrap { touch-action: pan-x pan-y; }
   #left-sidebar, #right-sidebar {
     position: fixed;
-    top: 44px;
+    top: 0;
     bottom: 0;
     z-index: var(--z-drawer);
     width: 100vw !important;
@@ -4318,46 +4327,57 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
   #topbar { gap: 4px; padding: 0 6px; }
   .top-cluster { gap: 2px; }
 }
-/* 移动端竖屏 / 超窄屏：被挤压的文字按钮自动折叠为清晰图标按钮，避免小字折行截断 */
-@media (max-width: 540px), (max-width: 640px) and (orientation: portrait) {
-  .composer-bar { gap: 2px; margin-left: -2px; }
-  .composer-bar .chip.effort,
-  .composer-bar .chip.perm {
-    width: 30px;
-    min-height: 30px;
-    padding: 0;
-    justify-content: center;
-    flex: none;
+/* 窄输入区先重排控件，权限和模型值保持文本；低频开关从会话更多访问。 */
+@media (max-width: 640px), (pointer: coarse) {
+  :root { --shell-header: 52px; }
+  #topbar .icon-button, #topbar .bc-title {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
   }
-  .composer-bar .chip.effort .chip-label,
-  .composer-bar .chip.perm .chip-label,
-  .composer-bar .chip .chip-chevron { display: none; }
-  .composer-bar .chip.model { max-width: 118px; padding: 0 7px; min-height: 30px; }
-  .composer-bar .chip.model .model-icon { display: inline-flex; flex: none; }
-  .composer-bar .stage-btn {
-    width: 30px;
-    min-height: 30px;
-    padding: 0;
-    border-radius: 50%;
-    justify-content: center;
+  #topbar .icon-button { width: var(--touch-target); }
+  .composer-config, .composer-actions { flex: 1 1 100%; gap: 4px; }
+  .composer-config .chip, .composer-actions button, .composer-meta-bar button {
+    min-height: var(--touch-target);
+    min-width: var(--touch-target);
   }
-  .composer-bar .stage-btn > span:not(.icon) { display: none; }
-  .composer-meta-bar .composer-metrics { gap: 5px; padding: 0 5px; font-size: 11px; }
-  .composer-meta-bar .ctx-meter { padding: 0 5px; font-size: 11px; }
+  .composer-actions .icon-button, .composer-actions .round { width: var(--touch-target); }
+  .composer-config .chip.model { max-width: min(100%, 190px); }
+  .composer-config .chip.perm .chip-label { white-space: normal; text-align: left; }
+  .composer-config .chip.perm { flex: 1 1 155px; min-width: var(--touch-target); }
+  .composer-meta-bar { flex-wrap: wrap; }
+  .composer-quick-tools { display: none; }
+  .session-actions .icon-button, .drawer-header .icon-button {
+    width: var(--touch-target); min-height: var(--touch-target);
+  }
+  .menu button, dialog > footer button, .settings-mobile-select select { min-height: var(--touch-target); }
   #topbar [data-hint="help"] { display: none; }
+  #topbar .top-hide-sm { display: none; }
+  .drawer-header { min-height: var(--shell-header); }
 }
 @media (max-width: 400px) {
-  .composer-bar .chip.model {
-    width: 30px;
-    min-height: 30px;
-    padding: 0;
-    justify-content: center;
-    flex: none;
-  }
-  .composer-bar .chip.model .chip-label,
-  .composer-bar .chip.model .vision-dot { display: none; }
-  .composer-bar .chip.model .model-icon { display: inline-flex; }
+  #topbar { padding-inline: 4px; gap: 2px; }
+  #topbar .top-cluster { gap: 1px; }
+  #topbar .breadcrumb { margin: 0; }
+  #topbar .bc-title { padding-inline: 4px; }
 }
+
+.drawer-header { display: none; flex: none; align-items: center; padding: 4px 12px; gap: 8px; border-bottom: 1px solid var(--line); }
+@media (max-width: 900px) {
+  #shell-backdrop { inset: 0; }
+  .drawer-header { display: flex; }
+  .drawer-header .icon-button { width: var(--touch-target); min-height: var(--touch-target); }
+}
+
+/* 正文状态色与品牌装饰色分离：浅色背景的绿色/链接需更深。 */
+:root[data-theme="light"] {
+  --green-text: #047857;
+  --blue-text: #0369a1;
+}
+:root { --green-text: var(--green); --blue-text: var(--blue); }
+a, .blue, .perm.read { color: var(--blue-text); }
+.add, .perm.write, .chip.perm.write, .composer-metrics .good { color: var(--green-text); }
+.chip.perm.read { color: var(--blue-text); }
+.icon-button, .menu button, dialog > footer button, .tabs button { border-radius: var(--radius); }
 
 /* 减少动态效果 */
 @media (prefers-reduced-motion: reduce) {
@@ -6871,3 +6891,46 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
 .redact-span.is-highlighted, .redact-card.is-highlighted { outline: 1px solid var(--primary); background: var(--boost); }
 .redact-unchanged-toggle { display: block; max-width: 100%; margin: 2px 0; white-space: normal; }
 @media (max-width: 700px) { .redact-preview-root { grid-template-columns: minmax(0, 1fr); } }
+
+
+/* UI Contract：六组分类复用原设置草稿，窄屏用原生选择器切换。 */
+.settings-nav { min-width: 0; min-height: 0; overflow-y: auto; }
+.settings-nav .tabs { gap: 4px; }
+.settings-nav-group { display: grid; gap: 2px; }
+.settings-nav-group-title { color: var(--dim); font-size: var(--small); font-weight: 600; margin: 8px 4px 2px; }
+.settings-mobile-select { display: none; }
+.settings-body { min-width: 0; }
+.welcome-overview-disclosure { width: 100%; }
+.welcome-overview-disclosure > summary { cursor: pointer; color: var(--fg); padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+@media (max-width: 900px) {
+  dialog.settings { margin: 0; width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; }
+  dialog.settings .dialog-body { display: flex; flex-direction: column; flex: 1; overflow: hidden; gap: 12px; padding: 0 16px 12px; }
+  .settings-nav { flex: none; overflow: visible; }
+  .settings-nav .tabs { display: none; }
+  .settings-mobile-select { display: flex; gap: 8px; }
+  .settings-mobile-select label { flex: 1; min-width: 0; }
+  .settings-mobile-select select { width: 100%; min-height: var(--touch-target); }
+  dialog.settings .settings-body { flex: 1; height: auto; min-height: 0; overflow: auto; }
+  dialog.settings > header, dialog.settings > footer { flex: none; }
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  /* 后置于语音/冰冻等历史组件的单独尺寸声明，统一实际点击目标。 */
+  .composer-bar .composer-actions button,
+  .composer-bar .composer-config button,
+  .composer-meta-bar button { min-height: var(--touch-target); min-width: var(--touch-target); }
+  .composer-bar .composer-actions .icon-button,
+  .composer-bar .composer-actions .round { width: var(--touch-target); }
+}
+
+@media (max-width: 900px) {
+  dialog.settings > footer .dialog-version, dialog.settings > footer .restart-server-btn { display: none; }
+  dialog.settings > footer { justify-content: flex-end; flex-wrap: nowrap; }
+  dialog.settings > footer .spacer { flex: 1; }
+  dialog.settings > header .icon-button { width: var(--touch-target); min-height: var(--touch-target); }
+  .settings-mobile-select select, .settings-body input:not([type="checkbox"]), .settings-body select,
+  .settings-body button { min-height: var(--touch-target); }
+}
+@media (max-width: 640px), (pointer: coarse) {
+  .welcome-starters button, .welcome-overview-disclosure > summary { min-height: var(--touch-target); }
+}

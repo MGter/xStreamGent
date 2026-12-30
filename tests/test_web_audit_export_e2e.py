@@ -205,12 +205,21 @@ def test_web_audit_export_preflight_and_download(
             export_view.get_by_role("button", name="导出记录", exact=True).click()
             records = export_view.get_by_role("button", name="下载档案")
             playwright_sync.expect(records).to_have_count(2, timeout=10_000)
-            page.on("dialog", lambda dialog: dialog.accept())
+            records.first.click()
+            confirm = page.get_by_role("dialog", name="下载导出档案")
+            confirm.get_by_role("button", name="取消", exact=True).click()
+            playwright_sync.expect(records).to_have_count(2)
+            records.first.click()
             with page.expect_download() as repeated:
-                records.first.click()
+                confirm.get_by_role("button", name="确认下载", exact=True).click()
             assert repeated.value.suggested_filename == "xsgent-audit.zip"
             playwright_sync.expect(records).to_have_count(2)
             export_view.get_by_role("button", name="删除档案").first.click()
+            confirm_delete = page.get_by_role("dialog", name="删除导出档案")
+            confirm_delete.get_by_role("button", name="取消", exact=True).click()
+            playwright_sync.expect(records).to_have_count(2)
+            export_view.get_by_role("button", name="删除档案").first.click()
+            confirm_delete.get_by_role("button", name="确认删除", exact=True).click()
             playwright_sync.expect(records).to_have_count(1, timeout=10_000)
             assert server.store.exists(session.id)
             assert not page_errors

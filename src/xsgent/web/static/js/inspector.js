@@ -156,13 +156,13 @@ function sanitizeEntry(raw) {
 }
 
 const PICKER_ITEMS = [
-  { id: "files", label: "目录", glyph: "folder", desc: "浏览、搜索、编辑与预览文件" },
-  { id: "git", label: "Git", glyph: "git", desc: "审查未暂存、已暂存改动与提交历史" },
-  { id: "terminal", label: "终端", glyph: "terminal", desc: "本机或 SSH 终端（可开多个）" },
-  { id: "agents", label: "子代理", glyph: "agents", desc: "查看子代理状态与内部调用" },
-  { id: "metrics", label: "统计", glyph: "metrics", desc: "用量、tok/s 走势与缓存命中" },
-  { id: "privacy", label: "脱敏统计", glyph: "shield", desc: "本会话实时隐私代理计数" },
-  { id: "audit", label: "审计", glyph: "chart", desc: "会话行为审计与导出" },
+  { group: "工作区", id: "files", label: "目录", glyph: "folder", desc: "浏览、搜索、编辑与预览文件" },
+  { group: "工作区", id: "git", label: "Git", glyph: "git", desc: "审查未暂存、已暂存改动与提交历史" },
+  { group: "工作区", id: "terminal", label: "终端", glyph: "terminal", desc: "本机或 SSH 终端（可开多个）" },
+  { group: "运行", id: "agents", label: "子代理", glyph: "agents", desc: "查看子代理状态与内部调用" },
+  { group: "会话统计", id: "metrics", label: "统计", glyph: "metrics", desc: "用量、tok/s 走势与缓存命中" },
+  { group: "会话统计", id: "privacy", label: "脱敏统计", glyph: "shield", desc: "本会话实时隐私代理计数" },
+  { group: "报告", id: "audit", label: "审计", glyph: "chart", desc: "会话行为审计与导出" },
 ];
 
 const TASK_PHASE_LABELS = {
@@ -655,10 +655,11 @@ export class Inspector {
       const quickItems = PICKER_ITEMS.filter(
         (item) => !needle || `${item.label} ${item.desc} ${item.id}`.toLowerCase().includes(needle)
       );
-      if (quickItems.length) {
+      for (const group of [...new Set(quickItems.map(item => item.group))]) {
+        const groupItems = quickItems.filter(item => item.group === group);
         sections.push(h("div.ov-group.ov-quick-group", {},
-          h("div.ov-heading", {}, h("span.ov-heading-title", {}, h("span.ov-heading-icon", { ariaHidden: "true" }, icon("overview")), h("span", {}, "工具面板")), h("span.ov-count", {}, String(quickItems.length))),
-          h("div.ov-box.ov-quick-grid", {}, ...quickItems.map((item) => {
+          h("div.ov-heading", {}, h("span.ov-heading-title", {}, h("span.ov-heading-icon", { ariaHidden: "true" }, icon("overview")), h("span", {}, group)), h("span.ov-count", {}, String(groupItems.length))),
+          h("div.ov-box.ov-quick-grid", {}, ...groupItems.map((item) => {
             let meta = "";
             if (this.hasOpen(item.id)) meta = "已打开";
             else if (item.id === "git" && this.gitChanges.length) meta = `${this.gitChanges.length}`;
@@ -1544,7 +1545,8 @@ export class Inspector {
 /** 可拖动的竖向分隔条：改变 target 宽度并写入 storageKey。 */
 export function bindSplitter(splitter, target, { side, min = 200, max = 560, storageKey, onResize }) {
   const apply = (width) => {
-    const clamped = Math.round(Math.max(min, Math.min(max, width)));
+    const limit = typeof max === "function" ? max() : max;
+    const clamped = Math.round(Math.max(min, Math.min(limit, width)));
     target.style.width = `${clamped}px`;
     return clamped;
   };

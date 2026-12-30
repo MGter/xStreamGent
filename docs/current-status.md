@@ -1,8 +1,10 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-30（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.33.0：CLI/Web 共用三渠道更新中心、分阶段导出、后台重连与持久档案，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
+> 复核日期：2026-12-30（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.34.0：Web UI 首轮契约整改、CLI/Web 共用三渠道更新中心、分阶段导出、后台重连与持久档案，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
 
 ## 最新验证基准
+
+v0.34.0：UI Contract 第一轮实现，按窗口空间分配停靠栏、保留栏宽偏好、移动抽屉焦点隔离与主要按钮44px、通用弹窗命名、设置6类导航、使用概览默认折叠、右栏工具分组、导出档案确认与删除一致化。见 [UI 审计与实施记录](research/audit-cases/1230-web-ui-contract-audit.md)。完整矩阵、报告/任务中心独立迁移与原生平台仍待验收。
 
 v0.33.0：0046-U5 实际补丁集成及安全/竞态修订（CLI 与 Web 统一 RPC、认证和事务；真实启动器锁边界、CLI/Web 联调、断连结算和交互菜单），隔离分支更新专项 98 passed；合并后更新/架构/合成样本共 134 passed、18 strict xfailed（脱敏待修），JS 108/108。原生 CI 与签名发行包的真实跨版本更新仍须验收。0047-RC 脱敏通用规则仅为待审设计，18 项合成脱敏 xfail 尚未修复。
 

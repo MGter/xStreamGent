@@ -2725,10 +2725,10 @@ export function createAuditPanel(getSessionId) {
         h(
           "div.segments",
           {},
-          h("button" + (st.pillar === "model" ? ".active" : ""), { type: "button", onclick: () => { st.pillar = "model"; refresh(); } }, "模型审计"),
+          h("button" + (st.pillar === "model" ? ".active" : ""), { type: "button", "aria-pressed": String(st.pillar === "model"), onclick: () => { st.pillar = "model"; refresh(); } }, "模型审计"),
           h("button" + (st.pillar === "harness" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.pillar = "harness"; refresh(); } }, "内核健康"),
           h("button" + (st.pillar === "user" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.pillar = "user"; refresh(); } }, "用户指纹"),
-          h("button" + (st.pillar === "export" ? ".active" : ""), { type: "button", onclick: () => { st.pillar = "export"; refresh(); } }, "导出")
+          h("button" + (st.pillar === "export" ? ".active" : ""), { type: "button", "aria-pressed": String(st.pillar === "export"), onclick: () => { st.pillar = "export"; refresh(); } }, "导出")
         ),
         h("span.spacer"),
         !isExport ? iconButton("refresh", "刷新审计统计", () => refresh()) : null

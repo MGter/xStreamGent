@@ -559,7 +559,7 @@ def test_web_e2e_preset_catalog_skin_and_avatars(tmp_path: Path, isolated_home: 
             assert page.locator("html").get_attribute("data-theme") == "light"
             page.reload(wait_until="networkidle")
             assert page.locator("html").get_attribute("data-skin") == "prism"
-            page.get_by_role("button", name="当前对话操作").click()
+            page.locator('#topbar [data-hint="theme"]').click()
             page.get_by_text("设置头像与角色身份…", exact=True).click()
             dialog = page.locator(".avatar-dialog")
             dialog.wait_for(state="visible")
@@ -589,7 +589,7 @@ def test_web_e2e_preset_catalog_skin_and_avatars(tmp_path: Path, isolated_home: 
                 ),
                 encoding="utf-8",
             )
-            page.get_by_role("button", name="当前对话操作").click()
+            page.locator('#topbar [data-hint="theme"]').click()
             page.get_by_text("设置头像与角色身份…", exact=True).click()
             custom = dialog.get_by_role("button", name="预览预设 Local Test Test Picture")
             custom.wait_for(state="visible")
@@ -600,7 +600,7 @@ def test_web_e2e_preset_catalog_skin_and_avatars(tmp_path: Path, isolated_home: 
             assert not selected.exists()
             dialog.get_by_role("button", name="取消", exact=True).click()
             assert not selected.exists()
-            page.get_by_role("button", name="当前对话操作").click()
+            page.locator('#topbar [data-hint="theme"]').click()
             page.get_by_text("设置头像与角色身份…", exact=True).click()
             custom.click()
             dialog.get_by_text("待保存：", exact=False).wait_for(state="visible")
@@ -765,7 +765,7 @@ def test_web_e2e_manage_presets_import_export_delete(
             downloaded_group.value.save_as(zip_path)
             assert zip_path.read_bytes().startswith(b"PK")
             dialog.get_by_role("button", name="关闭", exact=True).click()
-            page.get_by_role("button", name="当前对话操作").click()
+            page.locator('#topbar [data-hint="theme"]').click()
             page.get_by_text("设置头像与角色身份…", exact=True).click()
             avatar = page.locator(".avatar-dialog")
             avatar.get_by_role("button", name="预览预设 My Cats joker-mask").click()
@@ -776,7 +776,7 @@ def test_web_e2e_manage_presets_import_export_delete(
             avatar.wait_for(state="detached")
             assert selected.is_file()
             avatar_bytes = selected.read_bytes()
-            page.get_by_role("button", name="当前对话操作").click()
+            page.locator('#topbar [data-hint="theme"]').click()
             page.get_by_text("设置头像与角色身份…", exact=True).click()
             avatar.get_by_role("button", name="管理预设…").click()
             page.set_viewport_size({"width": 390, "height": 844})
@@ -1562,6 +1562,190 @@ def test_web_e2e_delete_session_confirmation(
                 archive_button.click()
             row.wait_for(state="hidden")
             context.close()
+            browser.close()
+    finally:
+        server.stop()
+
+
+def test_web_ui_contract_layout_touch_and_drawer_focus(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """A01–A03：实际面板边界、输入按钮命中、模态抽屉键盘隔离。"""
+    del isolated_home
+    started = threading.Event()
+    release = threading.Event()
+
+    def script(_messages: list[dict[str, Any]], _index: int) -> ScriptedStep:
+        return ScriptedStep(chunks=("Synthetic running",), on_started=started,
+                            wait_before_complete=release)
+
+    server = LiveWebE2EServer(tmp_path, script_fn=script)
+    session = server.store.create(server.root)
+    session.set_title("Synthetic UI contract")
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            for width, height in [(1440, 900), (1024, 768), (901, 768), (900, 768),
+                                  (390, 844), (320, 720)]:
+                touch = width <= 900
+                context = browser.new_context(
+                    viewport={"width": width, "height": height},
+                    has_touch=touch, is_mobile=width <= 640, reduced_motion="reduce",
+                )
+                page = context.new_page()
+                errors, page_errors, _ = _login_and_wait_hello(
+                    page, server.base_url, server.token
+                )
+                prompt = page.locator("textarea.prompt:visible").first
+                prompt.fill("Synthetic draft")
+                page.wait_for_timeout(100)
+                result = page.evaluate("""() => {
+                    const stage = document.querySelector('#center-stage').getBoundingClientRect();
+                    const panel = [...document.querySelectorAll('#left-sidebar,#right-sidebar')]
+                      .filter(el => !el.inert).map(el => el.getBoundingClientRect().right);
+                    const buttons = [...document.querySelectorAll('.composer-bar button')]
+                      .filter(el => !el.hidden && el.getClientRects().length &&
+                        getComputedStyle(el).visibility === 'visible');
+                    return { center: stage.width, rightmost: Math.max(0,...panel),
+                      buttons: buttons.map(el => {
+                        const r = el.getBoundingClientRect();
+                        const hit = document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+                        return {label:el.getAttribute('aria-label')||el.title,
+                          w:r.width,h:r.height,inside:r.left >= stage.left-1 &&
+                            r.right <= stage.right+1 && r.top>=0 && r.bottom<=innerHeight+1,
+                          hit:hit===el||el.contains(hit)};
+                      })};
+                }""")
+                assert result["center"] >= (480 if width > 900 else width - 1), result
+                assert result["rightmost"] <= width + 1, result
+                assert result["buttons"], result
+                assert all(row["inside"] for row in result["buttons"]), result
+                minimum = 44 if touch else 24
+                assert all(
+                    row["w"] >= minimum - 0.5 and row["h"] >= minimum - 0.5
+                    for row in result["buttons"]
+                ), result
+                assert any(row["label"] == "发送" and row["hit"] for row in result["buttons"])
+                if width == 1440:
+                    splitter = page.locator("#left-splitter")
+                    splitter.focus()
+                    splitter.press("ArrowRight")
+                    preferred = page.locator("#left-sidebar").evaluate(
+                        "(el) => el.getBoundingClientRect().width"
+                    )
+                    toggle = page.locator("#left-drawer-toggle")
+                    toggle.click()
+                    toggle.click()
+                    assert page.locator("#left-sidebar").evaluate(
+                        "(el) => el.getBoundingClientRect().width"
+                    ) == preferred
+                    page.set_viewport_size({"width": 901, "height": 768})
+                    page.wait_for_timeout(100)
+                    page.set_viewport_size({"width": 1440, "height": 900})
+                    page.wait_for_timeout(100)
+                    assert page.locator("#left-sidebar").evaluate(
+                        "(el) => el.getBoundingClientRect().width"
+                    ) == preferred
+                    overview = page.locator(".welcome-overview-disclosure")
+                    assert overview.count() and not overview.evaluate("(el) => el.open")
+                    overview.locator("summary").click()
+                    playwright_sync.expect(page.locator(".welcome-kpis")).to_be_visible()
+                if width == 390:
+                    left = page.locator("#left-drawer-toggle")
+                    left.click()
+                    drawer = page.get_by_role("dialog", name="项目与会话")
+                    playwright_sync.expect(drawer).to_be_visible()
+                    playwright_sync.expect(
+                        drawer.get_by_role("button", name="关闭项目与会话")
+                    ).to_be_focused()
+                    assert page.locator("#center-stage").evaluate("(el) => el.inert")
+                    assert page.locator("#topbar").evaluate("(el) => el.inert")
+                    for _ in range(30):
+                        page.keyboard.press("Tab")
+                        assert drawer.evaluate("(el) => el.contains(document.activeElement)")
+                    page.keyboard.press("Escape")
+                    playwright_sync.expect(left).to_be_focused()
+                    playwright_sync.expect(left).to_have_attribute("aria-expanded", "false")
+                    assert not page.locator("#center-stage").evaluate("(el) => el.inert")
+                    assert prompt.input_value() == "Synthetic draft"
+                    # Touch clients intentionally use Enter for newline.
+                    page.get_by_role("button", name="发送", exact=True).click()
+                    assert started.wait(timeout=8)
+                    stop = page.get_by_role("button", name="停止当前回合", exact=True)
+                    playwright_sync.expect(stop).to_be_visible()
+                    rect = stop.bounding_box()
+                    assert rect and rect["width"] >= 44 and rect["height"] >= 44
+                    stop.click()
+                    deadline = time.monotonic() + 8
+                    while server.running_views() and time.monotonic() < deadline:
+                        page.wait_for_timeout(50)
+                    assert not server.running_views()
+                assert errors == [] and page_errors == []
+                context.close()
+            browser.close()
+    finally:
+        release.set()
+        server.stop()
+
+
+def test_web_ui_contract_skin_settings_navigation(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """A04/A05/A11：14 个真实皮肤/尺寸组合，设置名称、分组与焦点恢复。"""
+    del isolated_home
+    server = LiveWebE2EServer(tmp_path)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            for width, height in [(1440, 900), (390, 844)]:
+                context = browser.new_context(
+                    viewport={"width": width, "height": height},
+                    has_touch=width == 390, is_mobile=width == 390,
+                    reduced_motion="reduce",
+                )
+                page = context.new_page()
+                errors, page_errors, _ = _login_and_wait_hello(
+                    page, server.base_url, server.token
+                )
+                theme = page.locator('#topbar [data-hint="theme"]')
+                for index in range(7):
+                    theme.click()
+                    options = page.locator(".skin-menu button.skin-option")
+                    playwright_sync.expect(options).to_have_count(7)
+                    options.nth(index).click()
+                    settings = page.locator('#topbar [data-hint="settings"]')
+                    settings.click()
+                    box = page.get_by_role("dialog", name="设置", exact=True)
+                    playwright_sync.expect(box).to_be_visible()
+                    if width == 390:
+                        group = box.get_by_label("设置分类", exact=True)
+                        group.select_option("外观与身份")
+                        playwright_sync.expect(
+                            box.get_by_label("分类内设置", exact=True)
+                        ).to_have_value("身份")
+                        group.select_option("安全与隐私")
+                        sub = box.get_by_label("分类内设置", exact=True)
+                        sub.select_option("隐私与脱敏")
+                        playwright_sync.expect(
+                            box.get_by_text("模型请求隐私代理", exact=True)
+                        ).to_be_visible()
+                        assert box.evaluate(
+                            "(el) => Math.abs(el.getBoundingClientRect().width-innerWidth)<=1"
+                        )
+                    else:
+                        selected = box.get_by_role("button", name="模型与网络", exact=True)
+                        playwright_sync.expect(selected).to_have_attribute("aria-current", "page")
+                        box.get_by_role("button", name="身份", exact=True).click()
+                        playwright_sync.expect(
+                            box.get_by_role("button", name="身份", exact=True)
+                        ).to_have_attribute("aria-current", "page")
+                    box.get_by_role("button", name="取消", exact=True).click()
+                    playwright_sync.expect(box).to_have_count(0)
+                    playwright_sync.expect(settings).to_be_focused()
+                assert errors == [] and page_errors == []
+                context.close()
             browser.close()
     finally:
         server.stop()

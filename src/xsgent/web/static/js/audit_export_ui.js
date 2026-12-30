@@ -2,6 +2,7 @@
 import { auditExportReducer, buildExportPayload, createInitialAuditExportState, describeExportProgress } from "./audit_export_state.js";
 import { h, icon, makeDialogDraggable } from "./util.js";
 import { mountRedactPreview } from "./redact_preview.js";
+import { confirmBox } from "./dialogs.js";
 
 const EXPORT_SECTIONS = [
   { key: "model", label: "模型审计", desc: "Token、耗时、工具与模型对比" },
@@ -448,11 +449,12 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
   }
 
   async function downloadArchive(row) {
-    if (archiveBusy || !window.confirm(
+    if (archiveBusy || !await confirmBox(
       row.content_mode === "full_text"
         ? "档案含脱敏正文，使用生成时的规则，仍可能存在敏感信息。确认下载？"
-        : "这是按生成时规则脱敏的旧档案，确认下载？"
-    )) return;
+        : "这是按生成时规则脱敏的旧档案，确认下载？",
+      "确认下载", { danger: false, title: "下载导出档案" },
+    ) || disposed || archiveBusy) return;
     archiveBusy = true;
     archiveError = false;
     archiveMessage = "正在校验并下载档案…";
@@ -472,9 +474,9 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
   }
 
   async function deleteArchive(row) {
-    if (archiveBusy || !window.confirm(row.status === "unreadable"
+    if (archiveBusy || !await confirmBox(row.status === "unreadable"
       ? "删除此不可读取的导出档案？此操作不可撤销，不会删除原始会话。"
-      : `删除此导出档案（${formatBytes(row.size_bytes)}）？此操作不可撤销，不会删除原始会话。`)) return;
+      : `删除此导出档案（${formatBytes(row.size_bytes)}）？此操作不可撤销，不会删除原始会话。`, "确认删除", { title: "删除导出档案" }) || disposed || archiveBusy) return;
     archiveBusy = true;
     archiveError = false;
     archiveMessage = "";
@@ -817,7 +819,7 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
           `另有 ${archiveUnavailable.length} 个不可读取档案，已保留，未自动删除。`) : null,
         ...archiveUnavailable.map((row) => h("div.audit-export-row", {},
           h("strong", {}, `不可读取的档案 · ${row.archiveId.slice(0, 8)}`),
-          button("删除不可读档案", () => deleteArchive(row), archiveBusy),
+          button("删除不可读档案", () => deleteArchive(row), archiveBusy, "danger"),
         )),
         archiveMessage ? h("p.audit-export-status" + (archiveError ? ".error" : ""), { role: "status" }, archiveMessage) : null,
         ...rows.map((row) => h("div.audit-export-row", {},
@@ -825,7 +827,7 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
           h("span.dim", {}, `${formatLocalDate(new Date(row.createdAt))} ${new Date(row.createdAt).toLocaleTimeString()} · ${formatBytes(row.size_bytes)} · ${row.content_mode === "full_text" ? "含正文" : "仅统计"} · ${row.redact_profile === "strict" ? "严格" : "标准"}`),
           h("div.audit-export-actions", {},
             button("下载档案", () => downloadArchive(row), archiveBusy),
-            button("删除档案", () => deleteArchive(row), archiveBusy)),
+            button("删除档案", () => deleteArchive(row), archiveBusy, "danger")),
         )),
         !rows.length && !archiveBusy ? h("p.dim", {}, "暂无导出记录。") : null,
       ),
@@ -870,15 +872,15 @@ export function createAuditExportView({ getSessionId = () => "" } = {}) {
     const tabs = h("div.audit-export-tabs", {},
       h("div.segments", {},
         h("button" + (activeTab === "export" ? ".active" : ""), {
-          type: "button",
+          type: "button", "aria-pressed": String(activeTab === "export"),
           onclick: () => { activeTab = "export"; render(); },
         }, "导出日志"),
         h("button" + (activeTab === "archives" ? ".active" : ""), {
-          type: "button",
+          type: "button", "aria-pressed": String(activeTab === "archives"),
           onclick: () => { activeTab = "archives"; render(); void loadArchives(); },
         }, "导出记录"),
         h("button" + (activeTab === "rules" ? ".active" : ""), {
-          type: "button",
+          type: "button", "aria-pressed": String(activeTab === "rules"),
           onclick: () => { activeTab = "rules"; render(); },
         }, "敏感词库与试测"),
       ),

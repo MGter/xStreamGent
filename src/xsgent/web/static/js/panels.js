@@ -647,7 +647,7 @@ function sessionRow(row, { pinnedSection = false, pinnedIds = new Set(), draggab
     { icon: "edit", label: "重命名", onclick: rename },
     { icon: "layout", label: "在旁边打开", onclick: () => hooks.openBeside(row.id) },
     { icon: "copy", label: "复制会话 ID", hint: row.id, onclick: () => copyText(row.id) },
-    { icon: "trash", label: "删除会话", onclick: remove },
+    { icon: "trash", label: "删除会话", danger: true, onclick: remove },
   ]));
   const isPinned = pinnedIds.has(row.id);
   const actions = [];

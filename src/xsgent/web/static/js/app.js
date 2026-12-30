@@ -21,6 +21,7 @@ import { agentsPanel, disposeSubagents, filesPanel, focusSessionSearch, focusSub
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, pathBaseName, store, toast, worksInTerminal } from "./util.js";
 import { invalidateWelcomeCache, syncWelcomeGreeting } from "./welcome.js";
+import { dockedLayout, MIN_CHAT_WIDTH } from "./ui_layout_state.js";
 
 const narrow = matchMedia("(max-width: 900px)");
 const subagents = new Map(); // 会话 id → 子代理行
@@ -75,14 +76,16 @@ let switchingSession = false; // 切会话期间抑制 onPanelChange / applyShel
 let lastSidebarSessionId = "";
 let lastSidebarClickAt = 0;
 
-// 三栏折叠/展开与宽度状态（默认启动及关闭后重开均恢复左右等宽 380px）
-const DEFAULT_SIDE_WIDTH = 380;
+// 三栏：桌面开关/首选宽度与实际可停靠状态分开，窄屏抽屉是临时展示。
 const ui = {
-  leftOpen: store("left-open") ?? !narrow.matches,
-  rightOpen: store("right-open") ?? !narrow.matches,
+  leftOpen: !narrow.matches && (store("left-open") ?? true),
+  rightOpen: !narrow.matches && (store("right-open") ?? true),
+  leftWanted: store("left-open") ?? true,
+  rightWanted: store("right-open") ?? true,
   rightMax: false,
-  leftWidth: DEFAULT_SIDE_WIDTH,
-  rightWidth: DEFAULT_SIDE_WIDTH,
+  leftWidth: Number(store("left-width")) || 300,
+  rightWidth: Number(store("right-width")) || 340,
+  prefer: "left",
 };
 
 const leftSidebar = $("#left-sidebar");
@@ -92,6 +95,12 @@ const rightSplitter = $("#right-splitter");
 const rightSidebar = $("#right-sidebar");
 const backdrop = $("#shell-backdrop");
 const shell = $("#shell");
+const topbar = $("#topbar");
+let activeDrawer = null;
+let drawerReturn = null;
+const drawerHeader = (label, close) => h("header.drawer-header", {},
+  h("b", {}, label), h("span.spacer"), iconButton("close", `关闭${label}`, close, "drawer-close"));
+
 
 const chats = () => layout.ofType("chat").map((pane) => pane.instance);
 state.titleOf = (id) => chats().find((chat) => chat.session === id)?.meta?.title ?? "新会话";
@@ -354,7 +363,8 @@ const footerEnvBtn = h("button.side-footer-env", {
 const sideFooter = h("div.side-footer", {},
   h("div.side-footer-version-row", {}, footerEnvBtn, footerVersion));
 
-leftSidebar.replaceChildren(sessionsPanel, sideFooter);
+leftSidebar.replaceChildren(drawerHeader("项目与会话", () => setLeftOpen(false)), sessionsPanel, sideFooter);
+rightSidebar.prepend(drawerHeader("工具面板", () => setRightOpen(false)));
 
 function updateSidebarFooter() {
   const version = state.hello?.version ?? "";
@@ -376,54 +386,107 @@ function updateSidebarFooter() {
 
 // ---- 三栏状态同步与拖动调整 -----------------------------------------------------
 
-function applyShellState() {
+function applyShellState({ resizeOnly = false } = {}) {
+  const beforeLeft = ui.leftOpen, beforeRight = ui.rightOpen;
   const isNarrow = narrow.matches;
-  if (isNarrow && ui.leftOpen && ui.rightOpen) {
-    ui.leftOpen = false;
+  if (isNarrow && ui.leftOpen && ui.rightOpen) ui.leftOpen = false;
+  const dock = isNarrow ? null : dockedLayout(shell.clientWidth || innerWidth, {
+    leftOpen: ui.leftWanted, rightOpen: ui.rightWanted,
+    leftWidth: ui.leftWidth, rightWidth: ui.rightWidth, prefer: ui.prefer,
+  });
+  if (dock) {
+    ui.leftOpen = dock.leftOpen;
+    ui.rightOpen = dock.rightOpen || ui.rightMax;
   }
-  leftSidebar.style.width = `${ui.leftWidth}px`;
-  rightSidebar.style.width = `${ui.rightWidth}px`;
-  if (isNarrow) {
-    // 窄屏下保留节点参与 GPU transform 滑入/滑出动画，关闭时设为 inert 避免误触与焦点穿透
-    leftSidebar.hidden = false;
-    rightSidebar.hidden = false;
-    backdrop.hidden = false;
-    leftSidebar.classList.remove("is-collapsed");
-    rightSidebar.classList.remove("is-collapsed");
-    leftSidebar.classList.toggle("drawer-open", ui.leftOpen);
-    rightSidebar.classList.toggle("drawer-open", ui.rightOpen);
-    backdrop.classList.toggle("drawer-open", ui.leftOpen || ui.rightOpen);
-    leftSidebar.inert = !ui.leftOpen;
-    rightSidebar.inert = !ui.rightOpen;
-    leftSidebar.setAttribute("aria-hidden", String(!ui.leftOpen));
-    rightSidebar.setAttribute("aria-hidden", String(!ui.rightOpen));
-  } else {
-    // 桌面端保留节点并切换 is-collapsed，实现左右侧栏平滑展开/收起
-    leftSidebar.hidden = false;
-    rightSidebar.hidden = false;
-    leftSidebar.classList.remove("drawer-open");
-    rightSidebar.classList.remove("drawer-open");
-    backdrop.classList.remove("drawer-open");
-    leftSidebar.classList.toggle("is-collapsed", !ui.leftOpen);
-    rightSidebar.classList.toggle("is-collapsed", !ui.rightOpen);
-    leftSidebar.inert = !ui.leftOpen;
-    rightSidebar.inert = !ui.rightOpen;
-    leftSidebar.setAttribute("aria-hidden", String(!ui.leftOpen));
-    rightSidebar.setAttribute("aria-hidden", String(!ui.rightOpen));
-    backdrop.hidden = true;
+  leftSidebar.style.width = `${dock?.leftWidth || ui.leftWidth}px`;
+  rightSidebar.style.width = `${dock?.rightWidth || ui.rightWidth}px`;
+  const previousDrawer = activeDrawer;
+  activeDrawer = isNarrow ? (ui.leftOpen ? leftSidebar : ui.rightOpen ? rightSidebar : null) : null;
+  if (!previousDrawer && activeDrawer) {
+    const focused = document.activeElement;
+    drawerReturn = {
+      element: focused instanceof HTMLElement ? focused : null,
+      toggle: activeDrawer === leftSidebar ? "left-drawer-toggle" : "right-drawer-toggle",
+    };
   }
-  leftSplitter.hidden = !ui.leftOpen;
-  rightSplitter.hidden = !ui.rightOpen || ui.rightMax;
+  for (const [panel, open] of [[leftSidebar, ui.leftOpen], [rightSidebar, ui.rightOpen]]) {
+    panel.hidden = false;
+    panel.classList.toggle("drawer-open", isNarrow && open);
+    panel.classList.toggle("is-collapsed", !isNarrow && !open);
+    panel.inert = !open;
+    panel.setAttribute("aria-hidden", String(!open));
+    if (activeDrawer === panel) {
+      panel.setAttribute("role", "dialog");
+      panel.setAttribute("aria-modal", "true");
+    } else {
+      panel.removeAttribute("role");
+      panel.removeAttribute("aria-modal");
+    }
+  }
+  // 窄屏抽屉是模态交互区；桌面停靠面板仍为非模态。
+  topbar.inert = !!activeDrawer;
+  centerStage.inert = !!activeDrawer || (!isNarrow && ui.rightMax);
+  backdrop.hidden = !isNarrow;
+  backdrop.classList.toggle("drawer-open", !!activeDrawer);
+  leftSplitter.hidden = isNarrow || !ui.leftOpen || ui.rightMax;
+  rightSplitter.hidden = isNarrow || !ui.rightOpen || ui.rightMax;
   const maxActive = ui.rightOpen && ui.rightMax && !isNarrow;
   shell.classList.toggle("right-max", maxActive);
   inspector.setMaximized(maxActive);
   if (!switchingSession) {
     if (ui.rightOpen) inspector.syncTerminals();
-    if (ui.rightOpen && filesPanel.isConnected && root !== state.meta?.root) loadRoot();
-    if (ui.rightOpen && gitPanel.isConnected) refreshGit();
-    drawTopbar();
+    if (!resizeOnly || beforeLeft !== ui.leftOpen || beforeRight !== ui.rightOpen) {
+      if (ui.rightOpen && filesPanel.isConnected && root !== state.meta?.root) loadRoot();
+      if (ui.rightOpen && gitPanel.isConnected) refreshGit();
+      drawTopbar();
+    }
+  }
+  if (activeDrawer && activeDrawer !== previousDrawer) {
+    const target = activeDrawer;
+    requestAnimationFrame(() => {
+      if (activeDrawer === target && !document.querySelector("dialog[open]") &&
+          !target.contains(document.activeElement)) {
+        target.querySelector(".drawer-close")?.focus({ preventScroll: true });
+      }
+    });
+  } else if (previousDrawer && !activeDrawer) {
+    const returnTo = drawerReturn;
+    drawerReturn = null;
+    // 顶栏会重新绘制，优先解析新控件；如果业务已把焦点移到输入框则不抢回。
+    if (!document.querySelector("dialog[open]") &&
+        (previousDrawer.contains(document.activeElement) || document.activeElement === document.body)) {
+      const target = returnTo?.element?.isConnected && !returnTo.element.closest("[inert]")
+        ? returnTo.element : document.getElementById(returnTo?.toggle ?? "");
+      target?.focus({ preventScroll: true });
+    }
   }
 }
+
+function dismissDrawer() {
+  if (activeDrawer === leftSidebar) setLeftOpen(false);
+  else if (activeDrawer === rightSidebar) setRightOpen(false);
+}
+
+// 捕获阶段处理抽屉退出及 Tab 循环；独立原生模态/菜单的键盘行为由其自身负责。
+document.addEventListener("keydown", (event) => {
+  if (!activeDrawer || event.isComposing || document.querySelector("dialog[open], :popover-open") ||
+      event.ctrlKey || event.altKey || event.metaKey) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    dismissDrawer();
+  } else if (event.key === "Tab") {
+    const items = [...activeDrawer.querySelectorAll("button, a[href], input, select, textarea, [tabindex]")]
+      .filter(el => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length &&
+        !el.closest("[hidden], [inert]") && getComputedStyle(el).visibility === "visible");
+    if (!items.length) return;
+    const first = items[0], last = items.at(-1), focused = document.activeElement;
+    if (!activeDrawer.contains(focused) || (event.shiftKey ? focused === first : focused === last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus({ preventScroll: true });
+    }
+  }
+}, true);
 
 rightSidebar.addEventListener("transitionend", (event) => {
   if (event.target === rightSidebar && event.propertyName === "width" && ui.rightOpen) {
@@ -433,12 +496,13 @@ rightSidebar.addEventListener("transitionend", (event) => {
 requestAnimationFrame(() => requestAnimationFrame(() => shell.classList.add("shell-ready")));
 
 function setLeftOpen(open) {
-  const wasOpen = ui.leftOpen;
-  ui.leftOpen = store("left-open", Boolean(open));
-  if (!wasOpen && ui.leftOpen) {
-    ui.leftWidth = DEFAULT_SIDE_WIDTH;
+  if (narrow.matches) {
+    ui.leftOpen = Boolean(open);
+    if (ui.leftOpen) ui.rightOpen = false;
+  } else {
+    ui.leftWanted = store("left-open", Boolean(open));
+    if (open) ui.prefer = "left";
   }
-  if (narrow.matches && ui.leftOpen) ui.rightOpen = false;
   applyShellState();
 }
 
@@ -451,29 +515,30 @@ function noteRightVisible(wasOpen) {
 
 function setRightOpen(open) {
   const wasOpen = ui.rightOpen;
-  ui.rightOpen = store("right-open", Boolean(open));
-  if (!ui.rightOpen) ui.rightMax = false;
-  else if (!wasOpen) ui.rightWidth = DEFAULT_SIDE_WIDTH;
-  if (narrow.matches && ui.rightOpen) ui.leftOpen = false;
-  if (ready && state.meta?.id) inspector.recordOpenState(ui.rightOpen);
+  if (narrow.matches) {
+    ui.rightOpen = Boolean(open);
+    if (ui.rightOpen) ui.leftOpen = false;
+  } else {
+    ui.rightWanted = store("right-open", Boolean(open));
+    if (open) ui.prefer = "right";
+  }
+  if (!open) ui.rightMax = false;
+  if (!narrow.matches && ready && state.meta?.id) inspector.recordOpenState(Boolean(open));
   applyShellState();
   noteRightVisible(wasOpen);
 }
 
 function setRightMax(max) {
   const wasOpen = ui.rightOpen;
-  if (max && !ui.rightOpen) ui.rightOpen = true;
+  if (narrow.matches) return;
+  if (max) { ui.rightWanted = true; ui.prefer = "right"; }
   ui.rightMax = Boolean(max);
   applyShellState();
   if (ui.rightOpen) inspector.syncTerminals();
   noteRightVisible(wasOpen);
 }
 
-backdrop.addEventListener("click", () => {
-  ui.leftOpen = false;
-  ui.rightOpen = false;
-  applyShellState();
-});
+backdrop.addEventListener("click", dismissDrawer);
 
 bindMobileSwipe({
   narrow,
@@ -491,14 +556,14 @@ bindMobileSwipe({
 bindSplitter(leftSplitter, leftSidebar, {
   side: "left",
   min: 210,
-  max: 480,
+  max: () => Math.min(480, shell.clientWidth - MIN_CHAT_WIDTH - 8 - (ui.rightOpen ? rightSidebar.offsetWidth : 0)),
   storageKey: "left-width",
   onResize: (w) => { ui.leftWidth = w; },
 });
 bindSplitter(rightSplitter, rightSidebar, {
   side: "right",
   min: 280,
-  max: Math.max(420, Math.floor(innerWidth * 0.72)),
+  max: () => shell.clientWidth - MIN_CHAT_WIDTH - 8 - (ui.leftOpen ? leftSidebar.offsetWidth : 0),
   storageKey: "right-width",
   onResize: (w) => { ui.rightWidth = w; inspector.syncTerminals(); },
 });
@@ -508,11 +573,16 @@ narrow.addEventListener("change", () => {
     ui.leftOpen = false;
     ui.rightOpen = false;
     ui.rightMax = false;
-  } else {
-    ui.leftOpen = store("left-open") ?? true;
-    ui.rightOpen = store("right-open") ?? true;
   }
   applyShellState();
+});
+let resizeFrame = 0;
+addEventListener("resize", () => {
+  if (resizeFrame) return;
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = 0;
+    if (!narrow.matches) applyShellState({ resizeOnly: true });
+  });
 });
 
 // ---- 顶栏（反重力极简风格） -----------------------------------------------------
@@ -580,7 +650,11 @@ async function openSkinMenu(anchor) {
         box.hidePopover();
         openPresetManagerDialog({ initialTab: "skins" });
       },
-    }, icon("layout"), h("span", {}, "管理外观预设…")));
+    }, icon("layout"), h("span", {}, "管理外观预设…")),
+    h("button.skin-manage-btn", {
+      type: "button", role: "menuitem",
+      onclick: () => { box.hidePopover(); openAvatarDialog("user"); },
+    }, icon("camera"), h("span", {}, "设置头像与角色身份…")));
   const entries = [...box.querySelectorAll("button")];
   box.addEventListener("keydown", (event) => {
     const at = entries.indexOf(document.activeElement);
@@ -645,6 +719,12 @@ function drawTopbar() {
     () => setRightOpen(!ui.rightOpen),
     ui.rightOpen ? "active" : ""
   );
+  leftToggle.id = "left-drawer-toggle";
+  leftToggle.setAttribute("aria-controls", "left-sidebar");
+  leftToggle.setAttribute("aria-expanded", String(ui.leftOpen));
+  rightToggle.id = "right-drawer-toggle";
+  rightToggle.setAttribute("aria-controls", "right-sidebar");
+  rightToggle.setAttribute("aria-expanded", String(ui.rightOpen));
   const splitMenu = iconButton("layout", "分屏与布局", (event) => openMenu(event.currentTarget, [
     { icon: "plus", label: "新会话", onclick: () => { const c = targetChat(); layout.focus(c.pane.id); c.newSession(); } },
     { icon: "folder", label: "在其他目录新建会话…", onclick: () => newSessionIn() },
@@ -656,13 +736,14 @@ function drawTopbar() {
     { icon: "sidebarRight", label: ui.rightOpen ? "收起右侧栏" : "展开右侧栏", onclick: () => setRightOpen(!ui.rightOpen) },
     { icon: "terminal", label: "打开右侧终端", onclick: () => openRightTab("terminal", true) },
   ]), "top-hide-sm");
+  splitMenu.setAttribute("aria-haspopup", "menu");
+  splitMenu.setAttribute("aria-expanded", "false");
   const suggestState = chat?.suggestState?.() ?? { enabled: true, global: true, override: null, hasBatch: false, dismissed: false };
   const suggestActive = suggestState.enabled && !suggestState.dismissed;
   const moreChat = iconButton("more", "当前对话操作", (event) => {
     const anchor = event.currentTarget;
     openMenu(anchor, [
       { icon: "edit", label: "重命名会话", onclick: renameCurrent },
-      { icon: "camera", label: "设置头像与角色身份…", onclick: () => openAvatarDialog("user") },
       { icon: chat?.hideProcess ? "layers" : "chat", label: chat?.hideProcess ? "显示运行过程" : "只看对话（隐藏运行过程）", onclick: () => chat?.setProcessHidden(!chat.hideProcess) },
       { icon: chat?.hideThinking ? "eye" : "eyeOff", label: chat?.hideThinking ? "显示思考过程" : "折叠思考过程", onclick: () => chat?.setThinkingHidden(!chat.hideThinking) },
       { icon: "sparkles", label: suggestActive ? "管理下一问建议（已开启）" : "打开/管理下一问建议", onclick: () => chat?.openSuggestMenu(anchor) },
@@ -672,7 +753,12 @@ function drawTopbar() {
     ]);
   });
 
-  $("#topbar").replaceChildren(
+  moreChat.setAttribute("aria-haspopup", "menu");
+  moreChat.setAttribute("aria-expanded", "false");
+  const oldFocus = topbar.contains(document.activeElement) ? document.activeElement : null;
+  const oldFocusId = oldFocus?.id;
+  const oldFocusHint = oldFocus?.dataset.hint;
+  topbar.replaceChildren(
     h("div.top-cluster", {}, leftToggle, splitMenu),
     h("div.breadcrumb", {},
       h("span.bc-project", { title: meta?.root ?? "" }, projectNameOf(meta)),
@@ -686,6 +772,11 @@ function drawTopbar() {
       iconButton("palette", labelled("theme", `切换皮肤（当前：${skin.name}）`), (event) => openSkinMenu(event.currentTarget), "", "theme"),
       iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true), "", "settings"),
       rightToggle));
+  if (oldFocus && !topbar.inert) {
+    const replacement = oldFocusId ? document.getElementById(oldFocusId)
+      : oldFocusHint ? [...topbar.querySelectorAll("[data-hint]")].find(el => el.dataset.hint === oldFocusHint) : null;
+    replacement?.focus({ preventScroll: true });
+  }
 }
 
 function setTheme(theme) {
@@ -869,9 +960,10 @@ function applyActive(sessionChanged) {
   switchingSession = true;
   try {
     if (ready && previous?.id !== meta.id) {
-      const nextState = inspector.switchSession(meta.id, { defaultOpen: store("right-open") ?? !narrow.matches });
+      const nextState = inspector.switchSession(meta.id, { defaultOpen: store("right-open") ?? true });
       layoutChanged = Boolean(nextState.layoutChanged);
-      ui.rightOpen = narrow.matches ? false : Boolean(nextState.open);
+      ui.rightWanted = Boolean(nextState.open);
+      if (narrow.matches) ui.rightOpen = false;
       ui.rightMax = false;
       applyShellState();
     }
