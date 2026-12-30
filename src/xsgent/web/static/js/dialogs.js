@@ -44,12 +44,12 @@ import { $, attempt, diffView, h, highlight, icon, iconButton, isFunctionKey, ke
  * 打开一个模态框；返回 dialog 元素，关闭时自动移除并调用 onclose(returnValue)。
  * guard() 返回 false 时不关（有未保存的修改）；dismiss 为真时点窗口外面也关闭。
  */
-export function modal(title, body, { className = "", buttons = [], onclose, guard = null, dismiss = false } = {}) {
+export function modal(title, body, { className = "", buttons = [], onclose, guard = null, dismiss = false, draggable = true } = {}) {
   const header = h("header", {}, h("b", {}, title), h("span.spacer"), iconButton("close", "关闭（Esc）", () => box.leave()));
-  const box = h("dialog" + (className && "." + className), {},
+  const box = h("dialog" + (className && "." + className.trim().replace(/\s+/g, ".")), {},
     header,
     h("div.dialog-body", {}, ...body), buttons.length ? h("footer", {}, ...buttons) : null);
-  makeDialogDraggable(box, header);
+  if (draggable) makeDialogDraggable(box, header);
   let asking = false;
   box.leave = async () => {
     if (asking) return;

@@ -215,3 +215,31 @@ export function buildInstallOperationId(nowMs = Date.now(), randomHex = "") {
   const suffix = randomHex || Math.random().toString(16).slice(2, 10);
   return `web-upd-${nowMs}-${suffix}`;
 }
+
+export function formatInstallModeSummary(installMode, gitDev = null) {
+  if (installMode === "managed") {
+    return { title: "受管安装", sub: "支持原子切换" };
+  }
+  if (gitDev?.available) {
+    return { title: "源码工作树", sub: "手动同步更新" };
+  }
+  if (installMode === "editable") {
+    return { title: "开发模式", sub: "本地可编辑环境" };
+  }
+  if (installMode === "package") {
+    return { title: "包管理安装", sub: "仅查看状态" };
+  }
+  return { title: "标准环境", sub: "非受管运行" };
+}
+
+export function formatProxySummary(proxyUrl) {
+  const trimmed = String(proxyUrl || "").trim();
+  if (!trimmed) return "未配置";
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.host || trimmed;
+  } catch {
+    return trimmed;
+  }
+}
+

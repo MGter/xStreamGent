@@ -12,6 +12,8 @@ const {
   applyUpdateStatusPayload,
   reduceUpdateAction,
   formatUpdatePhaseLabel,
+  formatInstallModeSummary,
+  formatProxySummary,
   deriveUpdateButtons,
   buildInstallOperationId,
 } = await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
@@ -135,3 +137,13 @@ test("old bootstrap and cleared candidate never enable new mutation", () => {
   assert.equal(deriveUpdateButtons(cleared).canPreviewInstall, false);
   assert.equal(deriveUpdateButtons(cleared).canDevInstall, false);
 });
+
+test("formatInstallModeSummary and formatProxySummary produce readable drawer labels", () => {
+  assert.deepEqual(formatInstallModeSummary("managed"), { title: "受管安装", sub: "支持原子切换" });
+  assert.deepEqual(formatInstallModeSummary("editable", { available: true }), { title: "源码工作树", sub: "手动同步更新" });
+  assert.deepEqual(formatInstallModeSummary("unknown"), { title: "标准环境", sub: "非受管运行" });
+  assert.equal(formatProxySummary(""), "未配置");
+  assert.equal(formatProxySummary("http://127.0.0.1:7890"), "127.0.0.1:7890");
+  assert.equal(formatProxySummary("http://[::1]:10808/"), "[::1]:10808");
+});
+

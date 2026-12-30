@@ -22,3 +22,15 @@ test("external preview must have a sufficiently long token and every route check
   assert.equal(access.previewAuthorized({ headers: { authorization: "Bearer " + token } }), true);
   assert.equal(access.previewOriginAllowed({ headers: { host: "preview.example", origin: "https://evil.example" } }, true), false);
 });
+
+test("managed preview allows exact HTTPS trustedOrigin while still blocking foreign hosts and origins", () => {
+  const access = createPreviewAccess("0.0.0.0", "", { trustedOrigin: "https://ais-dev-demo.us-east1.run.app" });
+  const req = (host, origin) => ({ headers: { host, origin } });
+  assert.equal(access.previewOriginAllowed(req("127.0.0.1:3000")), true);
+  assert.equal(access.previewOriginAllowed(req("ais-dev-demo.us-east1.run.app")), true);
+  assert.equal(access.previewOriginAllowed(req("ais-dev-demo.us-east1.run.app", "https://ais-dev-demo.us-east1.run.app"), true), true);
+  assert.equal(access.previewOriginAllowed(req("127.0.0.1:3000", "https://ais-dev-demo.us-east1.run.app"), true), true);
+  assert.equal(access.previewOriginAllowed(req("evil.example")), false);
+  assert.equal(access.previewOriginAllowed(req("ais-dev-demo.us-east1.run.app", "https://evil.example"), true), false);
+  assert.throws(() => createPreviewAccess("0.0.0.0", "", { trustedOrigin: "http://insecure.example" }));
+});

@@ -13,10 +13,18 @@ import { createPreviewAccess } from "./preview_access.mjs";
 
 const execFileAsync = promisify(execFile);
 
-const PORT = Number(process.env.PORT || 3000);
-const HOST = process.env.HOST || "127.0.0.1";
+const IS_MANAGED_PREVIEW = Boolean(process.env.K_SERVICE && process.env.APP_URL);
+const PORT = Number(
+  process.env.XSGENT_PREVIEW_PORT
+  ?? (IS_MANAGED_PREVIEW && (!process.env.PORT || process.env.PORT === "8080") ? 3000 : process.env.PORT || 3000)
+);
+const HOST = process.env.HOST || (IS_MANAGED_PREVIEW ? "0.0.0.0" : "127.0.0.1");
 const PREVIEW_TOKEN = process.env.XSGENT_PREVIEW_TOKEN || "";
-const { previewOriginAllowed, previewTokenMatches, previewAuthorized } = createPreviewAccess(HOST, PREVIEW_TOKEN);
+const { previewOriginAllowed, previewTokenMatches, previewAuthorized } = createPreviewAccess(
+  HOST,
+  PREVIEW_TOKEN,
+  IS_MANAGED_PREVIEW ? { trustedOrigin: process.env.APP_URL } : {},
+);
 const WORKSPACE_ROOT = path.resolve(process.env.XSGENT_ROOT || process.cwd());
 const STATIC_DIR = path.resolve(WORKSPACE_ROOT, "src/xsgent/web/static");
 const APP_VERSION = "0.31.0";

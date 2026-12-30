@@ -1,18 +1,35 @@
 import crypto from "node:crypto";
 
-export function createPreviewAccess(host, token = "") {
+function parseTrustedOriginHost(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return "";
+    return parsed.host.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+export function createPreviewAccess(host, token = "", options = {}) {
   const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
-  if ((!LOCAL_HOSTS.has(host) || token) && !/^[A-Za-z0-9_-]{32,256}$/.test(token)) {
+  const trustedHost = parseTrustedOriginHost(options?.trustedOrigin);
+  const managedOrigin = Boolean(trustedHost && !token);
+  if (((!LOCAL_HOSTS.has(host) && !managedOrigin) || token) && !/^[A-Za-z0-9_-]{32,256}$/.test(token)) {
     throw new Error("Non-loopback preview requires XSGENT_PREVIEW_TOKEN (32+ URL-safe characters).");
   }
   function previewOriginAllowed(req, websocket = false) {
     try {
       const host = new URL("http://" + req.headers.host);
-      if (!token && !LOCAL_HOSTS.has(host.hostname)) return false;
+      const hostAllowed = LOCAL_HOSTS.has(host.hostname) || (Boolean(trustedHost) && host.host.toLowerCase() === trustedHost);
+      if (!token && !hostAllowed) return false;
       const origin = req.headers.origin;
       if (!origin) return !websocket;
       const parsed = new URL(origin);
-      return ["http:", "https:"].includes(parsed.protocol) && parsed.host === host.host;
+      if (!["http:", "https:"].includes(parsed.protocol)) return false;
+      const originHost = parsed.host.toLowerCase();
+      return originHost === host.host.toLowerCase()
+        || (Boolean(trustedHost) && parsed.protocol === "https:" && originHost === trustedHost);
     } catch {
       return false;
     }
