@@ -433,6 +433,28 @@ def assistant_message(turn: AssistantTurn) -> ChatCompletionMessageParam:
     return {"role": "assistant", "content": turn.content}
 
 
+
+def _session_has_branch_recovery_state(session: Session) -> bool:
+    """保守判断会话是否存在需要恢复的非空/未知/损坏分支状态（PR-3b）。"""
+    path = getattr(session, "path", None)
+    if path is None:
+        return False
+    state_file = Path(path).with_suffix("") / "branches" / "state.json"
+    if not state_file.exists():
+        return False
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True  # 不可读或损坏：保守走原恢复路径
+    if not isinstance(data, dict):
+        return True
+    for key in ("branches", "signals", "messages", "envelopes", "pending_signals"):
+        val = data.get(key)
+        if isinstance(val, (list, dict)) and len(val) > 0:
+            return True
+    return False
+
+
 class Agent:
     """多轮工具调用循环。
 
@@ -572,6 +594,7 @@ class Agent:
         self._worktree_post_apply_cmd = options.worktree_post_apply_cmd
         self._branch_engine: BranchEngine | None = bc.branch_engine
         self._owns_branch_engine = bc.branch_engine is None
+        self._current_trunk_goal: str | None = None
         self._branch_id = bc.branch_id
         self._context_soft_limit = ctx.context_soft_limit
         self._branch_role_kind: RoleKind = bc.branch_role_kind
@@ -1410,6 +1433,8 @@ class Agent:
         session.swarm = engine
         if restored:
             engine.resume_after_restore()
+        if self._current_trunk_goal is not None:
+            engine.set_trunk_goal(self._current_trunk_goal)
         return engine
 
     def _worktree_trace_fields(
@@ -2025,9 +2050,16 @@ class Agent:
         self._turn_cost_usd = 0.0
         try:
             if session.depth == 0:
-                engine = self._ensure_branch_engine(session)
-                engine.set_trunk_goal(question)
-                if is_swarm_preset:
+                self._current_trunk_goal = question
+                engine: BranchEngine | None = None
+                if (
+                    is_swarm_preset
+                    or self._branch_engine is not None
+                    or _session_has_branch_recovery_state(session)
+                ):
+                    engine = self._ensure_branch_engine(session)
+                    engine.set_trunk_goal(question)
+                if is_swarm_preset and engine is not None:
                     prior_engine_cfg = (
                         engine.max_active_branches,
                         engine.token_budget,
@@ -5272,7 +5304,25 @@ class Agent:
             _log.debug("会话 IPC 跳过：当前平台不支持本地 IPC 传输")
             return
 
+        _known_ipc_ops = frozenset({
+            "branch.list", "agent.list",
+            "branch.status", "agent.status",
+            "branch.logs", "agent.logs",
+            "branch.signals",
+            "branch.graph",
+            "branch.send", "agent.send",
+            "branch.wait", "agent.wait",
+            "branch.stop", "agent.stop",
+        })
+
         async def _dispatch(op: str, args: dict[str, Any]) -> dict[str, Any]:
+            if op not in _known_ipc_ops:
+                return {
+                    "ok": False,
+                    "data": {},
+                    "error": {"code": "UNKNOWN_OP", "message": f"未知操作 {op}"},
+                    "next_action": None,
+                }
             engine = self._ensure_branch_engine(session)
             # 统一处理一等 branch.* 与兼容别名 agent.*
             if op in ("branch.list", "agent.list"):
