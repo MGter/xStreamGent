@@ -162,3 +162,27 @@ def test_detect_install_info_distinguishes_managed_vs_outside_executable(tmp_pat
 
     outside = detect_install_info(managed_root=root, executable=tmp_path / "other-python")
     assert outside.update_supported is False
+
+
+def test_release_https_proxy_dns_does_not_expand_host_allowlist(monkeypatch) -> None:
+    upd = _load_updater_module()
+    monkeypatch.setattr(
+        upd.urllib.request, "getproxies", lambda: {"https": "http://127.0.0.1:3128"}
+    )
+    monkeypatch.setattr(upd.urllib.request, "proxy_bypass", lambda _host: False)
+
+    def unresolved(*_args, **_kwargs):
+        raise OSError("local DNS intentionally unavailable")
+
+    monkeypatch.setattr(upd.socket, "getaddrinfo", unresolved)
+    assert (
+        upd.validate_download_url(
+            "https://github.com/MGter/xStreamGent/releases/download/v1/a"
+        ).hostname
+        == "github.com"
+    )
+    with pytest.raises(upd.UpdaterError, match="白名单"):
+        upd.validate_download_url("https://evil.example.com/a")
+    monkeypatch.setattr(upd.urllib.request, "proxy_bypass", lambda _host: True)
+    with pytest.raises(upd.UpdaterError, match="DNS"):
+        upd.validate_download_url("https://github.com/MGter/xStreamGent/releases/download/v1/a")

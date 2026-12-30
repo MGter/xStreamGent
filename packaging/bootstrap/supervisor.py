@@ -86,13 +86,17 @@ def file_lock(path: Path, flag: int):
 class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         upd.validate_download_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            redirected.remove_header("Proxy-authorization")
+            redirected.remove_header("Authorization")
+        return redirected
 
 
 def download_asset(url: str, dest: Path, *, size: int, digest: str) -> None:
     """Bounded, credential-free fixed-host download. Never execute archive install.sh."""
     upd.validate_download_url(url)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), ReleaseRedirect())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(), ReleaseRedirect())
     deadline = time.monotonic() + 300
     received = 0
     with (

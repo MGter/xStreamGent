@@ -41,7 +41,7 @@ scripts/package.sh --install    # 打包并装到本机
 
 安装器提供兼容安装（`--legacy`）和受管安装（`--managed`）。只有**通过受管启动器启动的 Linux Web**、本机已安装受信正式签名公钥且发布清单明确兼容当前版本时，才开放一键升级。无正式 Release、没有公钥、非托管运行或不兼容发行版时，仍只支持查询/手工更新。
 
-首次受管安装：
+首次受管安装：从正式 Release 下载对应 Linux 压缩包，解压后运行 `./install.sh --managed web,cpp,langs`；也可从对应已发布 tag 构建：
 
 ```bash
 scripts/package.sh --managed web,cpp,langs
@@ -60,7 +60,7 @@ systemctl --user start xsgent-web
 如需从可信内网/HTTPS 上的已认证远端浏览器发起升级，安装时额外显式传入 `--allow-remote-update`（默认仅本机回环可以更新；远端仍可查询）。不要把管理界面暴露在不可信网络。
 
 Web 底部或设置中的版本号 → 检查更新 → 安装更新。受管 launcher 的父进程独立于 Web 子进程，进行有签名的发布清单和包摘要校验，准备独立候选环境，等待任务/终端退出、其他受管 CLI 写者释放后切换，重新启动相同监听参数的 Web；新版本探活失败则恢复上一完整程序。旧版和新版必须声明数据向后兼容。更新过程中不切换模型、不向发布源上传会话或凭据，数据根维持原址。
-本阶段以真实本地双版本安装包、合成签名密钥和测试下载源进行端到端验证；生产签名注册、真实在线 Release 发布与首次客户环境验收须独立完成。已有 v0.26.x managed 骨架需一次性升级 bootstrap，不可覆盖旧目录。Windows/macOS 仍手动升级。
+本阶段以真实本地双版本安装包、合成签名密钥和测试下载源进行端到端验证；生产公钥已注册，正式安装包以 [GitHub Releases](https://github.com/MGter/xStreamGent/releases/latest) 的已签名资产为准。支持宿主机已有 HTTPS 代理（只访问受信发布域名）；首次客户环境验收须独立完成。已有 v0.26.x managed 骨架需一次性升级 bootstrap，不可覆盖旧目录。Windows/macOS 仍手动升级。
 
 ### Windows 桌面端（exe 安装包）
 

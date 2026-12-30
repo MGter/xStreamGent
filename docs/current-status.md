@@ -1,6 +1,6 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[bcbccb9](https://github.com/MGter/xStreamGent/commit/bcbccb92e081250db66d84584c323198f7556462)（v0.23.1）。当前代码版本为 v0.27.0（包括自 v0.23.1 以来的功能增量与修复，官方新版本 CI 另行核验）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
+> 复核日期：2026-12-30（UTC+8）。最近一轮已验证远端基准：[bcbccb9](https://github.com/MGter/xStreamGent/commit/bcbccb92e081250db66d84584c323198f7556462)（v0.23.1）。当前代码版本为 v0.27.1（包括自 v0.23.1 以来的功能增量与修复，官方新版本 CI 另行核验）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
 
 ## 最新验证基准
 

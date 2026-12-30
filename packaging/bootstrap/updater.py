@@ -238,7 +238,11 @@ def validate_download_url(url: str, *, allow_file_scheme: bool = False) -> urlli
             code="untrusted_host",
             exit_code=21,
         )
-    # 若可解析，校验全部解析结果均非回环/私网/链路本地地址
+    # 使用宿主显式配置的 HTTPS 代理时，目标 DNS 由代理解析；仍严格固定
+    # GitHub HTTPS 域名和端口，TLS、Ed25519 与资产哈希照常校验。
+    if urllib.request.getproxies().get("https") and not urllib.request.proxy_bypass(host):
+        return parsed
+    # 直连时校验全部解析结果均为公网地址
     try:
         infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
     except OSError as exc:

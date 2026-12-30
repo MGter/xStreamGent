@@ -233,8 +233,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _latest_release_metadata() -> dict[str, Any] | None:
-    """只读官方 API；不跟随重定向、不继承代理凭据、不向浏览器暴露资产 URL。"""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    """只读官方 API；只使用宿主配置的 HTTPS 代理、不跟随重定向、不上传模型凭据。"""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(), _NoRedirect())
     request = urllib.request.Request(
         LATEST_RELEASE_API,
         headers={"Accept": "application/vnd.github+json", "User-Agent": "xStreamGent-update-check"},
@@ -275,14 +275,18 @@ class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
             or p.port not in (None, 443)
         ):
             raise UpdateError("拒绝非受信发布地址", code="verify_failed")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            redirected.remove_header("Proxy-authorization")
+            redirected.remove_header("Authorization")
+        return redirected
 
 
 def _signed_metadata(tag: str) -> tuple[dict, dict]:
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise UpdateError("非法正式 tag", code="verify_failed")
     base = f"https://github.com/MGter/xStreamGent/releases/download/{tag}"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ReleaseRedirect())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(), _ReleaseRedirect())
     try:
         with opener.open(f"{base}/release-manifest.json", timeout=10) as response:
             manifest = _read_bounded_json(response)
