@@ -26,8 +26,6 @@ from xsgent.agent.background import JOBS
 from xsgent.agent.branch import (
     STRATEGY_GUIDE,
     branch_tool_schemas,
-    load_branch_graph_offline,
-    load_branch_signals_offline,
 )
 from xsgent.agent.context import estimate_messages_tokens, estimate_tokens
 from xsgent.agent.instruction_cleaning import InstructionCleaning, cached_replacements
@@ -1803,6 +1801,8 @@ def _format_branch_overview(ctx: CommandContext) -> str:
 
     # 离线回退读取 <session_dir>/branches/graph.jsonl
     sessions_dir = ctx.store.directory if ctx.store is not None else None
+    from xsgent.agent.branch import load_branch_graph_offline, load_branch_signals_offline
+
     graph_data = load_branch_graph_offline(session_id=session.id, sessions_dir=sessions_dir)
     sig_data = load_branch_signals_offline(session_id=session.id, sessions_dir=sessions_dir)
     if graph_data["event_count"] == 0 and not session.subagents:

@@ -42,16 +42,19 @@ from xsgent.llm import LLM, TokenUsage
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionMessageParam
 
-DEFAULT_MAX_ACTIVE_ROUTERS = 2
-DEFAULT_ROUTER_DEBOUNCE_MS = 800
-DEFAULT_ROUTER_EFFORT = "low"
-DEFAULT_ROUTER_TIMEOUT_SECONDS = 30.0
-DEFAULT_ROUTER_COOLDOWN_SECONDS = 5.0
-DEFAULT_ROUTER_MAX_ATTEMPTS = 2
+from xsgent.agent.branch.router_defaults import (
+    DEFAULT_MAX_ACTIVE_ROUTERS,
+    DEFAULT_ROUTER_COOLDOWN_SECONDS,
+    DEFAULT_ROUTER_DEBOUNCE_MS,
+    DEFAULT_ROUTER_EFFORT,
+    DEFAULT_ROUTER_MAX_ATTEMPTS,
+    DEFAULT_ROUTER_TIMEOUT_SECONDS,
+    HIGH_PRIORITY_SIGNAL_KINDS,
+    HIGH_VALUE_TRUNK_KINDS,
+)
+
 MAX_TRUNK_GOAL_CHARS = 500
 
-HIGH_PRIORITY_SIGNAL_KINDS: frozenset[str] = frozenset({"falsified", "blocker"})
-HIGH_VALUE_TRUNK_KINDS: frozenset[str] = frozenset({"falsified", "blocker", "pivot"})
 
 RouterLLMFactory = Callable[[str | None, str | None], LLM]
 RouterUsageCallback = Callable[[TokenUsage, str | None, int], None]

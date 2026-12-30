@@ -24,7 +24,7 @@ from xsgent.agent.branch import (
     PrunePolicy,
     RoleKind,
 )
-from xsgent.agent.branch.engine import DEFAULT_MAX_REVIEW_ROUNDS
+from xsgent.agent.branch.models import DEFAULT_MAX_REVIEW_ROUNDS
 from xsgent.agent.experts import AgentFeatures
 from xsgent.agent.goal import DEFAULT_GOAL_MAX_ROUNDS
 from xsgent.config import (

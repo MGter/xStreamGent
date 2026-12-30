@@ -5,24 +5,8 @@
 
 from __future__ import annotations
 
-from xsgent.agent.branch.engine import (
-    BranchEngine,
-    BranchHandle,
-    BranchRunner,
-    BranchTurnResult,
-    CleanupCallback,
-    RouterHook,
-    assemble_clean_prompt,
-    assemble_summary_prompt,
-    find_branch_snapshot,
-    format_action_summary,
-    load_branch_graph_offline,
-    load_branch_signals_offline,
-    load_branch_snapshots,
-    read_branch_logs_offline,
-    resolve_context_mode,
-    sanitize_fork_messages,
-)
+from typing import TYPE_CHECKING
+
 from xsgent.agent.branch.ledger import (
     EventGraph,
     EvidenceLedger,
@@ -94,7 +78,7 @@ from xsgent.agent.branch.models import (
     normalize_usage,
     now_iso,
 )
-from xsgent.agent.branch.router import (
+from xsgent.agent.branch.router_defaults import (
     DEFAULT_MAX_ACTIVE_ROUTERS,
     DEFAULT_ROUTER_COOLDOWN_SECONDS,
     DEFAULT_ROUTER_DEBOUNCE_MS,
@@ -103,9 +87,6 @@ from xsgent.agent.branch.router import (
     DEFAULT_ROUTER_TIMEOUT_SECONDS,
     HIGH_PRIORITY_SIGNAL_KINDS,
     HIGH_VALUE_TRUNK_KINDS,
-    RouterLLMFactory,
-    RouterUsageCallback,
-    SignalRouter,
 )
 from xsgent.agent.branch.schemas import (
     BRANCH_CONTROL_TOOLS,
@@ -278,3 +259,63 @@ __all__ = [
     "resolve_context_mode",
     "sanitize_fork_messages",
 ]
+
+
+if TYPE_CHECKING:
+    from xsgent.agent.branch.engine import (
+        BranchEngine,
+        BranchHandle,
+        BranchRunner,
+        BranchTurnResult,
+        CleanupCallback,
+        RouterHook,
+        assemble_clean_prompt,
+        assemble_summary_prompt,
+        find_branch_snapshot,
+        format_action_summary,
+        load_branch_graph_offline,
+        load_branch_signals_offline,
+        load_branch_snapshots,
+        read_branch_logs_offline,
+        resolve_context_mode,
+        sanitize_fork_messages,
+    )
+    from xsgent.agent.branch.router import (
+        RouterLLMFactory,
+        RouterUsageCallback,
+        SignalRouter,
+    )
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "BranchEngine": ("xsgent.agent.branch.engine", "BranchEngine"),
+    "BranchHandle": ("xsgent.agent.branch.engine", "BranchHandle"),
+    "BranchRunner": ("xsgent.agent.branch.engine", "BranchRunner"),
+    "BranchTurnResult": ("xsgent.agent.branch.engine", "BranchTurnResult"),
+    "CleanupCallback": ("xsgent.agent.branch.engine", "CleanupCallback"),
+    "RouterHook": ("xsgent.agent.branch.engine", "RouterHook"),
+    "assemble_clean_prompt": ("xsgent.agent.branch.engine", "assemble_clean_prompt"),
+    "assemble_summary_prompt": ("xsgent.agent.branch.engine", "assemble_summary_prompt"),
+    "find_branch_snapshot": ("xsgent.agent.branch.engine", "find_branch_snapshot"),
+    "format_action_summary": ("xsgent.agent.branch.engine", "format_action_summary"),
+    "load_branch_graph_offline": ("xsgent.agent.branch.engine", "load_branch_graph_offline"),
+    "load_branch_signals_offline": ("xsgent.agent.branch.engine", "load_branch_signals_offline"),
+    "load_branch_snapshots": ("xsgent.agent.branch.engine", "load_branch_snapshots"),
+    "read_branch_logs_offline": ("xsgent.agent.branch.engine", "read_branch_logs_offline"),
+    "resolve_context_mode": ("xsgent.agent.branch.engine", "resolve_context_mode"),
+    "sanitize_fork_messages": ("xsgent.agent.branch.engine", "sanitize_fork_messages"),
+    "RouterLLMFactory": ("xsgent.agent.branch.router", "RouterLLMFactory"),
+    "RouterUsageCallback": ("xsgent.agent.branch.router", "RouterUsageCallback"),
+    "SignalRouter": ("xsgent.agent.branch.router", "SignalRouter"),
+}
+
+
+def __getattr__(name: str) -> object:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod_name, attr_name = target
+    value = getattr(importlib.import_module(mod_name), attr_name)
+    globals()[name] = value
+    return value

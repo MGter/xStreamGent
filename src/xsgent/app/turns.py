@@ -25,8 +25,6 @@ from xsgent.agent.branch import (
     TERMINAL_STATES,
     ContextMode,
     branch_tool_schemas,
-    load_branch_graph_offline,
-    load_branch_signals_offline,
     parse_swarm_preset,
     render_graph_ascii,
 )
@@ -1447,6 +1445,8 @@ def swarm_command(
                 lines.append("\n事实账本：\n" + facts_text)
             renderer.info("\n".join(lines))
             return None
+        from xsgent.agent.branch import load_branch_graph_offline, load_branch_signals_offline
+
         graph_data = load_branch_graph_offline(session_id=session.id)
         sig_data = load_branch_signals_offline(session_id=session.id)
         if graph_data["event_count"] == 0:

@@ -44,15 +44,12 @@ from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     FACTS_READ_TOOL,
     SIGNAL_EMIT_TOOL,
     BranchControlError,
-    BranchEngine,
-    BranchHandle,
     BranchListArgs,
     BranchLogsArgs,
     BranchReviewArgs,
     BranchSendArgs,
     BranchSpawnArgs,
     BranchStopArgs,
-    BranchTurnResult,
     BranchWaitArgs,
     ContextMode,
     FactsReadArgs,
@@ -61,7 +58,6 @@ from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     ReviewItemVerdict,
     RoleKind,
     SignalEmitArgs,
-    SignalRouter,
     VerifierSignalEmitArgs,
     allowed_worktree_tools,
     branch_tool_schemas,
@@ -254,6 +250,8 @@ from xsgent.winconsole import hidden_window_kwargs
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
+    from xsgent.agent.branch.engine import BranchEngine, BranchHandle, BranchTurnResult
+    from xsgent.agent.branch.router import SignalRouter
     from xsgent.agent.runtime_config import (
         AgentCallbacks,
         AgentDependencies,

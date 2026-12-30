@@ -1,7 +1,9 @@
-"""PR-0 baseline import-isolation inventory and guards (loop-core-consolidation-PLAN.md).
+"""PR-3a import-isolation guards (loop-core-consolidation-PLAN.md).
 
-In PR-0 this module freezes the observed static import edges to ``branch.engine``
-and ``branch.router``. PR-3a breaks those edges and flips the xfailed guards to pass.
+Verifies that importing lightweight branch leaf modules, ``runtime_config``,
+``loop``, ``app.commands``, and ``app.turns`` never eagerly loads
+``branch.engine`` or ``branch.router`` in a fresh Python process, while explicit
+imports of ``BranchEngine`` / ``SignalRouter`` continue to work.
 """
 
 from __future__ import annotations
@@ -11,8 +13,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "xsgent"
@@ -61,27 +61,29 @@ def _static_heavy_imports(rel_path: str) -> list[tuple[int, str]]:
     return hits
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="PR-3a pending: branch/__init__.py eagerly imports engine/router",
-)
-def test_pr0_branch_leaf_modules_never_load_engine_or_router() -> None:
-    """Leaf model/schema modules must stay free of runtime engine/router imports."""
+def test_pr3a_regular_entries_never_load_engine_or_router() -> None:
+    """Leaf modules, runtime_config, loop, and app entries must stay isolated."""
     for stmt in (
         "import xsgent.agent.branch.models",
         "import xsgent.agent.branch.schemas",
+        "import xsgent.agent.runtime_config",
+        "import xsgent.agent.loop",
+        "import xsgent.app.commands",
+        "import xsgent.app.turns",
     ):
         assert _loaded_heavy_modules(stmt) == [], stmt
 
 
-def test_pr0_static_heavy_import_inventory_is_bounded() -> None:
-    """Freeze the known top-level heavy import sites so no new site sneaks in."""
-    allowed_files = {
-        "agent/loop.py",
-        "agent/runtime_config.py",
-        "app/commands.py",
-        "app/turns.py",
-    }
+def test_pr3a_explicit_lazy_exports_still_resolve() -> None:
+    """Lazy PEP 562 exports from xsgent.agent.branch remain directly importable."""
+    from xsgent.agent.branch import BranchEngine, SignalRouter
+
+    assert BranchEngine is not None
+    assert SignalRouter is not None
+
+
+def test_pr3a_no_static_top_level_heavy_imports_outside_branch_pkg() -> None:
+    """No module outside src/xsgent/agent/branch/ may statically import engine/router."""
     observed: dict[str, list[tuple[int, str]]] = {}
     for py_file in sorted(SRC.rglob("*.py")):
         rel = py_file.relative_to(SRC).as_posix()
@@ -90,5 +92,4 @@ def test_pr0_static_heavy_import_inventory_is_bounded() -> None:
         hits = _static_heavy_imports(rel)
         if hits:
             observed[rel] = hits
-    unexpected = set(observed) - allowed_files
-    assert not unexpected, f"Unexpected top-level branch.engine/router imports: {unexpected}"
+    assert not observed, f"Unexpected top-level branch.engine/router imports: {observed}"
