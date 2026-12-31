@@ -288,6 +288,12 @@ def profile_execution_spans(spans: Sequence[Mapping[str, Any]]) -> dict[str, Any
 def _classify_verdict(attempt: Mapping[str, Any]) -> str:
     if attempt.get("passed") is True:
         return "pass"
+    budget_reasons = attempt.get("budget_failure_reasons")
+    if isinstance(budget_reasons, list) and budget_reasons:
+        return (
+            "budget_admission_rejected" if budget_reasons == ["price_unavailable"]
+            else "budget_settlement_unknown"
+        )
     reason = str(attempt.get("stop_reason") or attempt.get("error_kind") or "").lower()
     if "cancel" in reason:
         return "cancelled"
@@ -319,6 +325,10 @@ DIAGNOSTIC_REASON_CODES: frozenset[str] = frozenset(
         "no_test_executed",
         "revision_changed",
         "receipt_unavailable",
+        "budget_admission_rejected",
+        "budget_settlement_unknown",
+        "workspace_structure_changed",
+        "strategy_not_adhered",
     }
 )
 
@@ -340,6 +350,17 @@ def classify_attempt_diagnostics(
         "白名单" in check_output or "unexpected" in lower_out or "not allowed" in lower_out
     ):
         codes.add("bootstrap_conflict")
+
+    budget_reasons = rec.get("budget_failure_reasons")
+    if isinstance(budget_reasons, list) and budget_reasons:
+        if budget_reasons == ["price_unavailable"]:
+            codes.add("budget_admission_rejected")
+        else:
+            codes.add("budget_settlement_unknown")
+    if "目录结构不应改变" in check_output or ".xsgent/handoffs/" in check_output:
+        codes.add("workspace_structure_changed")
+    if rec.get("strategy_adhered") is False:
+        codes.add("strategy_not_adhered")
 
     obs = rec.get("strategy_observed")
     strat = strategy or (str(rec.get("strategy")) if rec.get("strategy") else None)
@@ -650,6 +671,19 @@ def build_sanitized_evidence_pack(
             if name in _SAFE_STRATEGIES
         } if isinstance(report.get("summary_by_strategy"), Mapping) else {},
         "attempts": sanitized_attempts,
+        "comparisons": [
+            {
+                "strategy_a": row["strategy_a"], "strategy_b": row["strategy_b"],
+                "total_pairs": _nonneg_int(row.get("total_pairs")),
+                "valid_strategy_pairs": _nonneg_int(row.get("valid_strategy_pairs")),
+                "comparable": row.get("comparable") is True,
+                "strategy_conclusion_available": row.get("strategy_conclusion_available") is True,
+            }
+            for row in (report.get("comparisons") or [])
+            if isinstance(row, Mapping)
+            and row.get("strategy_a") in _SAFE_STRATEGIES
+            and row.get("strategy_b") in _SAFE_STRATEGIES
+        ],
     }
     return pack
 

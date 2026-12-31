@@ -1135,7 +1135,12 @@ class Agent:
         effort: str | None = None,
     ) -> tuple[str | None, str | None, str | None, str | None]:
         """显式参数 > 专家设置 > 全局子代理默认 > 父会话。"""
-        override = model or (spec.model if spec else None) or self._subagent_model or session.model
+        from xsgent.paths import evaluation_fixed_model
+
+        override = (
+            evaluation_fixed_model() or model or (spec.model if spec else None)
+            or self._subagent_model or session.model
+        )
         effective = override or self._model
         if effort == "auto":
             effort = None
@@ -4952,8 +4957,10 @@ class Agent:
                     if spec_expert is None:
                         known = "、".join(self._features.experts) or "（未配置专家）"
                         return f"错误：BRANCH_UNKNOWN_ROLE：没有专家 {args.role}；可用：{known}"
+                from xsgent.paths import evaluation_fixed_model
+
                 requested_model = (
-                    args.model
+                    evaluation_fixed_model() or args.model
                     or (spec_expert.model if spec_expert else None)
                     or self._subagent_model
                 )

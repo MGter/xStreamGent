@@ -174,7 +174,9 @@ class HandoffStore:
 
     def __init__(self, root: Path, *, directory: Path | None = None) -> None:
         self.root = root.resolve()
-        self.directory = directory or (self.root / HANDOFF_RELATIVE_DIR)
+        from xsgent.paths import workspace_runtime_dir
+
+        self.directory = directory or (workspace_runtime_dir(self.root) / "handoffs")
 
     def _ensure_excluded(self) -> None:
         repo = open_repo(self.root, allow_shadow=False)

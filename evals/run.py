@@ -687,10 +687,21 @@ def build_eval_subprocess_env(
     env = dict(os.environ if base_env is None else base_env)
     env["XSGENT_HOME"] = str(home)
     env["XSGENT_DISABLE_AGENTS_MD_BOOTSTRAP"] = "1"
+    env["XSGENT_EVAL_ISOLATED_RUNTIME"] = "1"
+    env.pop("XSGENT_EVAL_FIXED_MODEL", None)
     # Explicit false overrides frozen user config as well as inherited environment.
     env["XSGENT_BRANCH_REQUIRE_VERIFIER_CHECKS"] = "1" if require_verifier_checks else "0"
     if model:
         env["XSGENT_MODEL"] = model
+        env["XSGENT_BRANCH_MODEL"] = model
+        env["XSGENT_EVAL_FIXED_MODEL"] = model
+        # A same-model comparison must not silently spend on another configured
+        # auxiliary model. Production configuration is never rewritten.
+        for role in (
+            "JUDGE", "TITLE", "SUGGEST", "COMPACTION", "WEB_DIGEST",
+            "AUTO_REVIEW", "INSTRUCTIONS_CLEAN", "BRANCH_ROUTER",
+        ):
+            env[f"XSGENT_{role}_MODEL"] = model
     if reasoning_effort:
         env["XSGENT_REASONING_EFFORT"] = reasoning_effort
     if temperature is not None:

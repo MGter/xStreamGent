@@ -134,7 +134,9 @@ class TaskLeaseManager:
         self.root = root.resolve()
         self.clock: Clock = clock or _utc_now
         self.lease_seconds = lease_seconds
-        self.path = path or (self.root / LEASE_RELATIVE_PATH)
+        from xsgent.paths import workspace_runtime_dir
+
+        self.path = path or (workspace_runtime_dir(self.root) / "task-leases.json")
 
     def _now(self, now: datetime | None) -> datetime:
         return (now or self.clock()).astimezone(UTC)

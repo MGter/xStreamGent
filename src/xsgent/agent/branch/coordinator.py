@@ -301,7 +301,7 @@ def resolve_or_create_branch_session(
     )
     if effort_notice:
         on_notice(f"[{snap.branch_id}] {effort_notice}")
-    if inherited_model is not None and not (spec and spec.model):
+    if inherited_model is not None and child.model != inherited_model:
         child.set_model(inherited_model)
     if is_read_only_role:
         child.sandbox_cap = sandbox_cap

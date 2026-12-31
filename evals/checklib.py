@@ -252,8 +252,13 @@ def check_triage_answer(expected: dict[str, tuple[str, list[str]]]) -> NoReturn:
                 result.add(relative.as_posix())
         return result
 
-    if directories(WORKSPACE) != directories(task_dir() / "files"):
-        fail("目录结构不应改变")
+    actual_dirs = directories(WORKSPACE)
+    original_dirs = directories(task_dir() / "files")
+    if actual_dirs != original_dirs:
+        fail(
+            f"目录结构不应改变：新增={sorted(actual_dirs - original_dirs)}；"
+            f"删除={sorted(original_dirs - actual_dirs)}"
+        )
     try:
         actual = json.loads(answer_line() or "", object_pairs_hook=unique_keys)
     except (TypeError, ValueError):

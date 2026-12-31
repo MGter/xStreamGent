@@ -979,6 +979,7 @@ class SpendBudget:
     fallback_price: ModelPrice | None = None
     spent: float = 0.0
     unknown: bool = False
+    unknown_reason: str | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _outstanding: dict[str, tuple[SpendReservation, bool]] = field(
         default_factory=dict,
@@ -1015,6 +1016,7 @@ class SpendBudget:
         call_id: str | None = None,
         parent_span_id: str | None = None,
         wait_reason: str = "spend_budget_serial_admission",
+        model: str | None = None,
     ) -> AsyncIterator[None]:
         """Unknown upper bound: preserve serialization even with future reserved calls."""
         ctx_unit = ACTIVE_EXECUTION_UNIT.get() or {}
@@ -1063,6 +1065,8 @@ class SpendBudget:
                                     "budget_spent_usd": round(self.spent, 6),
                                     "budget_limit_usd": round(self.limit, 6),
                                     "budget_unknown": self.unknown,
+                                    "budget_unknown_reason": self.unknown_reason,
+                                    "model": model,
                                 }
                             )
                         return
@@ -1087,6 +1091,8 @@ class SpendBudget:
                         "budget_spent_usd": round(self.spent, 6),
                         "budget_limit_usd": round(self.limit, 6),
                         "budget_unknown": self.unknown,
+                        "budget_unknown_reason": self.unknown_reason,
+                        "model": model,
                     }
                 )
             raise
@@ -1109,6 +1115,8 @@ class SpendBudget:
                         "budget_spent_usd": round(self.spent, 6),
                         "budget_limit_usd": round(self.limit, 6),
                         "budget_unknown": self.unknown,
+                        "budget_unknown_reason": self.unknown_reason,
+                        "model": model,
                     }
                 )
             raise
@@ -1182,6 +1190,7 @@ class SpendBudget:
                 # Block new sends rather than claiming the reservation was sufficient.
                 if self.spent - pre > quote.upper_cost_usd + 1e-12:
                     self.unknown = True
+                    self.unknown_reason = self.unknown_reason or "reservation_bound_exceeded"
         finally:
             self._wake_waiters()
         return True
@@ -1218,6 +1227,7 @@ class SpendBudget:
             )
         ):
             self.unknown = True
+            self.unknown_reason = self.unknown_reason or "price_unavailable"
             self._wake_waiters()
             raise BudgetLimitError(f"模型 {model or '未知'} 缺少有效 USD 价格，停止预算受控请求")
         return price
@@ -1229,6 +1239,7 @@ class SpendBudget:
     def charge(self, usage: TokenUsage | None, price: ModelPrice) -> None:
         if usage is None or not usage.cache_write_price_known(price):
             self.unknown = True
+            self.unknown_reason = self.unknown_reason or "usage_or_cache_price_unavailable"
             self._wake_waiters()
             return
         try:
@@ -1238,6 +1249,7 @@ class SpendBudget:
             self.spent += cost
         except Exception:
             self.unknown = True
+            self.unknown_reason = self.unknown_reason or "charge_error"
             self._wake_waiters()
             raise
 
@@ -1925,7 +1937,7 @@ class LLM:
         self._last_request_id = options.request_id
         budget = ACTIVE_SPEND_BUDGET.get()
         if budget is not None:
-            async with budget.serial_admission(call_id=options.request_id):
+            async with budget.serial_admission(call_id=options.request_id, model=self.model_name):
                 price = budget.price_for(
                     self.model_name, find_model_price(options.settings, self.model_name)
                 )
@@ -1985,6 +1997,8 @@ class LLM:
                             "settled" if completed else "error"
                         ),
                         "price_known": bool(completed and not budget.unknown and measured_usage),
+                        "budget_unknown": budget.unknown,
+                        "budget_unknown_reason": budget.unknown_reason,
                         "usage": measured_usage if completed else None,
                         "context_window_tokens": (
                             measured_usage.get("prompt_tokens")

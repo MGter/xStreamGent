@@ -124,7 +124,9 @@ def socket_path_for(root: Path, session_id: str) -> Path:
     """
     resolved = root.resolve()
     suffix = "pipe" if ipc_transport() == "pipe" else "sock"
-    path = resolved / ".xsgent" / "run" / f"{session_id}.{suffix}"
+    from xsgent.paths import workspace_runtime_dir
+
+    path = workspace_runtime_dir(resolved) / "run" / f"{session_id}.{suffix}"
     if suffix == "pipe" or len(os.fsencode(path)) <= _UNIX_SOCKET_PATH_LIMIT:
         return path
     session_key = hashlib.sha256(os.fsencode(session_id)).hexdigest()[:32]
@@ -869,7 +871,9 @@ def find_active_session_socket(root: Path, session_id: str | None = None) -> Pat
     if session_id:
         return socket_path_for(root, session_id)
     resolved = root.resolve()
-    run_dirs = [resolved / ".xsgent" / "run"]
+    from xsgent.paths import workspace_runtime_dir
+
+    run_dirs = [workspace_runtime_dir(resolved) / "run"]
     if transport == "unix":
         run_dirs.append(_fallback_ipc_dir(resolved))
     pattern = "*.pipe" if transport == "pipe" else "*.sock"

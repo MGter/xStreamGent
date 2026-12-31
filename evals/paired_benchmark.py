@@ -131,7 +131,7 @@ STRATEGIES: dict[str, StrategySpec] = {
 }
 
 OBSERVER_SCHEMA_VERSION = 3
-STRATEGY_SCHEMA_VERSION = 4
+STRATEGY_SCHEMA_VERSION = 5
 SCHEDULE_POLICY = "balanced_ab_ba_v1"
 E1_PILOT_TASK_IDS: tuple[str, ...] = (
     "py-fix-failing-test",
@@ -1000,13 +1000,17 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     pass_at_k_vals = [1.0 if any(r.get("passed") for r in rs) else 0.0 for rs in by_task.values()]
     pass_pow_k_vals = [1.0 if all(r.get("passed") for r in rs) else 0.0 for rs in by_task.values()]
 
-    cost_records = [r for r in records if isinstance(r.get("cost_usd"), int | float)]
+    real = any(r.get("fake") is False for r in records)
+    known_costs = [r for r in records if _finite_nonnegative(r.get("cost_usd"))]
+    cost_records = [
+        r for r in known_costs if r.get("fake") is not False or r.get("cost_complete") is True
+    ]
     cost_coverage = len(cost_records) / total_runs
-    total_cost = sum(float(r["cost_usd"]) for r in cost_records) if cost_records else None
+    total_cost = sum(float(r["cost_usd"]) for r in known_costs) if known_costs else None
     passed_with_cost = sum(1 for r in cost_records if r.get("passed"))
     cost_per_success = (
         round(total_cost / passed_with_cost, 6)
-        if total_cost is not None and passed_with_cost > 0
+        if total_cost is not None and passed_with_cost > 0 and (not real or cost_coverage == 1)
         else None
     )
 
@@ -1018,6 +1022,7 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
         for r in records
         if isinstance(r.get("tokens"), dict)
         and isinstance(r["tokens"].get("total_tokens"), int | float)
+        and (r.get("fake") is not False or r.get("usage_verified") is True)
     ]
 
     intervened = sum(
@@ -1056,6 +1061,7 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
         for r in compliant_recs
         if isinstance(r.get("tokens"), dict)
         and isinstance(r["tokens"].get("total_tokens"), int | float)
+        and (r.get("fake") is not False or r.get("usage_verified") is True)
     ]
     compliant_subset = {
         "runs": len(compliant_recs),
@@ -1179,6 +1185,19 @@ def compare_paired(
         )
     if unmatched_pairs > 0:
         incomparable_reasons.append(f"存在 {unmatched_pairs} 个未配对的 (task, attempt) 样本")
+    valid_pairs = sum(
+        all(row.get("strategy_adhered") is True and row.get("execution_ok") is True
+            and not row.get("budget_failure_reasons")
+            for row in (map_a[key], map_b[key]))
+        for key in common_keys
+    )
+    real_pairs = any(
+        row.get("fake") is False for key in common_keys for row in (map_a[key], map_b[key])
+    )
+    if real_pairs and valid_pairs != total_pairs:
+        incomparable_reasons.append(
+            f"仅 {valid_pairs}/{total_pairs} 组真实配对执行且策略合规，不能判定策略胜出"
+        )
 
     return {
         "strategy_a": strategy_a,
@@ -1189,6 +1208,7 @@ def compare_paired(
         "only_in_b_tasks": only_b,
         "total_pairs": total_pairs,
         "unmatched_pairs": unmatched_pairs,
+        "valid_strategy_pairs": valid_pairs,
         "wins": wins,
         "ties": ties,
         "tie_both_pass": tie_both_pass,
@@ -1205,6 +1225,7 @@ def compare_paired(
             diffs, iterations=bootstrap_iterations, seed=seed
         ),
         "comparable": len(incomparable_reasons) == 0,
+        "strategy_conclusion_available": len(incomparable_reasons) == 0 and total_pairs > 0,
         "incomparable_reasons": incomparable_reasons,
         "independent_variables": independent_variables,
     }
@@ -1707,6 +1728,7 @@ def _evaluation_execution_spans(session_id: str | None, sessions_dir: Path) -> l
                 key: event[key] for key in (
                     "unit_id", "call_id", "parent_span_id", "outcome", "price_known",
                     "model", "reasoning_effort", "context_window_tokens", "usage",
+                    "budget_unknown", "budget_unknown_reason",
                 ) if key in event
             }
             span.update(kind=kind, start_ms=float(start) * 1000, end_ms=float(end) * 1000)
@@ -1915,6 +1937,8 @@ def _real_run_task(
                 record["outcome_unknown"] = True
             elif payload.get("is_error"):
                 record["error"] = payload.get("error")
+            if payload.get("stop_reason") in ("budget_exceeded", "max_turns", "error", "completed"):
+                record["stop_reason"] = payload["stop_reason"]
         except subprocess.TimeoutExpired:
             record["exit_code"] = None
             record["error"] = f"超时（{task.timeout}s）"
@@ -1982,6 +2006,21 @@ def _real_run_task(
         record["strategy_observed"] = observed
         record["strategy_adhered"] = _strategy_adherence(observed, strategy)
         record["execution_spans"] = _evaluation_execution_spans(session_id, sessions_dir)
+        budget_reasons = sorted({
+            str(span.get("budget_unknown_reason") or "unknown")
+            for span in record["execution_spans"] if span.get("budget_unknown") is True
+        })
+        record["budget_failure_reasons"] = budget_reasons
+        record["observed_branch_models"] = sorted({
+            span["model"] for span in record["execution_spans"]
+            if span.get("kind") == "logical_stream" and span.get("unit_id") != "trunk"
+            and isinstance(span.get("model"), str)
+        })
+        if any(reason != "price_unavailable" for reason in budget_reasons):
+            # A possibly sent request with no reliable settlement is not covered
+            # by the sum of successfully observed logical responses.
+            record["cost_complete"] = False
+            record["usage_verified"] = False
 
         answer = payload.get("result") or ""
         check = runner.run_check(task, workspace, answer)
@@ -2537,6 +2576,14 @@ def run_benchmark(
         elif not fake and rec.get("observed_main_models") != [effective_model]:
             stopped_early = True
             stop_reason = "unverified_observed_model"
+        elif not fake and any(
+            model != effective_model for model in rec.get("observed_branch_models", [])
+        ):
+            stopped_early = True
+            stop_reason = "unverified_observed_branch_model"
+        elif not fake and rec.get("budget_failure_reasons") == ["price_unavailable"]:
+            stopped_early = True
+            stop_reason = "budget_admission_rejected"
         elif (max_cost_usd is not None or stage_max_cost_usd is not None) and (
             not _finite_nonnegative(cost_val) or (not fake and rec.get("cost_complete") is not True)
         ):
@@ -2727,6 +2774,9 @@ def format_comparison_row(comp: dict[str, Any]) -> str:
     diff_str = "-" if diff is None else f"{diff:+.3f}"
     delta = f"{diff_str} {_fmt_ci(comp.get('pass_rate_diff_ci95_bootstrap'))}"
     ok = "是" if comp.get("comparable") else "否"
+    if comp.get("strategy_conclusion_available") is False:
+        wr = "不可判定"
+        delta = "不可判定"
     return (
         f"| `{comp['strategy_a']}` vs `{comp['strategy_b']}` | {comp['common_task_count']} | "
         f"{comp['total_pairs']} | {wlt} | {wr} | {delta} | {ok} |"
