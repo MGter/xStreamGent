@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,8 @@ class UpdateControl:
         self.rpc_inflight = 0
         self.health = False
         self.task: asyncio.Task | None = None
+        self.evaluation_busy: Callable[[], bool] = lambda: False
+        self.evaluation_source_sync: Callable[..., Any] | None = None
 
     def maintenance(self):
         if self.enabled:
@@ -69,6 +72,7 @@ class UpdateControl:
             )
             and not self.hub.running_schedules
             and not self.terminals.has_live()
+            and not self.evaluation_busy()
             and not any(
                 any(
                     row.get("status") == "running"

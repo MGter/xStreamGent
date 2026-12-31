@@ -449,6 +449,9 @@ _PRICE_RATE_FIELDS = (
     "input_per_million",
     "output_per_million",
     "cached_input_per_million",
+    "cache_write_per_million",
+    "cache_write_5m_per_million",
+    "cache_write_1h_per_million",
 )
 
 
@@ -459,7 +462,7 @@ def _validated_price_entry(entry: dict[str, Any]) -> dict[str, Any]:
         if key not in entry:
             continue
         value = entry[key]
-        if value is None and key == "cached_input_per_million":
+        if value is None and key not in ("input_per_million", "output_per_million"):
             result[key] = None
         elif _finite_nonnegative(value):
             result[key] = value
@@ -1594,6 +1597,7 @@ def run_benchmark(
     checkpoint_path: Path | None = None,
     resume_path: Path | None = None,
     task_runner: Callable[[Any, StrategySpec, int], dict[str, Any]] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """执行配对对照评测并返回完整报告字典（支持冻结平衡调度、阶段暂停、累计预算熔断与逐次原子检查点）。"""
     if type(repeat) is not int or repeat <= 0:
@@ -1853,6 +1857,10 @@ def run_benchmark(
         if key in settled_keys:
             continue
 
+        if stop_requested is not None and stop_requested():
+            stopped_early = True
+            stop_reason = "operator_paused"
+            break
         if max_cost_usd is not None and spent_cost_usd >= max_cost_usd:
             stopped_early = True
             stop_reason = "max_cost_usd_reached"
@@ -1879,6 +1887,11 @@ def run_benchmark(
                 unchanged_harness = _probe_live_harness(command) == target_info
             except ValueError:
                 unchanged_harness = False
+            if compute_task_set_hash(active_tasks) != fingerprint["task_set_hash"]:
+                stopped_early = True
+                stop_reason = "task_set_changed"
+                _save_checkpoint()
+                break
             if not unchanged_harness:
                 stopped_early = True
                 stop_reason = "harness_changed"
@@ -1900,6 +1913,10 @@ def run_benchmark(
                 _save_checkpoint()
                 break
 
+        if stop_requested is not None and stop_requested():
+            stopped_early = True
+            stop_reason = "operator_paused"
+            break
         spec = STRATEGIES[name]
         # Persist the pending attempt before any potentially billable call.
         in_flight = {"attempt": attempt, "task": task_id, "strategy": name}

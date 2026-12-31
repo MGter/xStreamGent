@@ -603,3 +603,21 @@ def test_lro_eval_timeout_stops_descendant(tmp_path):
         )
     time.sleep(2)
     assert not marker.exists()
+
+
+def test_checker_does_not_inherit_model_credentials(tmp_path, monkeypatch):
+    """判题器子进程不继承模型 API key；相同进程环境通过私有 HOME。"""
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-not-for-checker")
+    monkeypatch.setenv("GITHUB_TOKEN", "fake-not-for-checker")
+    test_code = tmp_path / "check_env.py"
+    test_code.write_text(
+        "import os, pathlib\n"
+        "assert 'OPENAI_API_KEY' not in os.environ\n"
+        "assert 'GITHUB_TOKEN' not in os.environ\n"
+        "assert pathlib.Path(os.environ['HOME']).name.startswith('xsgent-eval-answer-')\n",
+        encoding="utf-8",
+    )
+    task = runner.load_task(EVALS_DIR / "tasks" / "py-fix-failing-test")
+    import dataclasses
+    task = dataclasses.replace(task, check="{python} check_env.py")
+    assert runner.run_check(task, tmp_path, "").passed

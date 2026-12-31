@@ -1794,3 +1794,55 @@ def test_web_ui_contract_skin_settings_navigation(
             browser.close()
     finally:
         server.stop()
+
+
+def test_evaluation_session_entry_fake_run_and_refresh(tmp_path, isolated_home):
+    """Project 下方打开评测标签；免费真实 runner、费用提示、刷新后持久状态。"""
+    # 使用本机配置中的合成费率验证展示，不实际发送模型请求。
+    (isolated_home / "config.toml").write_text(
+        '[pricing."e2e-fake-model"]\ninput_per_million=0.15\noutput_per_million=0.6\n',
+        encoding="utf-8",
+    )
+    server = LiveWebE2EServer(tmp_path)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            _, page_errors, _ = _login_and_wait_hello(page, server.base_url, server.token)
+            entry = page.get_by_role("button", name="评测", exact=True)
+            assert entry.evaluate(
+                "el => el.closest('.side-evaluation').previousElementSibling"
+                ".classList.contains('side-projects')"
+            )
+            entry.click()
+            panel = page.locator(".evaluation-panel")
+            panel.wait_for(state="visible")
+            panel.get_by_label("评测模式").select_option("live")
+            assert panel.get_by_text(
+                "真实评测会消耗模型 API 余额或 Coding Plan 额度", exact=False
+            ).is_visible()
+            page.screenshot(path=str(tmp_path / "evaluation-desktop.png"))
+            panel.get_by_role("button", name="开始真实试点").click()
+            page.get_by_role("button", name="取消", exact=True).click()
+            assert page.locator(".eval-run").count() == 0
+            panel.get_by_label("评测模式").select_option("fake")
+            panel.get_by_role("button", name="开始免费评测").click()
+            panel.get_by_text("已结算 60 / 60", exact=True).wait_for(timeout=30_000)
+            assert panel.get_by_text("实际 API 消耗 $0", exact=False).is_visible()
+            assert panel.get_by_text("不代表模型能力", exact=False).is_visible()
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="评测", exact=True).click()
+            panel.get_by_text("已结算 60 / 60", exact=True).wait_for(timeout=10_000)
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.locator("#left-sidebar").wait_for(state="hidden", timeout=5000)
+            page.locator("#right-sidebar").wait_for(state="hidden", timeout=5000)
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert panel.get_by_label("评测模式").is_visible()
+            assert not panel.evaluate("el => el.closest('#center-stage').inert")
+            page.screenshot(path=str(tmp_path / "evaluation-mobile.png"))
+            assert not page_errors, page_errors
+            browser.close()
+    finally:
+        server.stop()

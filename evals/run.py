@@ -298,12 +298,14 @@ def run_check(task: Task, workspace: Path, answer: str) -> CheckResult:
     with tempfile.TemporaryDirectory(prefix="xsgent-eval-answer-") as scratch:
         answer_file = Path(scratch) / "answer.txt"
         answer_file.write_text(answer, encoding="utf-8")
-        env = {
-            **os.environ,
-            "EVAL_ANSWER_FILE": str(answer_file),
-            "EVAL_TASK_DIR": str(task.dir),
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
+        from xsgent.agent.process_environment import build_target_env
+
+        env = build_target_env(private_home=scratch, env_tmp_dir=scratch).env
+        env.update(
+            EVAL_ANSWER_FILE=str(answer_file),
+            EVAL_TASK_DIR=str(task.dir),
+            PYTHONDONTWRITEBYTECODE="1",
+        )
         try:
             proc = run_eval_process(
                 shlex.split(command),

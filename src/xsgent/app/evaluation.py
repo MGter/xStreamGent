@@ -1,0 +1,600 @@
+"""本机评测控制面：复用源码库的评测器，后台进程拥有结算与锁。"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from xsgent.agent.git_state import run_internal_git
+from xsgent.agent.process_environment import build_launcher_env
+from xsgent.agent.storage.locks import hold_io_lock
+from xsgent.config import ConfigError, load_model_price_overrides
+from xsgent.paths import xsgent_home
+
+E1_TASKS = (
+    "py-fix-failing-test", "py-rename-function", "py-bug-from-log", "py-write-test",
+    "cpp-multifile-refactor", "hard-large-output-triage", "hard-compaction-long-context",
+    "hard-multifile-symbol-refactor", "hard-subagent-parallel-audit",
+    "hard-permission-readonly-boundary",
+)
+PILOT_TASKS = ("py-fix-failing-test", "hard-subagent-parallel-audit")
+ACTIVE = {"queued", "running", "pausing"}
+RESUMABLE = {"operator_paused", "stop_after_settled_reached"}
+ID_PATTERN = re.compile(r"[a-f0-9]{32}")
+
+
+class EvaluationError(ValueError):
+    """可安全展示的业务错误。"""
+
+
+def _read(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _write(path: Path, data: dict[str, Any]) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".eval-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def _source_repo() -> Path | None:
+    root = Path(__file__).resolve().parents[3]
+    if (root / ".git").exists() and (root / "evals" / "paired_benchmark.py").is_file():
+        return root
+    return None
+
+
+def _source_sha(repo: Path, *, clean: bool) -> str:
+    result = run_internal_git(repo, "rev-parse", "HEAD", timeout=5)
+    sha = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r"[a-f0-9]{40,64}", sha):
+        raise EvaluationError("无法验证源码版本")
+    if clean:
+        status = run_internal_git(
+            repo, "status", "--porcelain", "--untracked-files=all",
+            "--", "src", "evals", "pyproject.toml", "uv.lock",
+            timeout=10, disable_filters=True,
+        )
+        if status.returncode or status.stdout.strip():
+            raise EvaluationError("真实评测要求干净的源码及任务集，请先提交本地改动")
+    return sha
+
+
+def _prices() -> list[dict[str, Any]]:
+    # 与真实 paired runner 精确 model key 定价一致；不读取/展示认证信息。
+    try:
+        return [
+            price.model_dump()
+            for price in load_model_price_overrides()
+            if price.currency == "USD"
+        ]
+    except ConfigError as exc:
+        raise EvaluationError("模型定价配置不可用，请先修正模型设置") from exc
+
+
+def _positive(payload: dict[str, Any], key: str, *, integer: bool = False) -> int | float:
+    value = payload.get(key)
+    if (
+        not isinstance(value, (int, float)) or isinstance(value, bool)
+        or (integer and type(value) is not int)
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise EvaluationError("预算必须是有限正数，Token 上限必须为整数")
+    return value
+
+
+class EvaluationControl:
+    """一个本机评测会话写者；由 Web 生命周期持有执行进程。"""
+
+    def __init__(self, home: Path | None = None) -> None:
+        self.home = (home or xsgent_home()).resolve()
+        self.root = self.home / "evaluations"
+        self._children: dict[str, subprocess.Popen] = {}
+        self._children_lock = threading.Lock()
+        self._closing = False
+
+    def _ensure(self) -> None:
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def _job_dir(self, job_id: str) -> Path:
+        if not ID_PATTERN.fullmatch(job_id):
+            raise EvaluationError("无效评测 ID")
+        path = self.root / job_id
+        if path.is_symlink() or not path.is_dir():
+            raise EvaluationError("评测不存在")
+        return path
+
+    def _jobs(self) -> list[dict[str, Any]]:
+        if not self.root.is_dir():
+            return []
+        return sorted(
+            (
+                job for path in self.root.iterdir()
+                if ID_PATTERN.fullmatch(path.name) and path.is_dir() and not path.is_symlink()
+                if (job := _read(path / "job.json")) and job.get("id") == path.name
+            ),
+            key=lambda job: job.get("created_at", 0), reverse=True,
+        )
+
+    def _reconcile_locked(self) -> bool:
+        # 取不到 worker 锁，即使 HTTP 已断线也不能再派发。
+        with hold_io_lock(self.root / ".worker.lock", exclusive=True, blocking=False) as free:
+            if not free:
+                return True
+            busy = False
+            for job in self._jobs():
+                if job.get("status") not in ACTIVE:
+                    continue
+                if job.get("status") == "queued" and time.time() - job.get("queued_at", 0) < 60:
+                    busy = True
+                    continue
+                # worker 已不在：未知扣费不可自动重跑，迟到 worker 必须重新核对 queued。
+                job["status"] = "interrupted"
+                job["reason"] = "worker_interrupted"
+                _write(self._job_dir(job["id"]) / "job.json", job)
+            return busy
+
+    def is_busy(self) -> bool:
+        if not self.root.is_dir():
+            return False
+        with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=False) as locked:
+            return not locked or self._reconcile_locked()
+
+    def _summary(self, job: dict[str, Any]) -> dict[str, Any]:
+        path = self._job_dir(job["id"])
+        ledger = _read(path / "ledger.json")
+        guard = ledger.get("budget_guard") or {}
+        # 仅公开标量与内置任务名称，不公开原始输出、provider 地址、指纹或绝对路径。
+        summary = {
+            name: {key: row.get(key) for key in (
+                "runs", "pass_rate", "cost_per_successful_task", "strategy_adherence_rate",
+                "cost_coverage", "usage_coverage", "duration_p50_s", "tokens_mean",
+            )}
+            for name, row in (ledger.get("summary_by_strategy") or {}).items()
+            if name in ("single", "swarm_verified") and isinstance(row, dict)
+        }
+        live = job.get("mode") == "live"
+        if live:
+            for name, row in summary.items():
+                records = ledger["results_by_strategy"][name]
+                if records:
+                    row["cost_coverage"] = sum(
+                        r.get("cost_complete") is True and r.get("cost_usd") is not None
+                        for r in records
+                    ) / len(records)
+                    if row["cost_coverage"] != 1:
+                        row["cost_per_successful_task"] = None
+        status = job.get("status")
+        if status in ACTIVE and (path / "pause").exists():
+            status = "pausing"
+        completed = guard.get("completed_attempts", job.get("completed", 0))
+        planned = guard.get("planned_attempts", job.get("planned", 0))
+        known = guard.get("cost_samples_known", 0)
+        # 运行中/不明结算不可把已知部分误写成最终账单。
+        return {
+            "id": job["id"], "mode": job.get("mode"), "phase": job.get("phase"),
+            "status": status, "created_at": job.get("created_at"), "sha": job.get("sha"),
+            "model": job.get("model"), "effort": job.get("effort"),
+            "reason": job.get("reason") or guard.get("stop_reason"),
+            "reviewed": bool(job.get("reviewed")),
+            "completed": completed, "planned": planned,
+            "current": guard.get("in_flight"),
+            "known_cost_usd": guard.get("spent_cost_usd") if live and known else None,
+            "known_tokens": (
+                guard.get("spent_tokens") if live and guard.get("token_samples_known") else None
+            ),
+            "cost_samples_known": known if live else None,
+            "token_samples_known": guard.get("token_samples_known") if live else None,
+            "budget": job.get("budget"), "summary": summary,
+            "checks": job.get("checks", []),
+            "preflight_completed": job.get("preflight_completed"),
+            "preflight_planned": job.get("preflight_planned"),
+            "attempts": [
+                {
+                    "task": record.get("task"), "attempt": record.get("attempt"),
+                    "strategy": name, "passed": record.get("passed"),
+                    "duration_s": record.get("duration_s"),
+                    "tokens": (
+                        (record.get("tokens") or {}).get("total_tokens")
+                        if live and record.get("usage_verified") is True else None
+                    ),
+                    "cost_usd": (
+                        record.get("cost_usd") if live and record.get("cost_complete") is True
+                        else None
+                    ),
+                }
+                for name, records in (ledger.get("results_by_strategy") or {}).items()
+                if name in ("single", "swarm_verified") for record in records
+            ],
+            "resumable": status == "paused" and job.get("reason") in RESUMABLE
+            and bool(guard) and not (path / "ledger.json.lock").exists()
+            and not guard.get("in_flight") and completed < planned,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        available = _source_repo() is not None
+        busy = self.is_busy()
+        try:
+            prices = _prices() if available else []
+        except (ValueError, OSError):
+            prices = []
+        return {
+            "available": available, "busy": busy, "prices": prices,
+            "jobs": [self._summary(job) for job in self._jobs()],
+        }
+
+    def _launch(self, path: Path, job: dict[str, Any]) -> None:
+        # 调用方持有准入锁；关闭与启动不能交错。
+        if self._closing:
+            raise EvaluationError("评测服务正在停止")
+        repo = _source_repo()
+        if repo is None:
+            raise EvaluationError("当前安装不含可验证的源码评测器")
+        job.update(status="queued", reason=None, queued_at=time.time())
+        (path / "pause").unlink(missing_ok=True)
+        _write(path / "job.json", job)
+        # 真实调用使用本机模型设置；零费用模式严格剥离继承的凭据及配置。
+        env = dict(os.environ) if job["mode"] == "live" else build_launcher_env()
+        env["XSGENT_HOME"] = str(self.home)
+        env.pop("XSGENT_EVAL_CMD", None)
+        env.pop("XSGENT_PRICE_SNAPSHOT", None)
+        flags: dict[str, Any] = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+            if sys.platform == "win32" else {}
+        )
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "xsgent.app.evaluation", job["id"]],
+                cwd=repo, env=env, stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags,
+            )
+        except OSError as exc:
+            job.update(status="failed", reason="worker_start_failed")
+            _write(path / "job.json", job)
+            raise EvaluationError("评测进程启动失败") from exc
+        with self._children_lock:
+            self._children[job["id"]] = proc
+
+        def reap() -> None:
+            proc.wait()
+            if proc.stdin:
+                proc.stdin.close()
+            with self._children_lock:
+                self._children.pop(job["id"], None)
+
+        threading.Thread(target=reap, daemon=True, name="xsgent-eval-reaper").start()
+
+    def close(self) -> None:
+        """Web 停机先请求结算暂停；父进程管道关闭后 worker 取消当前调用。"""
+        self._closing = True
+        if not self.root.is_dir():
+            return
+        with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=True):
+            with self._children_lock:
+                children = list(self._children.items())
+            for job_id, proc in children:
+                if proc.poll() is None:
+                    (self._job_dir(job_id) / "pause").touch(mode=0o600, exist_ok=True)
+        for _, proc in children:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                if proc.stdin:
+                    proc.stdin.close()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    # 无法证明实际扣费：检查点 pending 保留，禁止自动续跑。
+                    if sys.platform == "win32":
+                        subprocess.run(
+                            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+                            check=False,
+                        )
+                    else:
+                        proc.terminate()
+                    proc.wait(timeout=5)
+        with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=True):
+            for job_id, proc in children:
+                path = self._job_dir(job_id)
+                job = _read(path / "job.json")
+                if proc.poll() is not None and job.get("status") in ACTIVE:
+                    job.update(status="interrupted", reason="worker_interrupted")
+                    _write(path / "job.json", job)
+
+    def source_sync(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        """源码同步与评测准入互斥，避免运行中的任务跨版本。"""
+        self._ensure()
+        with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=True) as locked:
+            if not locked or self._reconcile_locked():
+                raise EvaluationError("评测 Session 正在运行，请先暂停并等待结算")
+            return fn(*args, **kwargs)
+
+    def start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        repo = _source_repo()
+        if repo is None:
+            raise EvaluationError("正式安装包暂不包含可验证源码，请使用源码安装运行评测")
+        mode = payload.get("mode")
+        if mode not in ("preflight", "fake", "live"):
+            raise EvaluationError("未知评测模式")
+        job_id = str(payload.get("id") or "")
+        if not ID_PATTERN.fullmatch(job_id):
+            raise EvaluationError("缺少有效操作 ID")
+        job: dict[str, Any] = {
+            "id": job_id, "mode": mode, "phase": "pilot" if mode == "live" else "full",
+            "created_at": time.time(), "sha": _source_sha(repo, clean=mode == "live"),
+            "planned": 60 if mode != "preflight" else 0,
+        }
+        if mode == "live":
+            if payload.get("acknowledge_cost") is not True:
+                raise EvaluationError("真实评测可能消耗模型 API 余额或 Coding Plan 额度，请先确认")
+            model = payload.get("model")
+            price = next((p for p in _prices() if p["model"] == model), None)
+            if not price or price != payload.get("price"):
+                raise EvaluationError("模型缺少 USD 定价或定价已变化，请刷新确认")
+            effort = payload.get("effort")
+            if effort not in ("low", "medium", "high"):
+                raise EvaluationError("请选择推理档位")
+            total = _positive(payload, "total_usd")
+            pilot = _positive(payload, "pilot_usd")
+            attempt = _positive(payload, "attempt_usd")
+            total_tokens = _positive(payload, "total_tokens", integer=True)
+            pilot_tokens = _positive(payload, "pilot_tokens", integer=True)
+            if not attempt <= pilot <= total or pilot_tokens > total_tokens:
+                raise EvaluationError("单次、试点、完整评测预算层级不合法")
+            job.update(model=model, effort=effort, price=price, budget={
+                "total_usd": total, "pilot_usd": pilot, "attempt_usd": attempt,
+                "total_tokens": total_tokens, "pilot_tokens": pilot_tokens,
+            })
+        self._ensure()
+        with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=True) as locked:
+            if not locked:
+                raise EvaluationError("无法取得评测准入锁")
+            path = self.root / job_id
+            if path.exists():
+                prior = _read(self._job_dir(job_id) / "job.json")
+                return self._summary(prior)
+            if self._reconcile_locked():
+                raise EvaluationError("已有评测 Session 正在运行")
+            if mode == "live" and any(
+                other.get("mode") == "live" and other.get("status") == "interrupted"
+                and not other.get("reviewed") for other in self._jobs()
+            ):
+                raise EvaluationError("存在未核对的中断真实评测，请先核对额度")
+            path.mkdir(mode=0o700)
+            self._launch(path, job)
+        return self._summary(job)
+
+    def pause(self, job_id: str) -> dict[str, Any]:
+        self._ensure()
+        with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=True) as locked:
+            if not locked:
+                raise EvaluationError("无法取得评测准入锁")
+            path = self._job_dir(job_id)
+            job = _read(path / "job.json")
+            if job.get("status") in ACTIVE:
+                (path / "pause").touch(mode=0o600, exist_ok=True)
+            return self._summary(job)
+
+    def review_interrupted(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("acknowledge_review") is not True:
+            raise EvaluationError("请先核对实际额度和执行进程")
+        self._ensure()
+        with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=True) as locked:
+            if not locked or self._reconcile_locked():
+                raise EvaluationError("还有评测进程在运行")
+            path = self._job_dir(job_id)
+            job = _read(path / "job.json")
+            if job.get("status") != "interrupted":
+                raise EvaluationError("当前评测不需要人工核对")
+            job["reviewed"] = True
+            _write(path / "job.json", job)
+            return self._summary(job)
+
+    def resume(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self._ensure()
+        with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=True) as locked:
+            if not locked or self._reconcile_locked():
+                raise EvaluationError("已有评测正在运行")
+            path = self._job_dir(job_id)
+            job = _read(path / "job.json")
+            view = self._summary(job)
+            if not view["resumable"]:
+                raise EvaluationError("当前评测不能安全续跑，请核对检查点")
+            if job["mode"] == "live":
+                if any(
+                    other.get("mode") == "live" and other.get("status") == "interrupted"
+                    and not other.get("reviewed") for other in self._jobs()
+                ):
+                    raise EvaluationError("存在未核对的中断真实评测，请先核对额度")
+                if payload.get("acknowledge_cost") is not True:
+                    raise EvaluationError("继续真实评测前请确认额度消耗")
+                if job["price"] not in _prices():
+                    raise EvaluationError("模型定价已变化，不能续跑")
+                if job["phase"] == "pilot" and view["completed"] >= 12:
+                    if payload.get("continue_full") is not True:
+                        raise EvaluationError("试点完成，请明确批准剩余 48 次")
+                    job["phase"] = "full"
+            job["resume"] = True
+            self._launch(path, job)
+            return self._summary(job)
+
+
+def _load_paired(repo: Path) -> Any:
+    name = "xsgent_web_paired_benchmark"
+    spec = importlib.util.spec_from_file_location(name, repo / "evals" / "paired_benchmark.py")
+    if spec is None or spec.loader is None:
+        raise EvaluationError("评测器不可用")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _execute(path: Path, job: dict[str, Any]) -> None:
+    repo = _source_repo()
+    if repo is None:
+        raise EvaluationError("评测器不可用")
+    if _source_sha(repo, clean=job["mode"] == "live") != job["sha"]:
+        raise EvaluationError("源码版本已变化")
+    if job["mode"] == "live" and job["price"] not in _prices():
+        raise EvaluationError("模型定价已变化")
+    paired = _load_paired(repo)
+    runner = paired._load_eval_runner()
+    pause = (path / "pause").exists
+    if job["mode"] == "preflight":
+        tasks = runner.discover_tasks()
+        job.update(planned=len(tasks), completed=0, checks=[])
+        _write(path / "job.json", job)
+        for task in tasks:
+            if pause():
+                job.update(status="paused", reason="preflight_paused")
+                return
+            result = runner.dry_run_task(task, strict=True)
+            state = "draft" if result.draft else "passed" if result.ok else "failed"
+            job["checks"].append({
+                "task": task.id, "status": state, "missing": list(task.missing_requirements()),
+            })
+            job["completed"] += 1
+            _write(path / "job.json", job)
+        job.update(
+            status="complete" if all(r["status"] == "passed" for r in job["checks"]) else "failed",
+            reason="preflight_finished",
+        )
+        return
+    tasks = runner.discover_tasks(",".join(E1_TASKS))
+    if {task.id for task in tasks} != set(E1_TASKS):
+        raise EvaluationError("E1 任务集不完整")
+    options: dict[str, Any] = {}
+    live = job["mode"] == "live"
+    if live:
+        budget = job["budget"]
+        options.update(
+            model=job["model"], reasoning_effort=job["effort"],
+            max_cost_usd=budget["total_usd"], max_tokens=budget["total_tokens"],
+            per_attempt_budget_usd=budget["attempt_usd"],
+        )
+        if job["phase"] == "pilot":
+            options.update(
+                stop_after_settled=12, stage_max_cost_usd=budget["pilot_usd"],
+                stage_max_tokens=budget["pilot_tokens"],
+            )
+        # 真实试点前严格校验固定任务；缺依赖或草稿就停，不发请求。
+        if not job.get("resume"):
+            job.update(preflight_completed=0, preflight_planned=len(tasks), checks=[])
+            _write(path / "job.json", job)
+            for task in tasks:
+                if pause():
+                    job.update(status="paused", reason="preflight_paused")
+                    return
+                result = runner.dry_run_task(task, strict=True)
+                job["checks"].append({
+                    "task": task.id, "status": "passed" if result.ok and not result.draft
+                    and not result.skipped else "failed",
+                    "missing": list(task.missing_requirements()),
+                })
+                if not result.ok or result.draft or result.skipped:
+                    job.update(status="failed", reason="preflight_failed")
+                    return
+                job["preflight_completed"] += 1
+                _write(path / "job.json", job)
+    ledger = path / "ledger.json"
+    report = paired.run_benchmark(
+        tasks, strategies=["single", "swarm_verified"], baseline="single", repeat=3,
+        seed=42, pilot_tasks=PILOT_TASKS, fake=not live, checkpoint_path=ledger,
+        resume_path=ledger if job.get("resume") else None, stop_requested=pause, **options,
+    )
+    guard = report["budget_guard"]
+    reason = guard.get("stop_reason")
+    if guard.get("in_flight"):
+        job.update(status="interrupted", reason=reason or "unknown_outcome")
+    elif guard["completed_attempts"] == guard["planned_attempts"] and not reason:
+        job.update(status="complete", reason=None)
+    else:
+        job.update(status="paused", reason=reason)
+
+
+def _worker(job_id: str) -> None:
+    control = EvaluationControl()
+    path = control._job_dir(job_id)
+    # 所有准入、重启修复与 worker 启动使用相同锁顺序。
+    with contextlib.ExitStack() as stack:
+        with hold_io_lock(
+            control.root / ".admission.lock", exclusive=True, blocking=True
+        ) as admitted:
+            if not admitted:
+                return
+            job = _read(path / "job.json")
+            if job.get("status") != "queued":
+                return
+            if not stack.enter_context(
+                hold_io_lock(control.root / ".worker.lock", exclusive=True, blocking=False)
+            ):
+                job.update(status="failed", reason="worker_conflict")
+                _write(path / "job.json", job)
+                return
+            job.update(status="running")
+            _write(path / "job.json", job)
+        worker_done = threading.Event()
+
+        def watch_parent() -> None:
+            # stdin 是 Web 持有的生命管道；浏览器断线不关闭它。
+            # Web 退出、崩溃或关闭管道时，禁止派发新尝试并中断当前等待。
+            if os.read(sys.stdin.fileno(), 1) == b"" and not worker_done.is_set():
+                (path / "pause").touch(mode=0o600, exist_ok=True)
+                if sys.platform == "win32":
+                    signal.raise_signal(signal.SIGINT)
+                else:
+                    os.kill(os.getpid(), signal.SIGINT)
+
+        threading.Thread(target=watch_parent, daemon=True, name="xsgent-eval-parent").start()
+        try:
+            if job["mode"] == "live":
+                _execute(path, job)
+            else:
+                # 假评测/检查器不可读取用户模型配置。
+                with tempfile.TemporaryDirectory(prefix="xsgent-eval-free-") as free_home:
+                    os.environ["XSGENT_HOME"] = free_home
+                    _execute(path, job)
+        except (
+            KeyboardInterrupt, OSError, ValueError, RuntimeError, subprocess.SubprocessError,
+        ):
+            pending = (_read(path / "ledger.json").get("budget_guard") or {}).get("in_flight")
+            job.update(
+                status="interrupted" if pending else "failed",
+                reason="worker_failed",
+            )
+        finally:
+            worker_done.set()
+            _write(path / "job.json", job)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit(2)
+    _worker(sys.argv[1])

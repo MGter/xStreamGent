@@ -580,7 +580,7 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
 }
 .side-schedule { margin-top: 4px; padding: 7px 0 5px; flex: none; }
 .side-pinned { margin-top: 2px; padding: 7px 0 5px; flex: none; }
-.side-projects { margin-top: 2px; padding: 7px 0 0; flex: 1; min-height: 0; }
+.side-projects { margin-top: 2px; padding: 7px 0 0; flex: 0 1 auto; min-height: 0; }
 .side-projects.collapsed { flex: none; }
 .side-section-head { display: flex; align-items: center; gap: 2px; padding: 0 8px 4px 10px; flex: none; }
 .side-section-toggle {
@@ -7005,4 +7005,34 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
   stroke-width: 1.6;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+
+/* 评测为全局工作区：会话保持开启，不与右侧按会话统计混合。 */
+.side-evaluation { flex: none; margin-top: 2px; padding: 7px 0 5px; }
+.eval-nav { border-radius: var(--radius); }
+.evaluation-panel { display: flex; flex-direction: column; gap: 12px; overflow: auto; padding: 16px; min-width: 0; height: 100%; }
+.eval-header, .eval-run-heading, .eval-summary-row, .eval-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.eval-header h2 { display: flex; gap: 8px; align-items: center; flex: 1; margin: 0; font-size: 18px; }
+.eval-card, .eval-run { border: 1px solid var(--line); border-radius: var(--radius-card); padding: 12px; min-width: 0; background: var(--surface); }
+.eval-card { display: flex; flex-direction: column; gap: 12px; }
+.eval-card h3 { margin: 0; font-size: 15px; }
+.eval-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; color: var(--fg); }
+.eval-field input, .eval-field select { min-height: 32px; width: 100%; min-width: 0; }
+.eval-live-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 12px; }
+.eval-live-fields[hidden] { display: none; }
+.eval-live-fields .eval-note, .eval-warning { grid-column: 1 / -1; }
+.eval-note { color: var(--dim); margin: 0; overflow-wrap: anywhere; }
+.eval-warning { border: 1px solid var(--yellow); color: var(--fg); padding: 10px; border-radius: var(--radius); margin: 0; }
+.eval-error { color: var(--red); margin: 0; overflow-wrap: anywhere; }
+.eval-actions { justify-content: flex-end; }
+.eval-actions button { min-height: 32px; }
+.eval-history { display: flex; flex-direction: column; gap: 8px; }
+.eval-run { display: flex; flex-direction: column; gap: 8px; background: var(--card-inner); overflow-wrap: anywhere; }
+.eval-run-heading b { flex: 1; }
+.eval-run p { margin: 0; }
+.eval-run progress { width: 100%; accent-color: var(--primary); }
+.eval-summary-row { justify-content: space-between; border-top: 1px solid var(--line-soft); padding-top: 6px; }
+@media (max-width: 900px), (pointer: coarse) {
+  .eval-nav, .evaluation-panel button, .evaluation-panel select, .evaluation-panel input { min-height: var(--touch-target); }
+  .evaluation-panel { padding: 12px; }
 }

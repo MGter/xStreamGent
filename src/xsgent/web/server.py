@@ -181,6 +181,11 @@ def create_app(
 
     update_control = UpdateControl(hub, terminals)
     hub.update_control = update_control
+    from xsgent.app.evaluation import EvaluationControl
+
+    evaluation = EvaluationControl()
+    update_control.evaluation_busy = evaluation.is_busy
+    update_control.evaluation_source_sync = evaluation.source_sync
     office_pdfs = OfficePdfCache()
     new_file_mode = 0o666 & ~_umask()
 
@@ -218,6 +223,7 @@ def create_app(
 
     from xsgent.web.routes.audit import AuditRouteBindings, make_audit_routes
     from xsgent.web.routes.auth import AuthRouteBindings, make_auth_routes
+    from xsgent.web.routes.evaluation import make_evaluation_routes
     from xsgent.web.routes.files import FileRouteBindings, make_file_routes
     from xsgent.web.routes.presets import PresetRouteBindings, make_preset_routes
     from xsgent.web.routes.sessions import SessionRouteBindings, make_session_route_handlers
@@ -318,6 +324,7 @@ def create_app(
             # Freeze admission before closing resources, then drain independent owners.
             errors = await asyncio.gather(
                 update_control.close(),
+                asyncio.to_thread(evaluation.close),
                 office_pdfs.aclose(),
                 terminals.aclose(),
                 hub.aclose(),
@@ -333,6 +340,10 @@ def create_app(
             *file_routes,
             *preset_routes,
             *audit_routes,
+            *make_evaluation_routes(
+                evaluation, is_allowed=auth.allowed, same_origin=_same_origin,
+                read_json_body=_read_json_body,
+            ),
             Route(
                 "/api/sessions/{session_id}/freeze", session_freeze_route, methods=["GET", "POST"]
             ),

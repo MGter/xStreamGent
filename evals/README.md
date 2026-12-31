@@ -5,6 +5,8 @@
 
 ## 快速开始
 
+源码 Web 工作台支持 Project 列表下方的独立[评测 Session](../docs/usage.md#web-评测-session)：免费预检、模拟配对和需明确预算确认的真实 E1 试点。与下方 CLI 共用运行器。
+
 ```bash
 # 不调用模型：校验任务文件；检查脚本必须对参考解通过、对初始文件失败
 uv run python evals/run.py --dry-run
@@ -92,9 +94,9 @@ evals/tasks/<id>/
 
 `evals/checklib.py` 提供常用工具：`same_as_original`、`check_workspace_unchanged`（全文件 SHA-256 + 禁止新增）、`check_allowed_changes`（严格白名单修改/创建）、`no_match`、`cmake_build_and_run`、`answer_line` 等。
 
-## 现有任务（共 23 个）
+## 现有任务（共 26 个）
 
-### 基础与回归任务（18 个）
+### 基础与回归任务（21 个）
 
 | id | 难度 | 考察点 |
 | --- | --- | --- |

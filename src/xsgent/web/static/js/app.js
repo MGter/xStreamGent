@@ -5,6 +5,7 @@
 import { api, callHere, state } from "./api.js";
 import { currentSkin, getSkins, initInitialSkin, isCurrentComicVariant, onCatalogChange, refreshCatalog, setSkin as applySkinSelection, setTheme as applyThemeTarget, toggleTheme as toggleAppearanceTheme } from "./appearance.js";
 import { createAuditPanel } from "./audit.js";
+import { createEvaluationPanel } from "./evaluation.js";
 import { openAvatarDialog, setAvatars, syncIdentityNames } from "./avatars.js";
 import { openPresetManagerDialog } from "./preset_manager.js";
 import { ChatPane, invalidatePrefetch, markSessionDeleted, prefetchSession } from "./chat.js";
@@ -207,6 +208,7 @@ const chatHooks = {
 };
 
 const types = {
+  evaluation: { label: "评测", single: true, create: () => createEvaluationPanel() },
   chat: { label: "对话", duplicateHint: "再开一个面板看同一会话（输入、输出同步）", create: (pane) => new ChatPane(pane, chatHooks) },
 };
 
@@ -227,6 +229,7 @@ const layout = new Layout(centerStage, {
       activeChat = pane.instance;
       applyActive(true);
     }
+    drawTopbar();
   },
   onEmpty: () => targetChat(),
   onChange: () => drawTopbar(),
@@ -363,6 +366,16 @@ const footerEnvBtn = h("button.side-footer-env", {
 const sideFooter = h("div.side-footer", {},
   h("div.side-footer-version-row", {}, footerEnvBtn, footerVersion));
 
+const evaluationEntry = h("button.side-section-toggle.eval-nav", {
+  type: "button", onclick: () => {
+    if (ui.rightMax) setRightMax(false);
+    layout.add("evaluation", {}, { asTab: true });
+    if (narrow.matches) setLeftOpen(false);
+  },
+}, h("span.side-section-icon", { ariaHidden: "true" }, icon("flask")),
+  h("span.side-section-label", {}, "评测"));
+sessionsPanel.append(h("div.side-section.side-evaluation", {},
+  h("div.side-section-head", {}, evaluationEntry)));
 leftSidebar.replaceChildren(drawerHeader("项目与会话", () => setLeftOpen(false)), sessionsPanel, sideFooter);
 rightSidebar.prepend(drawerHeader("工具面板", () => setRightOpen(false)));
 
@@ -709,6 +722,7 @@ function drawTopbar() {
   const meta = state.meta;
   const labelled = (id, text) => (state.keys[id] ? `${text}（${keyLabel(state.keys[id])}）` : text);
   const skin = currentSkin();
+  const evaluationActive = layout.panes.get(layout.active)?.type === "evaluation";
   const titleText = meta?.title ?? "新会话";
   const renameCurrent = async () => {
     if (!meta) return;
@@ -770,14 +784,14 @@ function drawTopbar() {
   const oldFocusHint = oldFocus?.dataset.hint;
   topbar.replaceChildren(
     h("div.top-cluster", {}, leftToggle, splitMenu),
-    h("div.breadcrumb", {},
+    evaluationActive ? h("div.breadcrumb", {}, h("span.bc-title", {}, "评测工作区")) : h("div.breadcrumb", {},
       h("span.bc-project", { title: meta?.root ?? "" }, projectNameOf(meta)),
       h("span.bc-sep", {}, "/"),
       meta?.running ? h("span.bc-dot", { title: "正在运行" }) : null,
       h("button.bc-title", { type: "button", title: `${titleText}（点击重命名）`, onclick: renameCurrent }, titleText),
       meta?.remote ? h("span.bc-remote", {}, meta.remote) : null),
     h("div.top-cluster", {},
-      moreChat,
+      evaluationActive ? null : moreChat,
       iconButton("help", labelled("help", "快捷键与命令"), () => runAction("help", true), "", "help"),
       iconButton("palette", labelled("theme", `切换皮肤（当前：${skin.name}）`), (event) => openSkinMenu(event.currentTarget), "", "theme"),
       iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true), "", "settings"),
@@ -875,6 +889,8 @@ addEventListener("keydown", (event) => {
   if (!key) return;
   const inTerminal = Boolean(event.target.closest?.(".term .screen"));
   const action = Object.keys(state.keys).find((id) => state.keys[id] === key);
+  const evalFocused = layout.panes.get(layout.active)?.type === "evaluation";
+  if (evalFocused && (key === "ctrl+c" || action === "permission" || action === "expand")) return;
   const allowed = key === "shift+tab" ? event.target.classList?.contains("prompt") : true;
   if (action && allowed && (!inTerminal || worksInTerminal(action, key))) {
     event.preventDefault();

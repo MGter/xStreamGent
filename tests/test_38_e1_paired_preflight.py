@@ -910,3 +910,27 @@ def test_lro_ambiguous_result_remains_pending(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="未结算尝试"):
         pb.run_benchmark(tasks, **options, resume_path=checkpoint, task_runner=ambiguous)
     assert len(calls) == 1
+
+
+def test_operator_pause_at_settled_boundary(tmp_path: Path) -> None:
+    paired = _load_paired_benchmark()
+    runner = paired._load_eval_runner()
+    tasks = runner.discover_tasks("py-fix-failing-test")
+    checkpoint = tmp_path / "pause.json"
+    calls = 0
+
+    def requested():
+        return calls >= 1
+
+    def synthetic(task, strategy, attempt):
+        nonlocal calls
+        calls += 1
+        return paired._fake_run_task(task, strategy, attempt=attempt, seed=42)
+
+    report = paired.run_benchmark(
+        tasks, strategies=["single", "swarm_verified"], repeat=1, fake=True,
+        checkpoint_path=checkpoint, task_runner=synthetic, stop_requested=requested,
+    )
+    assert report["budget_guard"]["completed_attempts"] == 1
+    assert report["budget_guard"]["in_flight"] is None
+    assert report["budget_guard"]["stop_reason"] == "operator_paused"

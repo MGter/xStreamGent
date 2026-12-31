@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from xsgent.app.evaluation import EvaluationError
 from xsgent.app.update import UpdateError, UpdateService
 from xsgent.web.hub_types import Client, HubError
 from xsgent.web.protocol import (
@@ -157,11 +158,18 @@ async def handle_update_dev_install(hub: Any, client: Client, req: UpdateDevInst
 
 async def handle_update_git_sync(hub: Any, client: Client, req: UpdateGitSyncRequest) -> Any:
     svc = _service_for(hub)
+    sync_guard = getattr(getattr(hub, "update_control", None), "evaluation_source_sync", None)
+
+    def sync(**kwargs: Any) -> Any:
+        if sync_guard is not None:
+            return sync_guard(svc.request_git_sync, **kwargs)
+        return svc.request_git_sync(**kwargs)
+
     try:
         return await _run_mutation(
             hub,
             "git-sync",
-            svc.request_git_sync,
+            sync,
             branch=req.branch,
             run_uv_sync=req.run_uv_sync,
             allow_unverified_dev=req.allow_unverified_dev,
@@ -170,6 +178,8 @@ async def handle_update_git_sync(hub: Any, client: Client, req: UpdateGitSyncReq
         )
     except UpdateError as exc:
         raise HubError(str(exc), code=exc.code) from exc
+    except EvaluationError as exc:
+        raise HubError(str(exc)) from exc
 
 
 def register(router: OpRouter) -> None:
