@@ -239,19 +239,19 @@ export function createEvaluationPanel() {
       const summaryEntries = Object.entries(job.summary || {});
       const summaryBlock = summaryEntries.length ? h("div.eval-summary-grid", {},
         ...summaryEntries.map(([key, row]) =>
-          h("div.eval-summary-row", {},
+          h("div.eval-summary-row.is-strategy", {},
             h("b", {}, key === "single" ? "单 Agent" : "分支 + 验证"),
             h("span", {}, `${row.runs ?? 0} 次 · 通过率 ${typeof row.pass_rate === "number" ? (row.pass_rate * 100).toFixed(1) + "%" : "—"}`),
             h("span", {}, `耗时 P50 ${typeof row.duration_p50_s === "number" ? row.duration_p50_s.toFixed(1) + "s" : "—"}`),
             job.mode === "live" ? h("span", {}, `每成功任务 ${typeof row.cost_per_successful_task === "number" ? "$" + row.cost_per_successful_task.toFixed(4) : "—"} · 计价覆盖 ${typeof row.cost_coverage === "number" ? (row.cost_coverage * 100).toFixed(0) + "%" : "—"}`) : null)))
         : null;
       const checks = job.checks?.length ? h("details", { "data-key": job.id + ":checks", open: opened.has(job.id + ":checks") }, h("summary", {}, `题目校验明细（${job.checks.length}）`),
-        ...job.checks.map(row => h("div.eval-summary-row", {}, row.task, h("span", {}, row.status === "passed" ? "通过" : row.status === "draft" ? "草稿" : row.missing?.length ? "缺少 " + row.missing.join(", ") : "失败")))) : null;
+        ...job.checks.map(row => h("div.eval-summary-row.is-check", {}, h("span", {}, row.task), h("span", {}, row.status === "passed" ? "通过" : row.status === "draft" ? "草稿" : row.missing?.length ? "缺少 " + row.missing.join(", ") : "失败")))) : null;
       const attempts = job.attempts?.length ? h("details", { "data-key": job.id + ":attempts", open: opened.has(job.id + ":attempts") }, h("summary", {}, `逐次尝试（${job.attempts.length}）`),
-        ...job.attempts.map(row => h("div.eval-summary-row", {},
-          h("span", {}, `${row.task} · ${row.strategy} · #${row.attempt}`),
-          h("span", {}, row.passed === true ? "通过" : row.passed === false ? "未通过" : "未知"),
-          job.mode === "live" ? h("span", {}, `Token ${row.tokens ?? "—"} · 费用 ${row.cost_usd == null ? "—" : "$" + row.cost_usd.toFixed(4)}`) : null))) : null;
+        ...job.attempts.map(row => h("div.eval-summary-row.is-attempt", {},
+          h("span.eval-attempt-name", {}, `${row.task} · ${row.strategy} · #${row.attempt}`),
+          h("span.eval-attempt-status", {}, row.passed === true ? "通过" : row.passed === false ? "未通过" : "未知"),
+          job.mode === "live" ? h("span.eval-attempt-cost", {}, `Token ${row.tokens ?? "—"} · 费用 ${row.cost_usd == null ? "—" : "$" + row.cost_usd.toFixed(4)}`) : null))) : null;
       const reasonText = evaluationReason(job.reason);
       const dateLabel = formatEvalDate(job.created_at);
       const versionLabel = formatEvalVersion(job);

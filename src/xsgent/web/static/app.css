@@ -7062,6 +7062,37 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
 .eval-status-badge[data-tone="danger"] .eval-status-dot { background: var(--red); }
 .eval-summary-grid { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--line-soft); }
 .eval-summary-row { justify-content: space-between; font-size: 13px; border-top: 1px solid var(--line-soft); padding-top: 6px; font-variant-numeric: tabular-nums; }
+.eval-summary-row.is-strategy,
+.eval-summary-row.is-attempt,
+.eval-summary-row.is-check {
+  display: grid;
+  align-items: center;
+  gap: 8px 12px;
+}
+.eval-summary-row.is-strategy {
+  grid-template-columns: minmax(90px, 110px) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.35fr);
+}
+.eval-summary-row.is-strategy > span:last-child { text-align: right; }
+.eval-summary-row.is-attempt {
+  grid-template-columns: minmax(0, 1.5fr) 64px minmax(180px, 1fr);
+}
+.eval-summary-row.is-attempt .eval-attempt-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.eval-summary-row.is-attempt .eval-attempt-status { text-align: center; }
+.eval-summary-row.is-attempt .eval-attempt-cost { text-align: right; white-space: nowrap; }
+.eval-summary-row.is-check {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+@media (max-width: 640px) {
+  .eval-summary-row.is-strategy,
+  .eval-summary-row.is-attempt {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+  }
+  .eval-summary-row.is-strategy > span:last-child,
+  .eval-summary-row.is-attempt .eval-attempt-status,
+  .eval-summary-row.is-attempt .eval-attempt-cost { text-align: left; }
+}
 .eval-summary-grid > .eval-summary-row:first-child { border-top: 0; padding-top: 0; }
 @media (max-width: 900px), (pointer: coarse) {
   .eval-nav, .evaluation-panel button, .evaluation-panel .eval-link-btn, .evaluation-panel select, .evaluation-panel input { min-height: var(--touch-target); }
