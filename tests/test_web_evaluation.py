@@ -169,3 +169,184 @@ def test_worker_exception_records_truthful_settlement(
     saved = evaluation._read(path / "job.json")
     assert saved["status"] == status
     assert saved["reason"] == reason
+
+
+def test_prices_merge_magpie_and_config_overrides(tmp_path, monkeypatch):
+    from xsgent.config import ModelPrice
+
+    monkeypatch.setattr(
+        evaluation,
+        "effective_model_prices",
+        lambda: {
+            "codex/gpt-6.2-sol": ModelPrice(
+                model="codex/gpt-6.2-sol",
+                input_per_million=2.0,
+                output_per_million=10.0,
+                cached_input_per_million=0.1,
+                currency="USD",
+            ),
+            "local/cny-model": ModelPrice(
+                model="local/cny-model",
+                input_per_million=1.0,
+                output_per_million=2.0,
+                currency="CNY",
+            ),
+        },
+    )
+    rows = evaluation._prices()
+    assert [r["model"] for r in rows] == ["codex/gpt-6.2-sol"]
+    assert rows[0]["input_per_million"] == 2.0
+
+
+def test_export_and_delete_evaluation_job_routes(tmp_path: Path):
+    control = EvaluationControl(tmp_path)
+    control._ensure()
+    done_id = uuid.uuid4().hex
+    done_dir = control.root / done_id
+    done_dir.mkdir()
+    evaluation._write(done_dir / "job.json", {
+        "id": done_id,
+        "mode": "fake",
+        "phase": "full",
+        "status": "complete",
+        "version": "0.39.2",
+        "created_at": 1767140000.0,
+        "planned": 60,
+        "completed": 60,
+        "sha": "a" * 40,
+    })
+    evaluation._write(done_dir / "ledger.json", {
+        "mode": "fake",
+        "budget_guard": {"completed_attempts": 60, "planned_attempts": 60},
+        "summary_by_strategy": {"single": {"runs": 30, "pass_rate": 0.9}},
+    })
+
+    running_id = uuid.uuid4().hex
+    running_dir = control.root / running_id
+    running_dir.mkdir()
+    evaluation._write(running_dir / "job.json", {
+        "id": running_id,
+        "mode": "fake",
+        "status": "running",
+        "version": "0.39.2",
+        "created_at": 1767140100.0,
+        "planned": 60,
+    })
+    (running_dir / "ledger.json.lock").write_text("locked", encoding="utf-8")
+
+    app = Starlette(routes=make_evaluation_routes(
+        control,
+        is_allowed=lambda request: request.headers.get("x-test-auth") == "yes",
+        same_origin=lambda request: request.headers.get("origin") == "http://testserver",
+        read_json_body=lambda request: request.json(),
+    ))
+    with TestClient(app) as client:
+        # Unauthenticated export blocked
+        assert client.get(f"/api/evaluation/{done_id}/export").status_code == 401
+        headers = {"x-test-auth": "yes", "origin": "http://testserver"}
+
+        # Snapshot includes version
+        snap = client.get("/api/evaluation", headers=headers).json()
+        done_view = next(j for j in snap["jobs"] if j["id"] == done_id)
+        assert done_view["version"] == "0.39.2"
+
+        # Export returns downloadable JSON with version and date in filename
+        exp = client.get(f"/api/evaluation/{done_id}/export", headers=headers)
+        assert exp.status_code == 200
+        assert "attachment;" in exp.headers["content-disposition"]
+        assert "v0.39.2" in exp.headers["content-disposition"]
+        body = exp.json()
+        assert body["schema_version"] == 1
+        assert body["job"]["id"] == done_id
+        assert body["job"]["version"] == "0.39.2"
+
+        # Running/locked job cannot be deleted
+        refuse = client.post(
+            "/api/evaluation/delete", headers=headers,
+            json={"id": running_id, "acknowledge_delete": True},
+        )
+        assert refuse.status_code == 409
+        assert running_dir.exists()
+
+        # Completed job can be deleted cleanly
+        assert client.post(
+            "/api/evaluation/delete", headers=headers, json={"id": done_id},
+        ).status_code == 409
+        deleted = client.post(
+            "/api/evaluation/delete", headers=headers,
+            json={"id": done_id, "acknowledge_delete": True},
+        )
+        assert deleted.status_code == 200
+        assert deleted.json() == {"deleted": done_id, "cleanup_pending": False}
+        assert not done_dir.exists()
+        assert client.get(f"/api/evaluation/{done_id}/export", headers=headers).status_code == 404
+
+
+def test_delete_unknown_paid_attempt_cannot_bypass_review_or_replay(tmp_path, monkeypatch):
+    control = EvaluationControl(tmp_path)
+    control._ensure()
+    job_id = uuid.uuid4().hex
+    path = control.root / job_id
+    path.mkdir()
+    evaluation._write(path / "job.json", {
+        "id": job_id, "status": "interrupted", "mode": "live", "created_at": time.time(),
+        "phase": "pilot", "planned": 60,
+    })
+    evaluation._write(path / "ledger.json", {
+        "budget_guard": {"in_flight": {"task": "py-fix-failing-test"}, "completed_attempts": 1},
+    })
+    assert not control._summary(evaluation._read(path / "job.json"))["deletable"]
+    with pytest.raises(EvaluationError, match="核对"):
+        control.delete(job_id, {"acknowledge_delete": True})
+    assert path.exists()
+    control.review_interrupted(job_id, {"acknowledge_review": True})
+    assert control.delete(job_id, {"acknowledge_delete": True})["cleanup_pending"] is False
+    assert not path.exists()
+    assert control.delete(job_id, {"acknowledge_delete": True})["deleted"] == job_id
+    monkeypatch.setattr(evaluation, "_identity", lambda **_: {"sha": "a" * 40})
+    with pytest.raises(EvaluationError, match="已删除"):
+        control.start({"mode": "fake", "id": job_id})
+
+
+def test_export_excludes_raw_ledger_and_retries_cleanup(tmp_path, monkeypatch):
+    control = EvaluationControl(tmp_path)
+    control._ensure()
+    job_id = uuid.uuid4().hex
+    path = control.root / job_id
+    path.mkdir()
+    evaluation._write(path / "job.json", {
+        "id": job_id, "mode": "fake", "status": "complete", "version": "0.39.2",
+        "created_at": time.time(), "planned": 60,
+    })
+    evaluation._write(path / "ledger.json", {
+        "budget_guard": {"completed_attempts": 60, "private": "SENSITIVE_LEDGER_CANARY"},
+        "summary_by_strategy": {"single": {
+            "runs": 30, "pass_rate": 0.9, "cost_per_successful_task": 3.5,
+            "private": "SENSITIVE_LEDGER_CANARY",
+        }},
+        "provider_snapshot": {"base_url": "https://private.example.invalid/hidden"},
+        "results_by_strategy": {"single": [{
+            "task": "py-fix-failing-test", "attempt": 1, "passed": True,
+            "check_output": "SENSITIVE_LEDGER_CANARY",
+        }]},
+    })
+    _, report = control.export_job(job_id)
+    rendered = json.dumps(report)
+    assert "SENSITIVE_LEDGER_CANARY" not in rendered
+    assert "private.example.invalid" not in rendered
+    assert report["job"]["summary"]["single"]["cost_per_successful_task"] is None
+    assert report["job"]["attempts"][0]["task"] == "py-fix-failing-test"
+    # 原子删除后若进程文件因 Windows 句柄暂时无法清除，下次读取会继续。
+    (path / "temporary").mkdir()
+    original = evaluation.shutil.rmtree
+
+    def fail_cleanup(_path):
+        raise OSError("simulated occupied handle")
+
+    with monkeypatch.context() as m:
+        m.setattr(evaluation.shutil, "rmtree", fail_cleanup)
+        assert control.delete(job_id, {"acknowledge_delete": True})["cleanup_pending"]
+    assert not path.exists()
+    assert callable(original)
+    control.snapshot()
+    assert not any(control._deleted_dir(job_id).iterdir())

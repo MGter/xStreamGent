@@ -1,4 +1,4 @@
-import { h, icon } from "./util.js";
+import { h, icon, saveFile, toast } from "./util.js";
 import { confirmBox } from "./dialogs.js";
 import {
   activeEvaluation,
@@ -7,6 +7,8 @@ import {
   evaluationStatus,
   evaluationStatusTone,
   evaluationUsage,
+  formatEvalDate,
+  formatEvalVersion,
   formatTokenCount,
 } from "./evaluation_state.js";
 
@@ -138,6 +140,9 @@ export function createEvaluationPanel() {
     start.textContent = live ? "开始真实试点" : "开始免费评测";
     formHint.textContent = pending ? "提交中…" : disabledReason;
     formHint.hidden = !formHint.textContent;
+    for (const link of history.querySelectorAll(".eval-link-btn")) {
+      link.setAttribute("aria-disabled", String(pending));
+    }
     for (const control of history.querySelectorAll("button[data-eval-action]")) {
       control.disabled = pending || control.dataset.locked === "true";
     }
@@ -157,7 +162,8 @@ export function createEvaluationPanel() {
     generation += 1;
     pending = true; error.hidden = true; updateForm();
     try {
-      await request(action, payload);
+      const response = await request(action, payload);
+      if (response.cleanup_pending) fail(new Error("评测记录已删除，过程文件待自动清理。"));
       retryPayload = null;
       await pull();
     } catch (exc) { fail(exc); await pull(); }
@@ -196,6 +202,26 @@ export function createEvaluationPanel() {
     await mutation("resume", { id: job.id, acknowledge_cost: job.mode === "live", continue_full: full });
   }
 
+  async function downloadReport(event, job) {
+    event.preventDefault();
+    if (disposed || pending) return;
+    pending = true; updateForm();
+    try {
+      const response = await fetch(`/api/evaluation/${encodeURIComponent(job.id)}/export`, {
+        credentials: "same-origin", cache: "no-store",
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.error || "导出评测结果失败");
+      }
+      const body = await response.text();
+      const filename = response.headers.get("content-disposition")?.match(/filename="([A-Za-z0-9_.+-]+\.json)"/)?.[1]
+        || "xsgent-evaluation.json";
+      if (!disposed) saveFile(filename, body, "application/json;charset=utf-8");
+    } catch (exc) { if (!disposed) toast(exc.message || "导出评测结果失败", "error"); }
+    finally { pending = false; updateForm(); }
+  }
+
   function drawJobs() {
     if (!snapshot.jobs.length) {
       history.replaceChildren(h("p.eval-note", {}, "暂无评测记录。"));
@@ -227,13 +253,35 @@ export function createEvaluationPanel() {
           h("span", {}, row.passed === true ? "通过" : row.passed === false ? "未通过" : "未知"),
           job.mode === "live" ? h("span", {}, `Token ${row.tokens ?? "—"} · 费用 ${row.cost_usd == null ? "—" : "$" + row.cost_usd.toFixed(4)}`) : null))) : null;
       const reasonText = evaluationReason(job.reason);
+      const dateLabel = formatEvalDate(job.created_at);
+      const versionLabel = formatEvalVersion(job);
+      const artifactRef = job.sha?.slice(0, 7) || (job.artifact_sha256 ? "安装产物 " + job.artifact_sha256.slice(0, 12) : "—");
+      const exportLink = !activeEvaluation(job.status) ? h("a.eval-link-btn", {
+        href: `/api/evaluation/${encodeURIComponent(job.id)}/export`,
+        download: "", onclick: event => downloadReport(event, job),
+        ariaLabel: `导出 ${MODES[job.mode] || job.mode}（${versionLabel} · ${dateLabel}）JSON`,
+      }, "导出 JSON") : null;
+      const deleteBtn = job.deletable && !snapshot.busy ? button("删除", async () => {
+        if (pending || disposed) return;
+        pending = true; updateForm();
+        const desc = [MODES[job.mode] || job.mode, versionLabel, dateLabel, job.model].filter(Boolean).join(" · ");
+        const ok = await confirmBox(
+          `将永久删除本地评测记录及账本文件（${desc}），删除后无法恢复。`,
+          "确认删除",
+          { danger: true, title: "确认删除评测记录" },
+        );
+        pending = false; updateForm();
+        if (ok && !disposed) await mutation("delete", { id: job.id, acknowledge_delete: true });
+      }, "danger", { disabled: pending, "data-eval-action": "delete" }) : null;
       return h("article.eval-run", { "data-job-id": job.id, tabIndex: -1 },
         h("div.eval-run-heading", {},
           h("b", {}, MODES[job.mode] || job.mode),
+          h("span.eval-tag.eval-tag-version", { title: "产出版本" }, versionLabel),
+          h("span.eval-tag.eval-tag-date", { title: "创建日期" }, dateLabel),
           h("span.eval-status-badge", { "data-tone": tone },
             h("span.eval-status-dot", { ariaHidden: "true" }),
             status)),
-        h("p.eval-meta", {}, `${new Date(job.created_at * 1000).toLocaleString()} · ${job.sha?.slice(0, 7) || (job.artifact_sha256 ? "安装产物 " + job.artifact_sha256.slice(0, 12) : "—")}${job.model ? " · " + job.model : ""}`),
+        h("p.eval-meta", {}, `${artifactRef}${job.model ? " · " + job.model : ""}`),
         h("div.eval-progress-row", {},
           h("span", {}, `已结算 ${job.completed} / ${target || "待发现"}`),
           job.current ? h("span.eval-note", {}, `${activeEvaluation(job.status) ? "正在执行" : "待核对"}：${job.current.task} / ${job.current.strategy}`) : null),
@@ -246,6 +294,8 @@ export function createEvaluationPanel() {
         reasonText ? h("p.eval-note", {}, reasonText) : null,
         checks, attempts,
         h("div.eval-actions", {},
+          exportLink,
+          deleteBtn,
           activeEvaluation(job.status) ? button(
             job.status === "pausing" ? "等待结算…" : "暂停评测",
             () => mutation("pause", { id: job.id }),

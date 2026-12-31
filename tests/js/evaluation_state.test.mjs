@@ -7,6 +7,8 @@ import {
   evaluationStatus,
   evaluationStatusTone,
   evaluationUsage,
+  formatEvalDate,
+  formatEvalVersion,
   formatTokenCount,
 } from "../../src/xsgent/web/static/js/evaluation_state.js";
 
@@ -64,4 +66,12 @@ test("unknown status and invalid billing samples remain unknown", () => {
   assert.equal(evaluationReason("constructor"), "评测停止，请核对结果与计量");
   assert.match(evaluationUsage({mode: "live", completed: 1, cost_samples_known: 1,
     token_samples_known: 1, known_cost_usd: -1, known_tokens: null}), /费用 —.*计量未完整/);
+});
+
+test("date and version labels clearly identify historical runs", () => {
+  assert.match(formatEvalDate(1767140000), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.equal(formatEvalDate(null), "未知日期");
+  assert.equal(formatEvalVersion({ version: "0.39.2" }), "v0.39.2");
+  assert.equal(formatEvalVersion({ version: "v0.39.2" }), "v0.39.2");
+  assert.equal(formatEvalVersion({}), "历史版本");
 });

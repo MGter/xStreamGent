@@ -15,6 +15,8 @@
  * @typedef {{
  *   mode?: string,
  *   status?: string,
+ *   version?: string | null,
+ *   created_at?: number | null,
  *   current?: unknown,
  *   completed?: number,
  *   known_cost_usd?: number | null,
@@ -139,4 +141,30 @@ export function evaluationReason(reason) {
     price_changed: "定价变化，停止后续调用",
   };
   return reason && Object.hasOwn(map, reason) ? map[reason] : (reason ? "评测停止，请核对结果与计量" : "");
+}
+
+/**
+ * 格式化评测记录日期时间（YYYY-MM-DD HH:mm），便于区分新旧历史记录。
+ * @param {number | null | undefined} tsSeconds
+ * @returns {string}
+ */
+export function formatEvalDate(tsSeconds) {
+  if (typeof tsSeconds !== "number" || !Number.isFinite(tsSeconds) || tsSeconds <= 0) {
+    return "未知日期";
+  }
+  const d = new Date(tsSeconds * 1000);
+  if (Number.isNaN(d.getTime())) return "未知日期";
+  const pad = (/** @type {number} */ n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/**
+ * 格式化评测产出版本号（如 "0.39.2" -> "v0.39.2"，缺失时返回 "历史版本"）。
+ * @param {EvaluationJob} job
+ * @returns {string}
+ */
+export function formatEvalVersion(job) {
+  const raw = typeof job.version === "string" ? job.version.trim() : "";
+  if (!raw) return "历史版本";
+  return raw.startsWith("v") ? raw : `v${raw}`;
 }

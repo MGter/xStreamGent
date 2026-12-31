@@ -950,3 +950,56 @@ def test_installed_identity_not_confused_with_git_sha():
         fp, {"observed_harness_sha": None, "observed_harness_artifact_sha256": "b" * 64}
     )
     assert paired.check_comparability(fp, {"harness_git_sha": "a" * 40})
+
+
+def test_magpie_price_frozen_in_attempt_home_and_user_override(tmp_path, monkeypatch):
+    from xsgent.agent import magpie_prices
+    from xsgent.config import ModelPrice, load_model_price_overrides
+
+    pb = _load_paired_benchmark()
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    monkeypatch.delenv("XSGENT_PRICE_SNAPSHOT", raising=False)
+    price = ModelPrice(model="synthetic/model", input_per_million=2, output_per_million=4)
+    monkeypatch.setattr(magpie_prices, "magpie_prices", lambda: {price.model: price})
+    snap = pb._capture_price_snapshot(price.model, fake=False)
+    assert snap["source"] == "magpie"
+    frozen = pb._with_frozen_price({}, price.model, snap)
+    monkeypatch.setattr(magpie_prices, "magpie_prices", lambda: {})
+    isolated = tmp_path / "isolated"
+    isolated.mkdir()
+    pb._materialize_eval_config(isolated, frozen)
+    assert load_model_price_overrides(isolated / "config.toml") == (price,)
+    assert pb._frozen_model_price(price.model, frozen) == price
+    assert not (tmp_path / "config.toml").exists()
+
+    (tmp_path / "config.toml").write_text(
+        '[pricing."synthetic/model"]\ninput_per_million=7\noutput_per_million=8\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(magpie_prices, "magpie_prices", lambda: {price.model: price})
+    raw = pb._capture_eval_config_files()
+    override = pb._capture_price_snapshot(price.model, fake=False)
+    assert override["source"] == "config"
+    assert pb._with_frozen_price(raw, price.model, override) == raw
+    assert pb._frozen_model_price(price.model, raw).input_per_million == 7
+
+
+def test_web_approved_price_drift_before_dispatch(tmp_path, monkeypatch):
+    from xsgent.config import ModelPrice
+
+    pb = _load_paired_benchmark()
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    monkeypatch.delenv("XSGENT_PRICE_SNAPSHOT", raising=False)
+    (tmp_path / "config.toml").write_text(
+        '[pricing."synthetic/model"]\ninput_per_million=3\noutput_per_million=4\n',
+        encoding="utf-8",
+    )
+    approved = ModelPrice(model="synthetic/model", input_per_million=1, output_per_million=4)
+    monkeypatch.setattr(pb, "_real_run_task", lambda *_a, **_k: pytest.fail("must not call"))
+    with pytest.raises(ValueError, match="确认后的模型定价发生变化"):
+        pb.run_benchmark(
+            _make_fake_tasks(pb, limit=1), strategies=["single"], model=approved.model,
+            max_cost_usd=1.0, max_tokens=1000, expected_price=approved.model_dump(),
+            checkpoint_path=tmp_path / "ledger.json",
+        )
+    assert not (tmp_path / "ledger.json").exists()

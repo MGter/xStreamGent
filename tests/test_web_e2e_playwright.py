@@ -1844,6 +1844,16 @@ def test_evaluation_session_entry_fake_run_and_refresh(tmp_path, isolated_home):
             page.reload(wait_until="networkidle")
             page.get_by_role("button", name="评测", exact=True).click()
             panel.get_by_text("已结算 60 / 60", exact=True).wait_for(timeout=10_000)
+            with page.expect_download() as download:
+                panel.get_by_role("link", name="导出", exact=False).click()
+            report = tmp_path / "evaluation-export.json"
+            download.value.save_as(str(report))
+            exported = json.loads(report.read_text(encoding="utf-8"))
+            assert exported["job"]["completed"] == 60
+            assert exported["job"]["mode"] == "fake"
+            assert exported["job"]["known_cost_usd"] is None
+            assert "provider_snapshot" not in exported
+            assert panel.locator(".eval-tag-version").is_visible()
             page.set_viewport_size({"width": 390, "height": 844})
             page.locator("#left-sidebar").wait_for(state="hidden", timeout=5000)
             page.locator("#right-sidebar").wait_for(state="hidden", timeout=5000)
@@ -1855,6 +1865,12 @@ def test_evaluation_session_entry_fake_run_and_refresh(tmp_path, isolated_home):
             panel.get_by_label("评测模式").select_option("live")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
+            panel.get_by_role("button", name="删除", exact=True).click()
+            page.get_by_role("button", name="取消", exact=True).click()
+            assert panel.locator(".eval-run").count() == 1
+            panel.get_by_role("button", name="删除", exact=True).click()
+            page.get_by_role("button", name="确认删除", exact=True).click()
+            panel.get_by_text("暂无评测记录。").wait_for(timeout=10_000)
             assert not page_errors, page_errors
             browser.close()
     finally:

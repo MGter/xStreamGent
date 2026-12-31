@@ -162,11 +162,13 @@ def smoke(root: Path, bundle: Path | None):
     (data / "config.toml").write_text(
         f'api_key = "synthetic-only"\nbase_url = "http://127.0.0.1:{provider.server_port}/v1"\n'
         f'model = "{MODEL}"\napi_format = "openai-chat"\nsuggest_next = false\n'
-        'checkpoints = false\n'
-        f'[pricing."{MODEL}"]\ninput_per_million = 0.15\n'
-        'output_per_million = 0.6\ncached_input_per_million = 0.003\n',
+        'checkpoints = false\n',
         encoding="utf-8",
     )
+    # 真 Web 通过本机 Magpie 费率快照准入，评测子进程必须持有冻结定价。
+    magpie = home / ".cache/xsgent/magpie-prices.json"
+    magpie.parent.mkdir(parents=True, exist_ok=True)
+    magpie.write_text(json.dumps([PRICE]), encoding="utf-8")
     port = _port()
     with (root / "web-smoke.log").open("wb") as log:
         proc = subprocess.Popen(
@@ -183,6 +185,7 @@ def smoke(root: Path, bundle: Path | None):
 
             snapshot = wait_for(ready, timeout=45)
             assert snapshot["available"] and snapshot["install_kind"] == "wheel", snapshot
+            assert PRICE in snapshot["prices"], snapshot
 
             def start(mode, **options):
                 job = _request(port, "/api/evaluation/start", {
@@ -208,7 +211,13 @@ def smoke(root: Path, bundle: Path | None):
             simulated = wait_for(lambda: finished(fake))
             assert simulated["status"] == "complete" and simulated["completed"] == 60, simulated
             assert MockProvider.calls == 0
-            print("installed fake paired run: 60/60, zero provider calls", flush=True)
+            report = _request(port, f"/api/evaluation/{fake}/export")
+            assert report["job"]["completed"] == 60 and report["job"]["known_cost_usd"] is None
+            assert "provider_snapshot" not in report
+            assert _request(port, "/api/evaluation/delete", {
+                "id": fake, "acknowledge_delete": True,
+            })["deleted"] == fake
+            print("installed fake paired run: 60/60, export/delete, zero calls", flush=True)
             live = start(
                 "live", model=MODEL, price=PRICE, effort="medium", acknowledge_cost=True,
                 attempt_usd=.5, pilot_usd=6, total_usd=30,
@@ -229,6 +238,7 @@ def smoke(root: Path, bundle: Path | None):
             final = wait_for(lambda: finished(live))
             assert final["completed"] == 12, final
             ledger = json.loads((data / "evaluations" / live / "ledger.json").read_text())
+            assert ledger["price_snapshot"]["source"] == "magpie", ledger["price_snapshot"]
             assert MockProvider.calls > 0 and final["completed"] >= 1, final
             assert final["reason"] == "stop_after_settled_reached", final
             assert final["status"] == "paused" and final["current"] is None, final

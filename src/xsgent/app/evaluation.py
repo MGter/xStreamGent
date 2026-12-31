@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +29,9 @@ from xsgent.agent.evaluation_identity import (
 from xsgent.agent.git_state import run_internal_git
 from xsgent.agent.process_environment import build_launcher_env
 from xsgent.agent.storage.locks import hold_io_lock
-from xsgent.config import ConfigError, load_model_price_overrides
+from xsgent.app.audit.economics import effective_model_prices
+from xsgent.app.audit.exporter import redact_audit_payload
+from xsgent.config import ConfigError
 from xsgent.paths import xsgent_home
 
 E1_TASKS = (
@@ -111,12 +115,16 @@ def _identity(*, clean: bool) -> dict[str, Any]:
 
 
 def _prices() -> list[dict[str, Any]]:
-    # 与真实 paired runner 精确 model key 定价一致；不读取/展示认证信息。
+    # 与审计页单源对齐：合并本机 Magpie 快照与 config.toml [pricing]（用户覆盖优先）。
     try:
         return [
             price.model_dump()
-            for price in load_model_price_overrides()
-            if price.currency == "USD"
+            for _, price in sorted(effective_model_prices().items())
+            if price.currency == "USD" and all(
+                value is None or (math.isfinite(value) and value >= 0)
+                for key, value in price.model_dump().items()
+                if key.endswith("_per_million")
+            )
         ]
     except ConfigError as exc:
         raise EvaluationError("模型定价配置不可用，请先修正模型设置") from exc
@@ -192,9 +200,12 @@ class EvaluationControl:
         with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=False) as locked:
             return not locked or self._reconcile_locked()
 
-    def _summary(self, job: dict[str, Any]) -> dict[str, Any]:
+    def _summary(
+        self, job: dict[str, Any], *, ledger: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         path = self._job_dir(job["id"])
-        ledger = _read(path / "ledger.json")
+        if ledger is None:
+            ledger = _read(path / "ledger.json")
         guard = ledger.get("budget_guard") or {}
         # 仅公开标量与内置任务名称，不公开原始输出、provider 地址、指纹或绝对路径。
         summary = {
@@ -208,7 +219,7 @@ class EvaluationControl:
         live = job.get("mode") == "live"
         if live:
             for name, row in summary.items():
-                records = ledger["results_by_strategy"][name]
+                records = (ledger.get("results_by_strategy") or {}).get(name, [])
                 if records:
                     row["cost_coverage"] = sum(
                         r.get("cost_complete") is True and r.get("cost_usd") is not None
@@ -216,6 +227,9 @@ class EvaluationControl:
                     ) / len(records)
                     if row["cost_coverage"] != 1:
                         row["cost_per_successful_task"] = None
+        if not live:
+            for row in summary.values():
+                row.update(cost_per_successful_task=None, cost_coverage=None)
         status = job.get("status")
         if status in ACTIVE and (path / "pause").exists():
             status = "pausing"
@@ -225,8 +239,10 @@ class EvaluationControl:
         # 运行中/不明结算不可把已知部分误写成最终账单。
         return {
             "id": job["id"], "mode": job.get("mode"), "phase": job.get("phase"),
-            "status": status, "created_at": job.get("created_at"), "sha": job.get("sha"),
-            "artifact_sha256": job.get("artifact_sha256"), "version": job.get("version"),
+            "status": status, "created_at": job.get("created_at"),
+            "version": job.get("version") or ledger.get("xsgent_version"),
+            "sha": job.get("sha"),
+            "artifact_sha256": job.get("artifact_sha256"),
             "model": job.get("model"), "effort": job.get("effort"),
             "reason": job.get("reason") or guard.get("stop_reason"),
             "reviewed": bool(job.get("reviewed")),
@@ -259,6 +275,13 @@ class EvaluationControl:
                 for name, records in (ledger.get("results_by_strategy") or {}).items()
                 if name in ("single", "swarm_verified") for record in records
             ],
+            "deletable": (
+                status in {"complete", "failed", "paused", "interrupted"}
+                and not (path / "ledger.json.lock").exists()
+                and not (live and (
+                    (status == "interrupted" or guard.get("in_flight")) and not job.get("reviewed")
+                ))
+            ),
             "resumable": status == "paused" and job.get("reason") in RESUMABLE
             and bool(guard) and not (path / "ledger.json.lock").exists()
             and not guard.get("in_flight") and completed < planned,
@@ -274,7 +297,16 @@ class EvaluationControl:
             except EvaluationError as exc:
                 self._availability = (False, "unavailable", str(exc))
         available, install_kind, unavailable_reason = self._availability
-        busy = self.is_busy()
+        self._ensure()
+        with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=False) as locked:
+            busy = not locked or self._reconcile_locked()
+            if locked:
+                self._cleanup_deleted_locked()
+            jobs = []
+            for job in self._jobs():
+                # 源码同步或并发删除期间只读旧投影，禁止因查询等待长任务。
+                with contextlib.suppress(EvaluationError):
+                    jobs.append(self._summary(job))
         try:
             prices = _prices() if available else []
         except (ValueError, OSError):
@@ -282,7 +314,7 @@ class EvaluationControl:
         return {
             "available": available, "busy": busy, "prices": prices,
             "install_kind": install_kind, "unavailable_reason": unavailable_reason,
-            "jobs": [self._summary(job) for job in self._jobs()],
+            "jobs": jobs,
         }
 
     def _launch(self, path: Path, job: dict[str, Any]) -> None:
@@ -359,6 +391,8 @@ class EvaluationControl:
                     proc.wait(timeout=5)
         with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=True):
             for job_id, proc in children:
+                if self._deleted_dir(job_id).is_dir():
+                    continue
                 path = self._job_dir(job_id)
                 job = _read(path / "job.json")
                 if proc.poll() is not None and job.get("status") in ACTIVE:
@@ -412,6 +446,8 @@ class EvaluationControl:
             if not locked:
                 raise EvaluationError("无法取得评测准入锁")
             path = self.root / job_id
+            if self._deleted_dir(job_id).exists():
+                raise EvaluationError("评测记录已删除，请新建评测")
             if path.exists():
                 prior = _read(self._job_dir(job_id) / "job.json")
                 return self._summary(prior)
@@ -484,6 +520,130 @@ class EvaluationControl:
             self._launch(path, job)
             return self._summary(job)
 
+    def export_job(self, job_id: str) -> tuple[str, dict[str, Any]]:
+        """导出单条已停止评测的只读脱敏 JSON。"""
+        self._ensure()
+        with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=True) as locked:
+            if not locked:
+                raise EvaluationError("无法取得评测读取锁")
+            path = self._job_dir(job_id)
+            job = _read(path / "job.json")
+            if not job or job.get("id") != job_id:
+                raise EvaluationError("评测记录已损坏或不存在")
+            if job.get("status") in ACTIVE:
+                raise EvaluationError("评测仍在运行，请暂停或等待结算后导出")
+            ledger = _read(path / "ledger.json")
+            summary = self._summary(job, ledger=ledger)
+        created_ts = job.get("created_at")
+        stamp = "unknown"
+        if isinstance(created_ts, (int, float)) and math.isfinite(created_ts):
+            with contextlib.suppress(ValueError, OSError, OverflowError):
+                stamp = datetime.fromtimestamp(created_ts, tz=UTC).strftime("%Y%m%d-%H%M%S")
+        version = str(summary.get("version") or "unknown")
+        safe_ver = (
+            version if re.fullmatch(r"v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?", version)
+            else "unknown"
+        )
+        raw_mode = summary.get("mode")
+        mode = raw_mode if raw_mode in ("preflight", "fake", "live") else "eval"
+        filename = f"xsgent-eval-{mode}-v{safe_ver.removeprefix('v')}-{stamp}-{job_id[:8]}.json"
+        # 不把内部 ledger 子树直接拷出；版本、任务、策略与已知计量用公开投影，
+        # 只额外保留用于复现实验的非敏感数值，避免命令、日志、路径及 provider 配置。
+        guard = ledger.get("budget_guard") or {}
+        price = job.get("price") if mode == "live" else None
+        fingerprint = ledger.get("fingerprint") or {}
+        price_fields = (
+            "input_per_million", "output_per_million", "cached_input_per_million",
+            "cache_write_per_million", "cache_write_5m_per_million", "cache_write_1h_per_million",
+        )
+        payload: dict[str, Any] = {
+            "schema_version": 1,
+            "exported_at": datetime.now(UTC).isoformat(),
+            "job": summary,
+            "ledger_meta": {
+                "repeat": (
+                    fingerprint.get("repeat") if type(fingerprint.get("repeat")) is int else None
+                ),
+                "seed": ledger.get("seed") if type(ledger.get("seed")) is int else None,
+                "baseline": ledger.get("baseline") if ledger.get("baseline") in (
+                    "single", "swarm_verified",
+                ) else None,
+                "budget_guard": {
+                    key: guard.get(key) for key in (
+                        "completed_attempts", "planned_attempts", "cost_samples_known",
+                        "token_samples_known", "stopped_early",
+                    ) if type(guard.get(key)) in (int, bool)
+                },
+                "experiment": {
+                    key: fingerprint.get(key) for key in (
+                        "task_set_hash", "prompt_hash", "tools_hash", "order_hash",
+                        "evaluator_source_hash",
+                    ) if isinstance(fingerprint.get(key), str)
+                    and re.fullmatch(r"[a-f0-9]{8,64}", fingerprint[key])
+                },
+                "price_usd_per_million": {
+                    key: price.get(key) for key in price_fields
+                    if type(price.get(key)) in (int, float) and math.isfinite(price[key])
+                } if isinstance(price, dict) and price.get("currency") == "USD" else None,
+            },
+        }
+        cleaned, _ = redact_audit_payload(payload, profile="strict")
+        return filename, cleaned
+
+    def _deleted_dir(self, job_id: str) -> Path:
+        return self.root / (".deleted-" + job_id)
+
+    def _cleanup_deleted_locked(self) -> None:
+        """已原子移出活动命名空间的目录只保留空墓碑，异常/重启后继续清理。"""
+        for path in self.root.glob(".deleted-*"):
+            if not ID_PATTERN.fullmatch(path.name.removeprefix(".deleted-")):
+                continue
+            if path.is_symlink() or not path.is_dir():
+                continue
+            try:
+                children = list(path.iterdir())
+            except OSError:
+                continue
+            for child in children:
+                try:
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink(missing_ok=True)
+                except OSError:
+                    # 下次读取时继续，绝不让已删除记录重新参与调度。
+                    continue
+
+    @staticmethod
+    def _cleanup_pending(tomb: Path) -> bool:
+        try:
+            return any(tomb.iterdir())
+        except OSError:
+            return True
+
+    def delete(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """显式确认后原子移除已停止记录；不允许绕过未知扣费核对。"""
+        if payload.get("acknowledge_delete") is not True:
+            raise EvaluationError("请先确认永久删除评测记录")
+        if not ID_PATTERN.fullmatch(job_id):
+            raise EvaluationError("无效评测 ID")
+        self._ensure()
+        with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=True) as locked:
+            if not locked or self._closing or self._reconcile_locked():
+                raise EvaluationError("评测进程正在运行，请等待结算后再删除")
+            tomb = self._deleted_dir(job_id)
+            if tomb.is_dir() and not tomb.is_symlink():
+                self._cleanup_deleted_locked()
+                return {"deleted": job_id, "cleanup_pending": self._cleanup_pending(tomb)}
+            path = self._job_dir(job_id)
+            job = _read(path / "job.json")
+            if job.get("id") != job_id or not self._summary(job)["deletable"]:
+                raise EvaluationError("评测未安全结算或尚未核对真实扣费，不能删除")
+            # 同一文件系统内原子移动后，旧操作 ID 永不重新准入。
+            path.rename(tomb)
+            self._cleanup_deleted_locked()
+            return {"deleted": job_id, "cleanup_pending": self._cleanup_pending(tomb)}
+
 
 def _load_paired(assets: Path) -> Any:
     name = "xsgent_web_paired_benchmark"
@@ -534,7 +694,7 @@ def _execute(path: Path, job: dict[str, Any]) -> None:
     if live:
         budget = job["budget"]
         options.update(
-            model=job["model"], reasoning_effort=job["effort"],
+            model=job["model"], reasoning_effort=job["effort"], expected_price=job["price"],
             max_cost_usd=budget["total_usd"], max_tokens=budget["total_tokens"],
             per_attempt_budget_usd=budget["attempt_usd"],
         )

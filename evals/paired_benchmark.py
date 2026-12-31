@@ -392,22 +392,56 @@ def _materialize_eval_config(home: Path, files: dict[str, bytes]) -> None:
 
 
 def _frozen_model_price(model: str | None, files: dict[str, bytes] | None) -> Any:
-    """与实际复制到评测 HOME 的价格表一致，避免统计另用全局默认费率。"""
+    """只读冻结配置：绝不在尝试结束后重新读取 Magpie 动态价。"""
     if not model or not files or "config.toml" not in files:
         return None
     from xsgent.config import ModelPrice
 
     cfg = tomllib.loads(files["config.toml"].decode("utf-8"))
     pricing = cfg.get("pricing")
-    if not isinstance(pricing, dict):
-        return None
-    entry = pricing.get(model)
+    if isinstance(pricing, dict) and isinstance(entry := pricing.get(model), dict):
+        rates = _validated_price_entry(entry)
+        if {"input_per_million", "output_per_million"} <= rates.keys():
+            return ModelPrice(model=model, **rates)
+    return None
+
+
+def _price_from_snapshot(model: str, snapshot: dict[str, Any]) -> Any:
+    from xsgent.config import ModelPrice
+
+    entry = snapshot.get("pricing")
     if not isinstance(entry, dict):
         return None
     rates = _validated_price_entry(entry)
     if not {"input_per_million", "output_per_million"} <= rates.keys():
         return None
-    return ModelPrice(model=model, **rates)
+    price = ModelPrice(model=model, **rates)
+    return price if price.currency == "USD" else None
+
+
+def _with_frozen_price(
+    files: dict[str, bytes], model: str, snapshot: dict[str, Any],
+) -> dict[str, bytes]:
+    """将确认费率固化到临时评测 HOME，子进程预算与事后统计用同一真源。"""
+    price = _price_from_snapshot(model, snapshot)
+    if price is None:
+        return files  # 实际真实尝试将在派发前拒绝无定价。
+    prior = _frozen_model_price(model, files)
+    if prior is not None:
+        if prior != price:
+            raise ValueError("评测定价快照与配置费率冲突")
+        return files
+    # 不重写用户配置，仅在内存副本追加缺少的模型定价。
+    rates = price.model_dump(exclude={"model"}, exclude_none=True)
+    section = f"\n[pricing.{json.dumps(model, ensure_ascii=False)}]\n"
+    section += "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in rates.items())
+    updated = {**files, "config.toml": files.get("config.toml", b"") + section.encode("utf-8")}
+    try:
+        if _frozen_model_price(model, updated) != price:
+            raise ValueError("评测定价未能冻结")
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError("无法追加评测定价，请在 config.toml 显式配置该模型费率") from exc
+    return updated
 
 
 def _read_toml_safely(path: Path) -> dict[str, Any]:
@@ -533,6 +567,16 @@ def _capture_price_snapshot(model: str | None, *, fake: bool) -> dict[str, Any]:
                     "model": model or "unknown",
                     "pricing": _validated_price_entry(entry),
                 }
+    if not fake and model:
+        from xsgent.agent.magpie_prices import magpie_prices
+
+        mp = magpie_prices().get(model)
+        if mp is not None and mp.currency == "USD":
+            return {
+                "source": "magpie",
+                "model": model,
+                "pricing": _validated_price_entry(mp.model_dump()),
+            }
     return {
         "source": "fake_default" if fake else "unconfigured",
         "model": model or "unknown",
@@ -1351,6 +1395,9 @@ def _real_run_task(
     frozen_config: dict[str, bytes] | None = None,
 ) -> dict[str, Any]:
     """真实执行一次 xsgent run，复用 evals/run.py 的工作区准备、检查与会话统计。"""
+    price = _frozen_model_price(model, frozen_config)
+    if per_attempt_budget_usd is not None and (price is None or price.currency != "USD"):
+        raise ValueError("真实评测缺少已冻结的 USD 定价，拒绝派发")
     with tempfile.TemporaryDirectory(prefix=f"xsgent-paired-{strategy.name}-{task.id}-") as tmp_dir:
         tmp = Path(tmp_dir)
         workspace = tmp / "work"
@@ -1454,7 +1501,7 @@ def _real_run_task(
             runner.session_stats(
                 session_id,
                 sessions_dir=sessions_dir,
-                price=_frozen_model_price(model, frozen_config),
+                price=price,
             )
         )
         combined_tokens = s_stats.pop("combined_tokens", None)
@@ -1645,6 +1692,7 @@ def run_benchmark(
     resume_path: Path | None = None,
     task_runner: Callable[[Any, StrategySpec, int], dict[str, Any]] | None = None,
     stop_requested: Callable[[], bool] | None = None,
+    expected_price: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """执行配对对照评测并返回完整报告字典（支持冻结平衡调度、阶段暂停、累计预算熔断与逐次原子检查点）。"""
     if type(repeat) is not int or repeat <= 0:
@@ -1717,6 +1765,13 @@ def run_benchmark(
     frozen_config = None if fake else _capture_eval_config_files()
     provider_snapshot = _capture_provider_config_snapshot(fake=fake)
     price_snapshot = _capture_price_snapshot(effective_model, fake=fake)
+    attempt_config = frozen_config
+    if not fake:
+        assert effective_model is not None and frozen_config is not None
+        price = _price_from_snapshot(effective_model, price_snapshot)
+        if expected_price is not None and (price is None or price.model_dump() != expected_price):
+            raise ValueError("确认后的模型定价发生变化，拒绝派发")
+        attempt_config = _with_frozen_price(frozen_config, effective_model, price_snapshot)
     budget_config: dict[str, Any] = {
         "max_cost_usd": float(max_cost_usd) if max_cost_usd is not None else None,
         "max_tokens": int(max_tokens) if max_tokens is not None else None,
@@ -1981,7 +2036,7 @@ def run_benchmark(
                 permission=permission,
                 command_prefix=command,
                 per_attempt_budget_usd=_effective_attempt_budget(),
-                frozen_config=frozen_config,
+                frozen_config=attempt_config,
             )
 
         if (rec.get("attempt"), str(rec.get("task")), rec.get("strategy")) != key:

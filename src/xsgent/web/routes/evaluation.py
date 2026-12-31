@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from xsgent.app.evaluation import EvaluationControl, EvaluationError
@@ -21,6 +22,29 @@ def make_evaluation_routes(
     same_origin: Callable[[Request], bool],
     read_json_body: Callable[[Request], Awaitable[dict[str, Any]]],
 ) -> list[Route]:
+    async def export_handle(request: Request) -> Response:
+        if not is_allowed(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        job_id = str(request.path_params.get("job_id", ""))
+        try:
+            filename, payload = await asyncio.to_thread(control.export_job, job_id)
+        except EvaluationError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except (OSError, ValueError):
+            return JSONResponse({"error": "导出评测结果失败"}, status_code=400)
+        try:
+            body = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+        except (ValueError, TypeError):
+            return JSONResponse({"error": "评测结果包含无法导出的计量"}, status_code=400)
+        return Response(
+            content=body,
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
     async def handle(request: Request) -> JSONResponse:
         if not is_allowed(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
@@ -41,6 +65,8 @@ def make_evaluation_routes(
                 )
             elif action == "resume":
                 result = await asyncio.to_thread(control.resume, str(data.get("id", "")), data)
+            elif action == "delete":
+                result = await asyncio.to_thread(control.delete, str(data.get("id", "")), data)
             else:
                 return JSONResponse({"error": "未知评测操作"}, status_code=404)
         except EvaluationError as exc:
@@ -51,5 +77,6 @@ def make_evaluation_routes(
 
     return [
         Route("/api/evaluation", handle, methods=["GET"]),
+        Route("/api/evaluation/{job_id}/export", export_handle, methods=["GET"]),
         Route("/api/evaluation/{action}", handle, methods=["POST"]),
     ]
