@@ -171,6 +171,30 @@ def test_worker_exception_records_truthful_settlement(
     assert saved["reason"] == reason
 
 
+def test_worker_value_error_exposes_safe_message(tmp_path, monkeypatch):
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    control = EvaluationControl()
+    control._ensure()
+    job_id = uuid.uuid4().hex
+    path = control.root / job_id
+    path.mkdir()
+    evaluation._write(path / "job.json", {
+        "id": job_id, "status": "queued", "mode": "live", "created_at": time.time(),
+        "planned": 12, "phase": "pilot",
+    })
+
+    def _bad_cfg(_path: Path, _job: dict[str, Any]) -> None:
+        raise ValueError("真实评测需要隔离配置（禁止额外工作目录和外部执行扩展）")
+
+    monkeypatch.setattr(evaluation, "_execute", _bad_cfg)
+    monkeypatch.setattr(evaluation.threading.Thread, "start", lambda self: None)
+    evaluation._worker(job_id)
+    saved = evaluation._read(path / "job.json")
+    assert saved["status"] == "failed"
+    assert saved["reason"] == "worker_failed"
+    assert saved["error"] == "真实评测需要隔离配置（禁止额外工作目录和外部执行扩展）"
+
+
 def test_prices_merge_magpie_and_config_overrides(tmp_path, monkeypatch):
     from xsgent.config import ModelPrice
 

@@ -893,6 +893,34 @@ def test_42_0_eval_config_cannot_expand_worker_workspace(
         pb._capture_eval_config_files()
 
 
+def test_eval_config_strips_external_extensions_and_preserves_pricing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tomllib
+
+    pb = _load_paired_benchmark()
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text(
+        'worktree_post_apply_cmd = "echo unsafe"\n\n'
+        '[plugins.openviking]\nenabled = true\nendpoint = "http://127.0.0.1:9"\n\n'
+        '[hooks.pre_tool]\ncommand = "echo hook"\n\n'
+        '[mcp_servers.demo]\ncommand = "demo"\n\n'
+        '[pricing."test/model"]\ninput_per_million = 1.5\noutput_per_million = 3.0\n\n'
+        '[web_search]\nprovider = "tavily"\n',
+        encoding="utf-8",
+    )
+    frozen = pb._capture_eval_config_files()
+    parsed = tomllib.loads(frozen["config.toml"].decode("utf-8"))
+    assert "plugins" not in parsed
+    assert "hooks" not in parsed
+    assert "mcp_servers" not in parsed
+    assert "worktree_post_apply_cmd" not in parsed
+    assert parsed["pricing"]["test/model"]["input_per_million"] == 1.5
+    assert parsed["web_search"]["provider"] == "tavily"
+    # 确保确定性：重复调用结果字节一致（不会在运行中被误判配置变化）。
+    assert pb._capture_eval_config_files() == frozen
+
+
 def test_lro_ambiguous_result_remains_pending(tmp_path: Path) -> None:
     pb = _load_paired_benchmark()
     tasks = _make_fake_tasks(pb)

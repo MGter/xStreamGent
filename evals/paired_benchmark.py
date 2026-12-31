@@ -32,6 +32,7 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -350,6 +351,70 @@ def _resolve_config_home(*, fake: bool) -> Path | None:
     return Path.home() / ".xsgent"
 
 
+_FORBIDDEN_EVAL_CONFIG_KEYS = frozenset(
+    {"plugins", "hooks", "mcp", "mcp_servers", "worktree_post_apply_cmd"}
+)
+
+
+def _toml_header_root(line: str) -> str | None:
+    """解析 TOML 表头（[a.b] / [[a.b]]）的首段键名；非表头返回 None。"""
+    stripped = line.strip()
+    if not stripped.startswith("["):
+        return None
+    inner = stripped[2:-2] if stripped.startswith("[[") and stripped.endswith("]]") else ""
+    if not inner and stripped.startswith("[") and stripped.endswith("]"):
+        inner = stripped[1:-1]
+    inner = inner.split("#", 1)[0].strip() if inner else ""
+    if not inner:
+        return None
+    if inner[0] in ('"', "'"):
+        m = re.match(r"""^(['"])([^'"]+)\1(?:\s*\.|$)""", inner)
+        return m.group(2) if m else None
+    m = re.match(r"^([A-Za-z0-9_-]+)(?:\s*\.|$)", inner)
+    return m.group(1) if m else None
+
+
+def _strip_external_eval_extensions(raw_toml: bytes, cfg: dict[str, Any]) -> bytes:
+    """从冻结评测配置副本中安全剥离外部执行扩展，并经回读全等断言保障隔离。"""
+    if not any(key in cfg for key in _FORBIDDEN_EVAL_CONFIG_KEYS):
+        return raw_toml
+    text = raw_toml.decode("utf-8")
+    expected = {k: v for k, v in cfg.items() if k not in _FORBIDDEN_EVAL_CONFIG_KEYS}
+    kept: list[str] = []
+    in_forbidden_section = False
+    in_top_level = True
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("[") and (stripped.endswith("]") or "#" in stripped):
+            header_no_comment = stripped.split("#", 1)[0].strip()
+            root = _toml_header_root(header_no_comment)
+            if root is not None:
+                in_top_level = False
+                in_forbidden_section = root in _FORBIDDEN_EVAL_CONFIG_KEYS
+                if in_forbidden_section:
+                    continue
+                kept.append(line)
+                continue
+        if in_forbidden_section:
+            continue
+        if in_top_level and "=" in line:
+            m = re.match(r"""^\s*(?:(['"])([^'"]+)\1|([A-Za-z0-9_-]+))\s*(?:\.|=)""", line)
+            top_key = (m.group(2) or m.group(3)) if m else None
+            if top_key in _FORBIDDEN_EVAL_CONFIG_KEYS:
+                continue
+        kept.append(line)
+    sanitized = "".join(kept).encode("utf-8")
+    try:
+        parsed = tomllib.loads(sanitized.decode("utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(
+            "真实评测无法安全剥离外部执行扩展，请使用隔离的 config.toml"
+        ) from exc
+    if parsed != expected or any(k in parsed for k in _FORBIDDEN_EVAL_CONFIG_KEYS):
+        raise ValueError("真实评测无法安全剥离外部执行扩展，请使用隔离的 config.toml")
+    return sanitized
+
+
 def _capture_eval_config_files() -> dict[str, bytes]:
     """仅冻结本地评测所需配置；绝不复制会话、历史、技能、附件或日志。"""
     home = _resolve_config_home(fake=False)
@@ -365,19 +430,17 @@ def _capture_eval_config_files() -> dict[str, bytes]:
             files[name] = data
     # A benchmark must not acquire authority over the author's other workspaces
     # or execute project-external extensions merely because it copied config.
-    cfg = tomllib.loads(files.get("config.toml", b"").decode("utf-8"))
+    raw_toml = files.get("config.toml", b"")
+    cfg = tomllib.loads(raw_toml.decode("utf-8"))
     workspace = cfg.get("workspace")
     if (
         os.environ.get("XSGENT_ADDITIONAL_DIRS", "").strip()
         or cfg.get("additional_dirs")
         or (isinstance(workspace, dict) and workspace.get("additional_dirs"))
-        or cfg.get("plugins")
-        or cfg.get("hooks")
-        or cfg.get("mcp")
-        or cfg.get("mcp_servers")
-        or cfg.get("worktree_post_apply_cmd")
     ):
         raise ValueError("真实评测需要隔离配置（禁止额外工作目录和外部执行扩展）")
+    if raw_toml:
+        files["config.toml"] = _strip_external_eval_extensions(raw_toml, cfg)
     return files
 
 

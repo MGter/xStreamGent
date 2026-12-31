@@ -292,6 +292,7 @@ export function createEvaluationPanel() {
         job.budget ? h("p.eval-note", {}, `本阶段累计门禁：$${job.phase === "pilot" ? job.budget.pilot_usd : job.budget.total_usd} / ${(job.phase === "pilot" ? job.budget.pilot_tokens : job.budget.total_tokens).toLocaleString()} Token · 单次 $${job.budget.attempt_usd}`) : null,
         job.mode === "fake" ? h("p.eval-note", {}, "以下通过率为合成数据，仅验证评测器，不代表模型能力。") : null,
         reasonText ? h("p.eval-note", {}, reasonText) : null,
+        job.error ? h("p.eval-note", {}, String(job.error)) : null,
         checks, attempts,
         h("div.eval-actions", {},
           exportLink,

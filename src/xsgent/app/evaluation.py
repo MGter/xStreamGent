@@ -245,6 +245,7 @@ class EvaluationControl:
             "artifact_sha256": job.get("artifact_sha256"),
             "model": job.get("model"), "effort": job.get("effort"),
             "reason": job.get("reason") or guard.get("stop_reason"),
+            "error": job.get("error"),
             "reviewed": bool(job.get("reviewed")),
             "completed": completed, "planned": planned,
             "current": guard.get("in_flight"),
@@ -782,12 +783,15 @@ def _worker(job_id: str) -> None:
                     _execute(path, job)
         except (
             KeyboardInterrupt, OSError, ValueError, RuntimeError, subprocess.SubprocessError,
-        ):
+        ) as exc:
             pending = (_read(path / "ledger.json").get("budget_guard") or {}).get("in_flight")
             job.update(
                 status="interrupted" if pending else "failed",
                 reason="worker_interrupted" if pending else "worker_failed",
             )
+            if isinstance(exc, ValueError) and str(exc).strip():
+                # 仅透出校验/隔离提示，截断长度避免把底层长堆栈或大段内容写入元数据。
+                job["error"] = " ".join(str(exc).split())[:200]
         finally:
             worker_done.set()
             _write(path / "job.json", job)
