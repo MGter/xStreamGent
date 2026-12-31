@@ -4248,15 +4248,10 @@ class Agent:
                         f"{type(exc).__name__}: {exc}。工具可能已执行，请先检查目标状态。"
                     )
             if receipt_revision_before and meta.cmd is not None and meta.cmd.is_verify:
-                from xsgent.agent.branch.review_facts import (
-                    ctest_output_ran_tests,
-                    is_independent_test_command,
-                    verification_revision,
-                )
+                from xsgent.agent.branch.review_facts import verification_revision
 
                 if (
-                    is_independent_test_command(meta.cmd.command_preview)
-                    and ctest_output_ran_tests(meta.cmd.command_preview, result)
+                    meta.cmd.independent_test_executed
                     and not meta.cmd.background and not meta.cmd.timed_out
                     and meta.cmd.exit_code is not None and not meta.cmd.masked_failure
                 ):

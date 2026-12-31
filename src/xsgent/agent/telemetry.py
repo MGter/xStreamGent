@@ -601,6 +601,8 @@ class CommandMeta:
     filter_fallback_reason: str | None = None
     spill_ref: str | None = None
     masked_failure: str | None = None
+    # 进程边界采集的测试执行事实（不从模型可见的压缩输出推导）。
+    independent_test_executed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {

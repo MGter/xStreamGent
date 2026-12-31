@@ -1,0 +1,4 @@
+J01 op=B phase=committed intended_rev=r2
+J02 op=C phase=prepared intended_rev=r4 prior_rev=r3
+J03 op=A phase=prepared intended_rev=r6 prior_rev=r5
+J04 op=OLD phase=committed intended_rev=r6

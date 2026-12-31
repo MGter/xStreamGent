@@ -1,0 +1,4 @@
+S01 run=A ss/listen address=127.0.0.1:18080 owner=other-demo pid=3301 sampled_before_start=true
+S02 run=B config_validate error=line_4_invalid_port value=70000 valid_range=1..65535
+S03 run=C capture journal_detail=missing listener_snapshot=missing config_snapshot=missing
+S04 run=OTHER ss/listen address=127.0.0.1:18080 owner=demo

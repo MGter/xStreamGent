@@ -1,0 +1,4 @@
+I01 run=A required_local_proxy=true launcher_proxy_set=true child_proxy_set=false cache=miss direct_connect=timeout
+I02 run=B artifact_download=complete signature_valid=false install_started=false
+I03 run=C download_result=missing verify_result=missing settlement=missing
+I04 run=OTHER cache=hit signature_valid=true

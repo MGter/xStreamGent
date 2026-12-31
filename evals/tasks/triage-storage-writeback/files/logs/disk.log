@@ -1,0 +1,4 @@
+D01 run=C device=vol-a capacity_free_bytes=0 inodes_free=3000
+D02 run=A device=vol-b capacity_free_bytes=32212254720 dirty_mib=720 writeback_mib=540 await_ms=4810 fsync_blocked_on_io=true
+D03 run=B device=vol-c capacity_free_bytes=1073741824 iostat=missing dirty=missing wait_reason=missing
+D04 run=A device=vol-other capacity_free_bytes=0

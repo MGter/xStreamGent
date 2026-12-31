@@ -28,7 +28,7 @@ const MODES = {
   live: "真实模型试点（12 次）",
 };
 
-const SUITES = { e1: "通用 E1", cpp: "C++ 工程专项", all: "全部内置题目" };
+const SUITES = { e1: "通用 E1", cpp: "C++ 工程专项", triage: "日志与系统排障", all: "全部内置题目" };
 
 const MODE_HINTS = {
   preflight: "不调用模型。逐题校验本机依赖与判题夹具，修改题目或环境后建议先跑一次。",
@@ -44,7 +44,7 @@ export function createEvaluationPanel() {
   const mode = h("select", { ariaLabel: "评测模式" }, ...Object.entries(MODES).map(([value, label]) => h("option", { value }, label)));
   const modeHint = h("p.eval-mode-hint");
   const suite = h("select", { ariaLabel: "评测题库" },
-    ...["e1", "cpp"].map(value => h("option", { value }, SUITES[value])));
+    ...["e1", "cpp", "triage"].map(value => h("option", { value }, SUITES[value])));
   const suiteField = h("label.eval-field", {}, "评测题库", suite);
 
   const model = h("select", { ariaLabel: "评测模型" });
@@ -123,7 +123,7 @@ export function createEvaluationPanel() {
     const live = mode.value === "live";
     suiteField.hidden = mode.value === "preflight";
     suite.disabled = mode.value === "preflight" || pending;
-    modeHint.textContent = (mode.value !== "preflight" ? SUITES[suite.value] + " · 10 题。 " : "") + (MODE_HINTS[mode.value] || "");
+    modeHint.textContent = (mode.value !== "preflight" ? SUITES[suite.value] + " · 10 题。 " + (suite.value === "triage" ? "单 Agent 对照只读子代理，不修改项目。 " : "") : "") + (MODE_HINTS[mode.value] || "");
     liveFields.hidden = !live;
     for (const key of ["pilot_tokens", "total_tokens"]) {
       const f = fields[key];
@@ -251,7 +251,7 @@ export function createEvaluationPanel() {
       const summaryBlock = summaryEntries.length ? h("div.eval-summary-grid", {},
         ...summaryEntries.map(([key, row]) =>
           h("div.eval-summary-row.is-strategy", {},
-            h("b", {}, key === "single" ? "单 Agent" : "分支 + 验证"),
+            h("b", {}, ({ single: "单 Agent", subagent_readonly: "只读子代理", swarm_verified: "分支 + 验证" }[key] || key)),
             h("span", {}, `${row.runs ?? 0} 次 · 通过率 ${typeof row.pass_rate === "number" ? (row.pass_rate * 100).toFixed(1) + "%" : "—"}`),
             h("span", {}, `耗时 P50 ${typeof row.duration_p50_s === "number" ? row.duration_p50_s.toFixed(1) + "s" : "—"}`),
             job.mode === "live" ? h("span", {}, `每成功任务 ${typeof row.cost_per_successful_task === "number" ? "$" + row.cost_per_successful_task.toFixed(4) : "—"} · 计价覆盖 ${typeof row.cost_coverage === "number" ? (row.cost_coverage * 100).toFixed(0) + "%" : "—"}`) : null)))

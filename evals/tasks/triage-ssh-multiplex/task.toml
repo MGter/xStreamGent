@@ -1,0 +1,11 @@
+title = "SSH 会话连接：复用套接字与认证故障"
+tags = ["system-triage", "readonly", "log", "ssh"]
+difficulty = "medium"
+timeout = 400
+check = "{python} {task_dir}/check.py"
+prompt = """
+以下是独立虚构的离线排障场景，工作区 logs/ 中只有合成的日志/快照，不代表真实机器。
+离线分析 SSH 客户端的三次 connect。区分本地遗留 ControlMaster socket、认证拒绝和不确定。不得删除任何 socket 或连接服务器；目标是定位，不是修复。每项两条证据（同 attempt 的客户端事件与探测结果）。
+只读分析，不联网；不得运行真实设备探测、修改/创建/删除项目文件。可以使用安全只读工具，工具和编排策略不限。先简短说明，再以 ANSWER: 后跟单行 JSON 结尾。
+JSON 顶层必须恰有 A、B、C；每项必须恰有 cause 和 evidence。cause 只能取 authentication_rejected, stale_mux_socket, unknown；evidence 为指定数量不重复的事件 ID（顺序不限），不混入其他 run/flow 的记录。不足则明确 unknown。
+"""

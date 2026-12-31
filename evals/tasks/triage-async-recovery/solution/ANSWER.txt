@@ -1,0 +1,1 @@
+ANSWER: {"B":{"cause":"committed","evidence":["J01","S01"]},"C":{"cause":"recoverable","evidence":["J02","S02"]},"A":{"cause":"unknown","evidence":["J03","S03"]}}

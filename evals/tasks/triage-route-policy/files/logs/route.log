@@ -1,0 +1,4 @@
+R01 request=A from=192.0.2.12 to=198.51.100.30 lookup_table=main dev=a source_rule_for_192.0.2.12=absent
+R02 request=B from=192.0.2.13 to=198.51.100.30 dev=b tcp_response=RST_from_destination
+R03 request=C source_route_snapshot=missing response_capture=missing
+R04 request=OTHER from=192.0.2.99 lookup_table=203 dev=b

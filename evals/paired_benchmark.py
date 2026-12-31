@@ -88,7 +88,8 @@ STRATEGIES: dict[str, StrategySpec] = {
         instruction=(
             "[benchmark strategy: subagent_readonly] Delegate read-only investigation, "
             "file tracing, or hypothesis checks to read-only subagent(s), then perform "
-            "edits and final verification in the main agent."
+            "final verification in the main agent, and edit files only if the task requires edits. "
+            "For read-only tasks, keep the workspace unchanged."
         ),
         uses_subagent=True,
     ),

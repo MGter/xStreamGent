@@ -1,0 +1,1 @@
+ANSWER: {"A":{"cause":"proxy_not_forwarded","evidence":["T01","I01"]},"B":{"cause":"signature_rejected","evidence":["T02","I02"]},"C":{"cause":"unknown","evidence":["T03","I03"]}}

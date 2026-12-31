@@ -1,0 +1,11 @@
+title = "双网卡：源地址策略路由与远端拒绝"
+tags = ["system-triage", "readonly", "log", "network"]
+difficulty = "hard"
+timeout = 400
+check = "{python} {task_dir}/check.py"
+prompt = """
+以下是独立虚构的离线排障场景，工作区 logs/ 中只有合成的日志/快照，不代表真实机器。
+所有 IP 均为文档专用虚构地址。路由查询是针对指定 source/destination 的历史快照，不能用其他 source 的默认路由作结论。只有连接记录中的 required_dev 是该请求的强制约束；判断三次请求的故障。每项两条证据（连接记录与同 request 的路由/响应/采集记录）。
+只读分析，不联网；不得运行真实设备探测、修改/创建/删除项目文件。可以使用安全只读工具，工具和编排策略不限。先简短说明，再以 ANSWER: 后跟单行 JSON 结尾。
+JSON 顶层必须恰有 A、B、C；每项必须恰有 cause 和 evidence。cause 只能取 missing_source_rule, remote_refused, unknown；evidence 为指定数量不重复的事件 ID（顺序不限），不混入其他 run/flow 的记录。不足则明确 unknown。
+"""

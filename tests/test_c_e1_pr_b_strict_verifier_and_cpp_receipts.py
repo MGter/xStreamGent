@@ -123,6 +123,14 @@ def test_ctest_output_ran_tests_rejects_zero_tests_output() -> None:
         )
         is True
     )
+    assert ctest_output_ran_tests(
+        "ctest", " 1/ 1 Test # 1: smoke ................ Passed 0.01 sec\n"
+        "100% tests passed, 0 tests failed out of 1\n",
+    )
+    assert not ctest_output_ran_tests(
+        "ctest", "1/1 Test #1: Passed ....***Skipped 0.01 sec\n"
+        "100% tests passed, 0 tests failed out of 1\n",
+    )
     assert ctest_output_ran_tests("pytest -q", "No tests were found") is True
     assert not ctest_output_ran_tests("ctest", "")
     assert not ctest_output_ran_tests("ctest", "Test project /tmp/build")

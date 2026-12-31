@@ -1,0 +1,4 @@
+S01 op=B authority_rev=r2 verified=true lease=none
+S02 op=C authority_rev=r3 verified=true lease=expired staged_rev=r4
+S03 op=A authority_rev=missing verified=unknown lease=unknown
+S04 op=OTHER authority_rev=r6 verified=true lease=none

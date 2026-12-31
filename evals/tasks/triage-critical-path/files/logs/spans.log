@@ -1,0 +1,4 @@
+P01 run=A coverage=complete logical_stream_ms=114000 budget_wait_ms=1 other_ms=5999
+P02 run=B coverage=complete logical_stream_ms=10000 budget_wait_ms=85000 other_ms=5000
+P03 run=C coverage=partial logical_stream_ms=10000 budget_wait_ms=unknown other_ms=unknown
+P04 run=OTHER coverage=complete budget_wait_ms=9500 logical_stream_ms=500

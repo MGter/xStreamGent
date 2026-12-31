@@ -1,0 +1,4 @@
+C01 request=A src=192.0.2.12 dst=198.51.100.30 required_dev=b actual_dev=a status=timeout
+C02 request=B src=192.0.2.13 dst=198.51.100.30 actual_dev=b status=ECONNREFUSED
+C03 request=C src=192.0.2.14 dst=198.51.100.30 status=timeout actual_dev=unknown
+C04 request=OLD src=192.0.2.12 status=ok

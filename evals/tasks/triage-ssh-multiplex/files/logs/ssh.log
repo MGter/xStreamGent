@@ -1,0 +1,4 @@
+S01 attempt=B mux_connect path=/tmp/demo-mux-A result=ECONNREFUSED
+S02 attempt=C tcp_connected=true kex=ok auth=publickey result=Permission_denied
+S03 attempt=A connect_exit=255 reason=missing
+S04 attempt=OLD target=node-demo result=Permission_denied

@@ -1,0 +1,4 @@
+M01 run=B cgroup=/demo/a pid=4101 memory.max=536870912 oom_kill_before=4 oom_kill_after=5 victim=4101
+M02 run=C pid=4102 operator_stop=SIGKILL oom_kill_before=5 oom_kill_after=5
+M03 run=A pid=4103 memory_events=missing operator_log=missing
+M04 run=OTHER cgroup=/demo/other oom_kill_before=3 oom_kill_after=4

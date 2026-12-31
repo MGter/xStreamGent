@@ -1,0 +1,11 @@
+title = "媒体时钟：PTS 回绕、乱序与跨 epoch"
+tags = ["system-triage", "readonly", "log", "media"]
+difficulty = "hard"
+timeout = 400
+check = "{python} {task_dir}/check.py"
+prompt = """
+以下是独立虚构的离线排障场景，工作区 logs/ 中只有合成的日志/快照，不代表真实机器。
+合成媒体计数器宽度为 8 位，模数 256（为简化测试）。同 epoch、完整观察中，按记录顺序连续帧的水位从 250 到 4 且正向距离<=32 是 wrap；小范围倒退是 reorder（保持原水位）；epoch 变化不得作跨段连续性判断。每项引用前后两条记录。
+只读分析，不联网；不得运行真实设备探测、修改/创建/删除项目文件。可以使用安全只读工具，工具和编排策略不限。先简短说明，再以 ANSWER: 后跟单行 JSON 结尾。
+JSON 顶层必须恰有 A、B、C；每项必须恰有 cause 和 evidence。cause 只能取 reorder, unknown, wrap；evidence 为指定数量不重复的事件 ID（顺序不限），不混入其他 run/flow 的记录。不足则明确 unknown。
+"""

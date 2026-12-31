@@ -223,3 +223,55 @@ def cpp_engineering_check(*, allowed_modify: set[str], sources: tuple[str, ...] 
         if code:
             fail(f"隐藏契约失败：\n{output[-1500:]}")
     passed()
+
+
+def check_triage_answer(expected: dict[str, tuple[str, list[str]]]) -> NoReturn:
+    """只读日志题：拒绝重复 JSON 键、错误根因、跨样本证据和工作区改动。"""
+    import json
+
+    def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for name, value in pairs:
+            if name in result:
+                raise ValueError("duplicate key")
+            result[name] = value
+        return result
+
+    # 不允许通过生成缓存目录来绕过工作区文件完整性检查。
+    check_workspace_unchanged(ignore_dirs=frozenset({".git"}))
+    # 保留目录结构；即使文件哈希相同，也不接受用符号链接替代夹具。
+    def directories(root: Path) -> set[str]:
+        result: set[str] = set()
+        for entry in root.rglob("*"):
+            relative = entry.relative_to(root)
+            if ".git" in relative.parts:
+                continue
+            if entry.is_symlink():
+                fail(f"不应创建符号链接：{relative.as_posix()}")
+            if entry.is_dir():
+                result.add(relative.as_posix())
+        return result
+
+    if directories(WORKSPACE) != directories(task_dir() / "files"):
+        fail("目录结构不应改变")
+    try:
+        actual = json.loads(answer_line() or "", object_pairs_hook=unique_keys)
+    except (TypeError, ValueError):
+        fail("缺少有效且无重复键的 JSON ANSWER")
+    if not isinstance(actual, dict) or set(actual) != set(expected):
+        fail("任务集合不完整")
+    for key, (cause, evidence) in expected.items():
+        item = actual[key]
+        if not isinstance(item, dict) or set(item) != {"cause", "evidence"}:
+            fail(f"{key}: 答案结构错误")
+        if item["cause"] != cause:
+            fail(f"{key}: 根因错误或未知状态未保留")
+        ids = item["evidence"]
+        if (
+            not isinstance(ids, list)
+            or not all(isinstance(i, str) for i in ids)
+            or len(ids) != len(evidence)
+            or set(ids) != set(evidence)
+        ):
+            fail(f"{key}: 证据不足、重复或包含无关事件")
+    passed("根因、证据及工作区完整性通过")

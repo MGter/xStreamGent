@@ -1,0 +1,11 @@
+title = "运行性能：模型串行、预算排队与观测缺口"
+tags = ["system-triage", "readonly", "log", "performance"]
+difficulty = "hard"
+timeout = 400
+check = "{python} {task_dir}/check.py"
+prompt = """
+以下是独立虚构的离线排障场景，工作区 logs/ 中只有合成的日志/快照，不代表真实机器。
+单个任务三个样本，各阶段已按墙钟关键路径归并（不是跨并发 span 的直接求和）。判断 A/B/C 的主要耗时原因：logical_stream 超过总墙钟 80% 为 model_serial；budget_wait 超过 80% 为 budget_queue；未覆盖或未知则 unknown。每项引用总览和阶段证据。
+只读分析，不联网；不得运行真实设备探测、修改/创建/删除项目文件。可以使用安全只读工具，工具和编排策略不限。先简短说明，再以 ANSWER: 后跟单行 JSON 结尾。
+JSON 顶层必须恰有 A、B、C；每项必须恰有 cause 和 evidence。cause 只能取 budget_queue, model_serial, unknown；evidence 为指定数量不重复的事件 ID（顺序不限），不混入其他 run/flow 的记录。不足则明确 unknown。
+"""

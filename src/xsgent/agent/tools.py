@@ -1748,6 +1748,17 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     stdout = _decode(raw_stdout)
     stderr = _decode(raw_stderr)
     combined = _combine_output(stdout, stderr)
+    if cmd is not None and cmd.is_verify and not truncated:
+        # 在输出折叠、脱敏及 PostToolUse 钩子之前采集原始执行事实。
+        from xsgent.agent.branch.review_facts import (
+            ctest_output_ran_tests,
+            is_independent_test_command,
+        )
+
+        cmd.independent_test_executed = (
+            is_independent_test_command(display_command)
+            and ctest_output_ran_tests(display_command, combined)
+        )
     output = await asyncio.to_thread(_compact_command_output, combined, display_command, context)
     returncode = proc.returncode if proc.returncode is not None else 1
     if cmd is not None:

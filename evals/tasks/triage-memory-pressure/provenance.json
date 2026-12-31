@@ -1,0 +1,8 @@
+{
+  "kind": "synthetic_regression",
+  "collection": "system-triage-v1",
+  "source": "original synthetic operational pattern inspired by prior audit themes; not a reproduction of a specific incident",
+  "synthetic": true,
+  "draft": false,
+  "contains_original_session_data": false
+}

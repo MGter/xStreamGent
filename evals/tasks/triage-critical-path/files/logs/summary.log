@@ -1,0 +1,4 @@
+S01 run=A wall_ms=120000 logical_requests=24 peak_concurrency=1
+S02 run=B wall_ms=100000 logical_requests=4 peak_concurrency=1
+S03 run=C wall_ms=90000 logical_requests=10 peak_concurrency=unknown
+S04 run=OTHER wall_ms=10000

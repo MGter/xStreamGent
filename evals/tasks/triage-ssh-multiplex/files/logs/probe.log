@@ -1,0 +1,4 @@
+P01 attempt=B path=/tmp/demo-mux-A type=socket peer_status=no_listener master_pid=none
+P02 attempt=C endpoint=node-demo offered_key=synthetic-key server_auth=reject
+P03 attempt=A tcp_probe=missing auth_log=missing mux_probe=missing
+P04 attempt=OTHER path=/tmp/demo-mux-B type=socket peer_status=active

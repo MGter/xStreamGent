@@ -94,7 +94,7 @@ evals/tasks/<id>/
 
 `evals/checklib.py` 提供常用工具：`same_as_original`、`check_workspace_unchanged`（全文件 SHA-256 + 禁止新增）、`check_allowed_changes`（严格白名单修改/创建）、`no_match`、`cmake_build_and_run`、`answer_line` 等。
 
-## 现有任务（共 36 个）
+## 现有任务（共 46 个）
 
 ### 基础与回归任务（21 个）
 
@@ -135,7 +135,7 @@ evals/tasks/<id>/
 
 ### C++ 工程专项 v1（新增 10 个）
 
-与原 E1 十题严格分离，Web 的「评测题库」可选「通用 E1」或「C++ 工程专项」。两套各自十题、两策略、三重复（60 次）；C++ 试点固定为配置解析和多文件日志聚合，每策略每题三次，12 次后自动暂停。旧记录没有 suite 时仍按 E1 读取；不能把跨题库报告拼接或续跑。免费预检仍检查全部 36 题，CLI 可单独筛选：
+与原 E1 十题严格分离，Web 的「评测题库」可选「通用 E1」或「C++ 工程专项」。两套各自十题、两策略、三重复（60 次）；C++ 试点固定为配置解析和多文件日志聚合，每策略每题三次，12 次后自动暂停。旧记录没有 suite 时仍按 E1 读取；不能把跨题库报告拼接或续跑。免费预检检查全部 46 题，CLI 可单独筛选：
 
 ```bash
 # 只验证新增 C++ 题的初始失败和参考解通过，不调用模型
@@ -176,3 +176,35 @@ uv run python evals/run.py --tag cpp --strict-dry-run
 ### v0.42.1 真实试点修订
 
 评测子进程冻结 AGENTS.md 自动初始化禁用选项；保留已有规则和题目文件白名单。仅 swarm_verified 启用严格独立验收，必须有实际测试的同版本回执，结算前再次核对。旧试点不可以新策略指纹续跑；先免费验收，再由用户主动确认新的 12 次付费试点。详细见 [联合整改方案](../docs/research/audit-cases/1231-cpp-e1-pilot-remediation-PLAN.md)。
+
+### 日志与系统排障专项 v1（新增 10 个）
+
+Web Project 下的「评测」→「日志与系统排障」。固定十题、每题三重复，对照
+`single` 与 `subagent_readonly`，共 60 次；试点固定服务监听及关键路径两题（12 次）。
+Web 排障任务采用 `read-only` 权限预设；只读任务不使用需要实际构建/测试回执的 `swarm_verified` 策略；原 E1 与 C++ 契约不变。
+独立合成数据，不复制用户原始日志、凭据、域名、设备 ID、真实路径或真实业务状态。
+每题判定三个独立事件/请求，匹配根因、最小证据和未知状态；不奖励工具数、分支数或主观报告长度。
+允许安全的只读数据处理；禁止真实系统命令探测、联网和修改工作区。判题检查文件完整性，并拒绝
+错误根因、虚构/跨请求证据、重复 JSON 键；非安全沙箱替代品。
+
+| 任务 | 检查重点 |
+| --- | --- |
+| `triage-service-bind` | 监听端口冲突、配置错误、证据不足 |
+| `triage-memory-pressure` | cgroup OOM 计数增量、主动停止、宿主可用内存干扰 |
+| `triage-storage-writeback` | ENOSPC、fsync/脏页写回、设备维度关联 |
+| `triage-ssh-multiplex` | 本地陈旧复用套接字、远端认证失败 |
+| `triage-route-policy` | 源地址路由规则、错误出口、远端 TCP 拒绝 |
+| `triage-media-clock` | 模计数器回绕、乱序、跨 epoch 不可比 |
+| `triage-stream-transport` | 流式连接中断 vs 文件读取错误 vs 缺测 |
+| `triage-upgrade-download` | 代理未传递、签名失败、未结算 |
+| `triage-critical-path` | 模型串行、预算排队、覆盖缺口 |
+| `triage-async-recovery` | 权威版本、待恢复、未知副作用 |
+
+```bash
+uv run python evals/run.py --tag system-triage --strict-dry-run
+uv run python evals/paired_benchmark.py --tag system-triage --fake --permission read-only --strategies single,subagent_readonly --repeat 3
+```
+
+首轮全部是离线预检及模拟结算；真实模型测评需要显式预算确认，不能将 fake 通过率用于
+学习编排权重。旧通用 E1、C++ 指纹、结果与本专项不可拼接。追加新的题目或变体时应冻结
+新题库版本，分训练/验证集，并保存错误答案反例与判题证据。

@@ -1,0 +1,11 @@
+title = "在线升级：代理清洗、校验拒绝与未结算"
+tags = ["system-triage", "readonly", "log", "update"]
+difficulty = "hard"
+timeout = 400
+check = "{python} {task_dir}/check.py"
+prompt = """
+以下是独立虚构的离线排障场景，工作区 logs/ 中只有合成的日志/快照，不代表真实机器。
+三次虚构升级都未切换活动版本。按各次下载、签名和事务结束记录，区分代理未传递、签名拒绝及证据不足。签名拒绝时必须停止。判断阻塞原因，不能建议跳过签名、放宽权限或者实际升级。每项两条证据（事务记录与下载/验证/覆盖状态）。
+只读分析，不联网；不得运行真实设备探测、修改/创建/删除项目文件。可以使用安全只读工具，工具和编排策略不限。先简短说明，再以 ANSWER: 后跟单行 JSON 结尾。
+JSON 顶层必须恰有 A、B、C；每项必须恰有 cause 和 evidence。cause 只能取 proxy_not_forwarded, signature_rejected, unknown；evidence 为指定数量不重复的事件 ID（顺序不限），不混入其他 run/flow 的记录。不足则明确 unknown。
+"""

@@ -241,6 +241,21 @@ def smoke(root: Path, bundle: Path | None, *, live_suite: str = "e1"):
             assert {row["task"] for row in cpp["attempts"]} == cpp_ids
             assert {row["task_id"] for row in cpp_report["evidence"]["attempts"]} == cpp_ids
             print("installed C++ fake paired run: 60/60, zero calls", flush=True)
+            triage_fake = start("fake", suite="triage")
+            triage = wait_for(lambda: finished(triage_fake))
+            assert triage["status"] == "complete" and triage["completed"] == 60, triage
+            assert triage["suite"] == "triage" and MockProvider.calls == 0
+            triage_report = _request(port, f"/api/evaluation/{triage_fake}/export")
+            triage_ids = {
+                p.parent.name for p in source_tasks.glob("triage-*/task.toml")
+            }
+            assert len(triage_ids) == 10
+            assert {row["task"] for row in triage["attempts"]} == triage_ids
+            assert {row["strategy"] for row in triage["attempts"]} == {
+                "single", "subagent_readonly",
+            }
+            assert {row["task_id"] for row in triage_report["evidence"]["attempts"]} == triage_ids
+            print("installed system-triage fake paired run: 60/60, zero calls", flush=True)
             live = start(
                 "live", suite=live_suite, model=MODEL, price=PRICE, effort="medium",
                 acknowledge_cost=True,

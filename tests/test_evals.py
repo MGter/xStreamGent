@@ -653,3 +653,41 @@ def test_cpp_hidden_contract_rejects_visible_only_fix_and_protected_test_edit(
     smoke.write_text("int main(){return 0;}\n", encoding="utf-8")
     result = runner.run_check(task, workspace, "")
     assert not result.passed and "受保护文件" in result.output
+
+
+def test_system_triage_suite_is_independent() -> None:
+    from xsgent.app.evaluation import (
+        CPP_TASKS,
+        E1_TASKS,
+        TRIAGE_PILOT_TASKS,
+        TRIAGE_TASKS,
+    )
+
+    tasks = runner.discover_tasks()
+    triage = {task.id for task in tasks if "system-triage" in task.tags}
+    assert triage == set(TRIAGE_TASKS) and len(triage) == 10
+    assert set(TRIAGE_PILOT_TASKS) < triage and len(TRIAGE_PILOT_TASKS) == 2
+    assert triage.isdisjoint(E1_TASKS) and triage.isdisjoint(CPP_TASKS)
+
+
+@pytest.mark.parametrize("task_id", [name for name in TASK_IDS if name.startswith("triage-")])
+def test_triage_checker_rejects_false_evidence_and_writes(task_id: str, tmp_path: Path) -> None:
+    task = runner.load_task(EVALS_DIR / "tasks" / task_id)
+    workspace = tmp_path / "candidate"
+    runner.prepare_workspace(task, workspace, git=False)
+    correct = (task.dir / "solution" / "ANSWER.txt").read_text(encoding="utf-8")
+    assert runner.run_check(task, workspace, correct).passed
+    data = json.loads(correct.split("ANSWER:", 1)[1])
+    key = next(iter(data))
+    original = data[key]["evidence"][0]
+    data[key]["evidence"][0] = "invented-id"
+    assert not runner.run_check(task, workspace, "ANSWER: " + json.dumps(data)).passed
+    data[key]["evidence"][0] = original
+    data[key]["cause"] = "invented-cause"
+    assert not runner.run_check(task, workspace, "ANSWER: " + json.dumps(data)).passed
+    assert not runner.run_check(task, workspace, correct.replace("{", '{"A":{},', 1)).passed
+    (workspace / "unwanted.txt").write_text("must not write", encoding="utf-8")
+    assert not runner.run_check(task, workspace, correct).passed
+    (workspace / "unwanted.txt").unlink()
+    (workspace / "unwanted-dir").mkdir()
+    assert not runner.run_check(task, workspace, correct).passed

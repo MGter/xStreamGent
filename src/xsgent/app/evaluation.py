@@ -47,7 +47,26 @@ CPP_TASKS = (
     "cpp-multifile-log-aggregate", "cpp-multifile-cache-revision",
 )
 CPP_PILOT_TASKS = ("cpp-config-crlf", "cpp-multifile-log-aggregate")
-EVALUATION_SUITES = {"e1": (E1_TASKS, PILOT_TASKS), "cpp": (CPP_TASKS, CPP_PILOT_TASKS)}
+TRIAGE_TASKS = (
+    "triage-service-bind", "triage-memory-pressure", "triage-storage-writeback",
+    "triage-ssh-multiplex", "triage-route-policy", "triage-media-clock",
+    "triage-stream-transport", "triage-upgrade-download", "triage-critical-path",
+    "triage-async-recovery",
+)
+TRIAGE_PILOT_TASKS = ("triage-service-bind", "triage-critical-path")
+EVALUATION_SUITES = {
+    "e1": (E1_TASKS, PILOT_TASKS),
+    "cpp": (CPP_TASKS, CPP_PILOT_TASKS),
+    "triage": (TRIAGE_TASKS, TRIAGE_PILOT_TASKS),
+}
+
+def _suite_strategies(job: dict[str, Any]) -> tuple[str, str]:
+    # 只读诊断不要求运行不存在的构建/测试；不降低代码题的独立验收门禁。
+    return (
+        ("single", "subagent_readonly") if _suite_name(job) == "triage"
+        else ("single", "swarm_verified")
+    )
+
 
 ACTIVE = {"queued", "running", "pausing"}
 RESUMABLE = {"operator_paused", "stop_after_settled_reached"}
@@ -230,7 +249,7 @@ class EvaluationControl:
                 "cost_coverage", "usage_coverage", "duration_p50_s", "tokens_mean",
             )}
             for name, row in (ledger.get("summary_by_strategy") or {}).items()
-            if name in ("single", "swarm_verified") and isinstance(row, dict)
+            if name in _suite_strategies(job) and isinstance(row, dict)
         }
         live = job.get("mode") == "live"
         if live:
@@ -291,7 +310,7 @@ class EvaluationControl:
                     ),
                 }
                 for name, records in (ledger.get("results_by_strategy") or {}).items()
-                if name in ("single", "swarm_verified") for record in records
+                if name in _suite_strategies(job) for record in records
             ],
             "deletable": (
                 status in {"complete", "failed", "paused", "interrupted"}
@@ -597,9 +616,10 @@ class EvaluationControl:
                     fingerprint.get("repeat") if type(fingerprint.get("repeat")) is int else None
                 ),
                 "seed": ledger.get("seed") if type(ledger.get("seed")) is int else None,
-                "baseline": ledger.get("baseline") if ledger.get("baseline") in (
-                    "single", "swarm_verified",
-                ) else None,
+                "baseline": (
+                    ledger.get("baseline") if ledger.get("baseline") in _suite_strategies(job)
+                    else None
+                ),
                 "budget_guard": {
                     key: guard.get(key) for key in (
                         "completed_attempts", "planned_attempts", "cost_samples_known",
@@ -771,7 +791,8 @@ def _execute(path: Path, job: dict[str, Any]) -> None:
                 _write(path / "job.json", job)
     ledger = path / "ledger.json"
     report = paired.run_benchmark(
-        tasks, strategies=["single", "swarm_verified"], baseline="single", repeat=3,
+        tasks, strategies=list(_suite_strategies(job)), baseline="single", repeat=3,
+        permission="read-only" if _suite_name(job) == "triage" else "workspace-write",
         seed=42, pilot_tasks=pilot_ids, fake=not live, checkpoint_path=ledger,
         resume_path=ledger if job.get("resume") else None, stop_requested=pause, **options,
     )

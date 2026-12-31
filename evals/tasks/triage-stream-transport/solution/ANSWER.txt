@@ -1,0 +1,1 @@
+ANSWER: {"C":{"cause":"transport_interrupted","evidence":["U01","E01"]},"A":{"cause":"tool_read_denied","evidence":["U02","E02"]},"B":{"cause":"unknown","evidence":["U03","E03"]}}

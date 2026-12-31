@@ -1,0 +1,4 @@
+A01 run=C device=vol-a write errno=ENOSPC bytes_requested=4096
+A02 run=A device=vol-b fsync duration_ms=4900 status=ok
+A03 run=B device=vol-c write duration_ms=4900 errno=none
+A04 run=OLD device=vol-c write errno=ENOSPC

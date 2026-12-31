@@ -1,0 +1,4 @@
+E01 turn=C request=rx-A http_status=200 stream_end=false transport_error=ConnectionResetError tool_started=false
+E02 turn=A request=rx-B http_status=200 stream_end=true tool=read_file error=PATH_OUT_OF_BOUNDS
+E03 turn=B request=rx-C event_coverage=partial terminal_event=missing tool_result=missing
+E04 turn=OLD request=rx-old http_status=429 error=rate_limit

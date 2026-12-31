@@ -1,0 +1,4 @@
+T01 run=A state=preparing previous_active=old candidate=new final=aborted stage=download
+T02 run=B state=preparing previous_active=old candidate=new final=aborted stage=verify
+T03 run=C state=preparing previous_active=old candidate=new final=missing
+T04 run=OLD final=success candidate=newer

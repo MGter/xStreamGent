@@ -1,0 +1,5 @@
+J01 run=A unit=demo.service start attempt=4 bind=127.0.0.1:18080 errno=EADDRINUSE
+J02 run=A health unrelated unit=metrics.service stale=1
+J03 run=B unit=demo.service start attempt=1 config=/etc/demo/config.toml errno=EINVAL
+J04 run=C unit=demo.service exited status=1 detail=not_collected
+J05 run=OLD unit=demo.service bind errno=EADDRINUSE

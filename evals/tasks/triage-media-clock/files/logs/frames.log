@@ -1,0 +1,7 @@
+F01 flow=A epoch=1 frame=100 pts=250
+F02 flow=A epoch=1 frame=101 pts=4
+F03 flow=B epoch=9 frame=202 pts=90
+F04 flow=B epoch=9 frame=203 pts=87
+F05 flow=C epoch=3 frame=300 pts=240
+F06 flow=C epoch=4 frame=301 pts=5
+F07 flow=X epoch=1 frame=101 pts=4

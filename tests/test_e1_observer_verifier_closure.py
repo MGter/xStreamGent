@@ -556,6 +556,18 @@ async def test_real_cpp_ctest_receipt_rejects_empty_and_query(tmp_path, monkeypa
     ):
         subprocess.run(argv, cwd=root, check=True, capture_output=True)
     (root / "empty").mkdir()
+    # CI can fold passing CTest lines. Verification must be independent from the
+    # rendered output, and fake display text must never create execution evidence.
+    from xsgent.agent import tools
+
+    monkeypatch.setattr(
+        tools, "_compact_command_output",
+        lambda _text, command, _context: (
+            "1/1 Test #1: fake .... Passed 0.01 sec\n"
+            "100% tests passed, 0 tests failed out of 1"
+            if "-N" in command or "empty" in command else "[test-output 摘要] 无逐项记录"
+        ),
+    )
     session = Session(id="cpp-verifier-test", cwd=str(root), created_at="2026-01-01T00:00:00Z")
     session.permission = PermissionState(
         sandbox=SandboxMode.DANGER_FULL_ACCESS, approval=ApprovalPolicy.NEVER,

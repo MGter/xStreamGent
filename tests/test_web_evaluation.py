@@ -391,7 +391,13 @@ def test_export_excludes_raw_ledger_and_retries_cleanup(tmp_path, monkeypatch):
     assert not any(control._deleted_dir(job_id).iterdir())
 
 
-def test_cpp_suite_fake_worker_and_sanitized_export(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("suite", "task_ids", "strategies"), [
+    ("cpp", evaluation.CPP_TASKS, {"single", "swarm_verified"}),
+    ("triage", evaluation.TRIAGE_TASKS, {"single", "subagent_readonly"}),
+])
+def test_specialty_suite_fake_worker_and_sanitized_export(
+    tmp_path, monkeypatch, suite, task_ids, strategies,
+):
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
     control = EvaluationControl()
     job_id = uuid.uuid4().hex
@@ -399,19 +405,21 @@ def test_cpp_suite_fake_worker_and_sanitized_export(tmp_path, monkeypatch):
         with pytest.raises(EvaluationError, match="题库"):
             control.start({"mode": "fake", "suite": "../../outside", "id": job_id})
         assert not control.root.exists()
-        control.start({"mode": "fake", "suite": "cpp", "id": job_id})
+        control.start({"mode": "fake", "suite": suite, "id": job_id})
         with pytest.raises(EvaluationError, match="不一致"):
             control.start({"mode": "fake", "suite": "e1", "id": job_id})
         job = _wait(control, job_id)
-        assert job["suite"] == "cpp" and job["status"] == "complete"
+        assert job["suite"] == suite and job["status"] == "complete"
         assert job["completed"] == job["planned"] == 60
         assert job["known_cost_usd"] is None
-        assert {row["task"] for row in job["attempts"]} == set(evaluation.CPP_TASKS)
+        assert set(job["summary"]) == strategies
+        assert {row["strategy"] for row in job["attempts"]} == strategies
+        assert {row["task"] for row in job["attempts"]} == set(task_ids)
         _, report = control.export_job(job_id)
-        assert report["job"]["suite"] == "cpp"
+        assert report["job"]["suite"] == suite
         assert {row["task_id"] for row in report["evidence"]["attempts"]} == set(
-            evaluation.CPP_TASKS
+            task_ids
         )
-        assert not set(evaluation.CPP_TASKS) & set(evaluation.E1_TASKS)
+        assert not set(task_ids) & set(evaluation.E1_TASKS)
     finally:
         control.close()

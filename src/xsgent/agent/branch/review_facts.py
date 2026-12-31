@@ -168,7 +168,8 @@ def ctest_output_ran_tests(command: str, output: str) -> bool:
     # CTest may exit 0 when all tests are skipped or disabled. Require at
     # least one actual Passed/Failed case alongside the nonzero summary.
     return match is not None and re.search(
-        r"(?m)^\s*\d+/\d+ Test\s+#\d+:.*(?:\bPassed\b|\*\*\*Failed\b)",
+        r"(?m)^\s*\d+\s*/\s*\d+ Test\s+#\s*\d+:.*?\.{2,}\s*"
+        r"(?:Passed|\*\*\*Failed)\s+(?:[0-9.]+\s+sec)\s*$",
         output,
     ) is not None
 
