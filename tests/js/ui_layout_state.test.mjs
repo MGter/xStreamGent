@@ -25,4 +25,7 @@ test("invalid preferences and one dock do not overflow viewport", () => {
   assert.deepEqual(dockedLayout(1440, { leftOpen: true, rightOpen: false, leftWidth: NaN }), {
     leftOpen: true, rightOpen: false, leftWidth: 300, rightWidth: 0,
   });
+  assert.deepEqual(dockedLayout(1440, { leftOpen: true, rightOpen: true, leftWidth: NaN, rightWidth: NaN }), {
+    leftOpen: true, rightOpen: true, leftWidth: 300, rightWidth: 300,
+  });
 });

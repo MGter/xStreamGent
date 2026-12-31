@@ -84,7 +84,7 @@ const ui = {
   rightWanted: store("right-open") ?? true,
   rightMax: false,
   leftWidth: Number(store("left-width")) || 300,
-  rightWidth: Number(store("right-width")) || 340,
+  rightWidth: Number(store("right-width")) || 300,
   prefer: "left",
 };
 

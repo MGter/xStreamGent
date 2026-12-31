@@ -6,7 +6,7 @@ export function dockedLayout(width, { leftOpen, rightOpen, leftWidth, rightWidth
   const clamp = (value, min, max, fallback) =>
     Math.max(min, Math.min(max, Number.isFinite(value) ? Math.round(value) : fallback));
   const left = clamp(leftWidth, 210, 480, 300);
-  const right = clamp(rightWidth, 280, Math.max(420, Math.floor(safeWidth * .72)), 340);
+  const right = clamp(rightWidth, 280, Math.max(420, Math.floor(safeWidth * .72)), 300);
   // 两条分隔线留一点余量，防止小数像素与边框挤出中央工作区。
   const budget = Math.max(0, safeWidth - MIN_CHAT_WIDTH - 8);
   let l = Boolean(leftOpen), r = Boolean(rightOpen);
