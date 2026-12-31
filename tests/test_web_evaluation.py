@@ -134,3 +134,38 @@ def test_close_pauses_owned_session_and_source_sync_is_exclusive(tmp_path, monke
     job = _wait(control, job_id)
     assert job["status"] not in evaluation.ACTIVE
     assert control.source_sync(lambda: "ok") == "ok"
+
+
+@pytest.mark.parametrize(
+    ('pending', 'status', 'reason'),
+    [(True, 'interrupted', 'worker_interrupted'), (False, 'failed', 'worker_failed')],
+)
+def test_worker_exception_records_truthful_settlement(
+    tmp_path, monkeypatch, pending, status, reason,
+):
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    control = EvaluationControl()
+    control._ensure()
+    job_id = uuid.uuid4().hex
+    path = control.root / job_id
+    path.mkdir()
+    evaluation._write(path / "job.json", {
+        "id": job_id, "status": "queued", "mode": "live", "created_at": time.time(),
+        "planned": 60, "phase": "pilot",
+    })
+    evaluation._write(path / "ledger.json", {
+        "budget_guard": {
+            "in_flight": {"task": "py-fix-failing-test"} if pending else None,
+            "completed_attempts": 1, "planned_attempts": 60,
+        },
+    })
+
+    def _boom(_path: Path, _job: dict[str, Any]) -> None:
+        raise RuntimeError("simulated worker crash")
+
+    monkeypatch.setattr(evaluation, "_execute", _boom)
+    monkeypatch.setattr(evaluation.threading.Thread, "start", lambda self: None)
+    evaluation._worker(job_id)
+    saved = evaluation._read(path / "job.json")
+    assert saved["status"] == status
+    assert saved["reason"] == reason

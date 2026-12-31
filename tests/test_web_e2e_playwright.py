@@ -1823,6 +1823,14 @@ def test_evaluation_session_entry_fake_run_and_refresh(tmp_path, isolated_home):
             assert panel.get_by_text(
                 "真实评测会消耗模型 API 余额或 Coding Plan 额度", exact=False
             ).is_visible()
+            assert panel.get_by_text("实际消耗可能超出预算", exact=False).is_visible()
+            assert panel.get_by_text("≈ 12M", exact=True).is_visible()
+            attempt = panel.get_by_label("单次预算（USD）")
+            attempt.fill("8")
+            assert panel.get_by_role("button", name="开始真实试点").is_disabled()
+            assert panel.get_by_text("单次预算不能高于试点预算").is_visible()
+            attempt.fill("0.5")
+            assert panel.get_by_role("button", name="开始真实试点").is_enabled()
             page.screenshot(path=str(tmp_path / "evaluation-desktop.png"))
             panel.get_by_role("button", name="开始真实试点").click()
             page.get_by_role("button", name="取消", exact=True).click()
@@ -1831,6 +1839,7 @@ def test_evaluation_session_entry_fake_run_and_refresh(tmp_path, isolated_home):
             panel.get_by_role("button", name="开始免费评测").click()
             panel.get_by_text("已结算 60 / 60", exact=True).wait_for(timeout=30_000)
             assert panel.get_by_text("实际 API 消耗 $0", exact=False).is_visible()
+            panel.locator('.eval-status-badge[data-tone="ok"]').get_by_text("已完成").wait_for()
             assert panel.get_by_text("不代表模型能力", exact=False).is_visible()
             page.reload(wait_until="networkidle")
             page.get_by_role("button", name="评测", exact=True).click()
@@ -1842,6 +1851,10 @@ def test_evaluation_session_entry_fake_run_and_refresh(tmp_path, isolated_home):
             assert panel.get_by_label("评测模式").is_visible()
             assert not panel.evaluate("el => el.closest('#center-stage').inert")
             page.screenshot(path=str(tmp_path / "evaluation-mobile.png"))
+            page.set_viewport_size({"width": 320, "height": 694})
+            panel.get_by_label("评测模式").select_option("live")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
             assert not page_errors, page_errors
             browser.close()
     finally:

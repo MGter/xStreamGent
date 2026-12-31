@@ -1,29 +1,122 @@
+// @ts-check
 // 评测计量：假评测数据不得显示为真实费用，部分观测不得显示为完整账单。
-export const activeEvaluation = (status) => ["queued", "running", "pausing"].includes(status);
-export const evaluationStatus = (status) => ({
-  queued: "等待启动", running: "评测中", pausing: "等待当前尝试结算",
-  paused: "已暂停", complete: "已完成", failed: "失败", interrupted: "中断·待核对",
-})[status] || "未知";
 
+/**
+ * @typedef {{
+ *   attempt_usd: number,
+ *   pilot_usd: number,
+ *   total_usd: number,
+ *   pilot_tokens: number,
+ *   total_tokens: number,
+ * }} EvaluationBudget
+ */
+
+/**
+ * @typedef {{
+ *   mode?: string,
+ *   status?: string,
+ *   current?: unknown,
+ *   completed?: number,
+ *   known_cost_usd?: number | null,
+ *   known_tokens?: number | null,
+ *   cost_samples_known?: number | null,
+ *   token_samples_known?: number | null,
+ * }} EvaluationJob
+ */
+
+/** @param {string | undefined} status */
+export const activeEvaluation = (status) =>
+  status === "queued" || status === "running" || status === "pausing";
+
+/** @param {string | undefined} status */
+export const evaluationStatus = (status) => {
+  /** @type {Record<string, string>} */
+  const map = {
+    queued: "等待启动",
+    running: "评测中",
+    pausing: "等待当前尝试结算",
+    paused: "已暂停",
+    complete: "已完成",
+    failed: "失败",
+    interrupted: "中断·待核对",
+  };
+  return status && Object.hasOwn(map, status) ? map[status] : "未知";
+};
+
+/**
+ * 状态视觉语义档位（搭配徽章与文字使用，不单靠颜色区分）。
+ * @param {string | undefined} status
+ * @returns {"running" | "warn" | "ok" | "danger" | "muted"}
+ */
+export function evaluationStatusTone(status) {
+  if (status === "running" || status === "queued") return "running";
+  if (status === "pausing" || status === "paused") return "warn";
+  if (status === "complete") return "ok";
+  if (status === "failed" || status === "interrupted") return "danger";
+  return "muted";
+}
+
+/**
+ * 将大额 Token 上限格式化为易读简称（如 12000000 → "12M"），无效值返回 ""。
+ * @param {number} value
+ * @returns {string}
+ */
+export function formatTokenCount(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return "";
+  if (value >= 1_000_000) {
+    const m = value / 1_000_000;
+    return `${Number.isInteger(m) ? m : Number(m.toFixed(2))}M`;
+  }
+  if (value >= 1_000) {
+    const k = value / 1_000;
+    return `${Number.isInteger(k) ? k : Number(k.toFixed(1))}K`;
+  }
+  return String(Math.round(value));
+}
+
+/** @param {EvaluationJob} job */
 export function evaluationUsage(job) {
   if (job.mode !== "live") return "不调用真实模型 · 实际 API 消耗 $0";
-  const knownCost = typeof job.known_cost_usd === "number" && Number.isFinite(job.known_cost_usd);
-  const knownTokens = typeof job.known_tokens === "number" && Number.isFinite(job.known_tokens);
-  const complete = !job.current && job.completed > 0
-    && job.cost_samples_known === job.completed && job.token_samples_known === job.completed;
-  return `已知费用 ${knownCost ? "$" + job.known_cost_usd.toFixed(4) : "—"} · Token ${knownTokens ? job.known_tokens.toLocaleString() : "—"}${complete ? "" : "（计量未完整）"}；不代表 Coding Plan 实际扣减`;
+  const knownCost = typeof job.known_cost_usd === "number" && Number.isFinite(job.known_cost_usd) && job.known_cost_usd >= 0;
+  const knownTokens = typeof job.known_tokens === "number" && Number.isSafeInteger(job.known_tokens) && job.known_tokens >= 0;
+  const completed = typeof job.completed === "number" ? job.completed : 0;
+  const complete = knownCost && knownTokens && !job.current && completed > 0
+    && job.cost_samples_known === completed && job.token_samples_known === completed;
+  const costText = knownCost && typeof job.known_cost_usd === "number"
+    ? "$" + job.known_cost_usd.toFixed(4) : "—";
+  const tokenText = knownTokens && typeof job.known_tokens === "number"
+    ? job.known_tokens.toLocaleString() : "—";
+  return `已知费用 ${costText} · Token ${tokenText}${complete ? "" : "（计量未完整）"}；不代表 Coding Plan 实际扣减`;
 }
 
-export function evaluationBudgetValid(budget) {
+/**
+ * 返回预算层级校验失败原因；合法时返回空字符串。
+ * @param {EvaluationBudget} budget
+ * @returns {string}
+ */
+export function evaluationBudgetIssue(budget) {
   const { attempt_usd, pilot_usd, total_usd, pilot_tokens, total_tokens } = budget;
-  return [attempt_usd, pilot_usd, total_usd].every(x => Number.isFinite(x) && x > 0)
-    && attempt_usd <= pilot_usd && pilot_usd <= total_usd
-    && [pilot_tokens, total_tokens].every(x => Number.isSafeInteger(x) && x > 0)
-    && pilot_tokens <= total_tokens;
+  if (![attempt_usd, pilot_usd, total_usd].every((x) => Number.isFinite(x) && x > 0)) {
+    return "USD 预算必须为正数";
+  }
+  if (![pilot_tokens, total_tokens].every((x) => Number.isSafeInteger(x) && x > 0)) {
+    return "Token 上限必须为正整数";
+  }
+  if (attempt_usd > pilot_usd) return "单次预算不能高于试点预算";
+  if (pilot_usd > total_usd) return "试点预算不能高于完整计划预算";
+  if (pilot_tokens > total_tokens) return "试点 Token 上限不能高于完整计划 Token 上限";
+  return "";
 }
 
+/** @param {EvaluationBudget} budget */
+export function evaluationBudgetValid(budget) {
+  return evaluationBudgetIssue(budget) === "";
+}
+
+/** @param {string | null | undefined} reason */
 export function evaluationReason(reason) {
-  return ({
+  /** @type {Record<string, string>} */
+  const map = {
     operator_paused: "操作者请求在尝试结算边界暂停",
     stop_after_settled_reached: "12 次试点完成；剩余 48 次需重新确认",
     stage_max_tokens_reached: "达到试点 Token 门禁",
@@ -44,5 +137,6 @@ export function evaluationReason(reason) {
     harness_changed: "源码版本变化，停止后续调用",
     provider_config_changed: "模型提供方配置变化，停止后续调用",
     price_changed: "定价变化，停止后续调用",
-  })[reason] || (reason ? "评测停止，请核对结果与计量" : "");
+  };
+  return reason && Object.hasOwn(map, reason) ? map[reason] : (reason ? "评测停止，请核对结果与计量" : "");
 }

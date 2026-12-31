@@ -626,7 +626,7 @@ def _worker(job_id: str) -> None:
             pending = (_read(path / "ledger.json").get("budget_guard") or {}).get("in_flight")
             job.update(
                 status="interrupted" if pending else "failed",
-                reason="worker_failed",
+                reason="worker_interrupted" if pending else "worker_failed",
             )
         finally:
             worker_done.set()

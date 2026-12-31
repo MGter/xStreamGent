@@ -9,7 +9,7 @@
 | 版本 | 状态 |
 | --- | --- |
 | [v0.30.0 正式 Release](https://github.com/MGter/xStreamGent/releases/latest) | 已发布的稳定安装包 |
-| **v0.39.1** 开发主线 | 受管安装评测支持，尚未正式发布；上一代码基线 [v0.39.0 CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52886251210) |
+| **v0.39.2** 开发主线 | 评测界面与中断状态完善，保留受管安装评测支持，尚未正式发布；上一代码基线 [v0.39.1 CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52888308977) |
 
 ## 快速开始
 

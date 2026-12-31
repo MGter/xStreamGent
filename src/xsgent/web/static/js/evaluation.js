@@ -1,6 +1,14 @@
 import { h, icon } from "./util.js";
 import { confirmBox } from "./dialogs.js";
-import { activeEvaluation, evaluationBudgetValid, evaluationReason, evaluationStatus, evaluationUsage } from "./evaluation_state.js";
+import {
+  activeEvaluation,
+  evaluationBudgetIssue,
+  evaluationReason,
+  evaluationStatus,
+  evaluationStatusTone,
+  evaluationUsage,
+  formatTokenCount,
+} from "./evaluation_state.js";
 
 async function request(action = "", payload = null) {
   const response = await fetch("/api/evaluation" + (action ? "/" + action : ""), {
@@ -12,70 +20,140 @@ async function request(action = "", payload = null) {
   return result;
 }
 
-const MODES = { preflight: "免费严格预检（全部内置题目）", fake: "免费模拟配对（60 次）", live: "真实 E1 试点（12 次）" };
-const button = (label, onclick, className = "") => h("button", { type: "button", onclick, className }, label);
+const MODES = {
+  preflight: "免费严格预检（全部内置题目）",
+  fake: "免费模拟配对（60 次）",
+  live: "真实 E1 试点（12 次）",
+};
+
+const MODE_HINTS = {
+  preflight: "不调用模型。逐题校验本机依赖与判题夹具，修改题目或环境后建议先跑一次。",
+  fake: "不调用模型。用合成数据跑完整 60 次配对，支持暂停与续跑，仅验证评测器本身。",
+  live: "调用真实模型，先执行 12 次试点并在边界自动暂停，人工复核后再决定是否续跑剩余 48 次。",
+};
+
+const button = (label, onclick, className = "", attrs = {}) =>
+  h("button", { type: "button", onclick, className, ...attrs }, label);
 
 export function createEvaluationPanel() {
   const root = h("section.panel.evaluation-panel", { tabIndex: -1, ariaLabel: "评测工作区" });
   const mode = h("select", { ariaLabel: "评测模式" }, ...Object.entries(MODES).map(([value, label]) => h("option", { value }, label)));
+  const modeHint = h("p.eval-mode-hint");
   const model = h("select", { ariaLabel: "评测模型" });
   const effort = h("select", { ariaLabel: "推理档位" }, ...["low", "medium", "high"].map(value => h("option", { value, selected: value === "high" }, value)));
+
   const fields = Object.fromEntries([
-    ["attempt_usd", "单次预算（USD）", 0.5, 0.01],
-    ["pilot_usd", "试点预算（USD）", 6, 0.01],
-    ["pilot_tokens", "试点 Token 上限", 12000000, 1],
-    ["total_usd", "完整计划预算（USD）", 30, 0.01],
-    ["total_tokens", "完整计划 Token 上限", 60000000, 1],
-  ].map(([key, label, value, step]) => {
+    ["attempt_usd", "单次预算（USD）", 0.5, 0.01, false],
+    ["pilot_usd", "试点预算（USD）", 6, 0.01, false],
+    ["pilot_tokens", "试点 Token 上限", 12000000, 1, true],
+    ["total_usd", "完整计划预算（USD）", 30, 0.01, false],
+    ["total_tokens", "完整计划 Token 上限", 60000000, 1, true],
+  ].map(([key, label, value, step, isTokens]) => {
     const input = h("input", { type: "number", min: step, step, value, ariaLabel: label });
-    return [key, { input, label }];
+    const hint = isTokens ? h("span.eval-unit-hint") : null;
+    return [key, { input, label, hint }];
   }));
+
+  const makeField = (key) => {
+    const { label, input, hint } = fields[key];
+    return h("label.eval-field", {},
+      h("span.eval-field-head", {}, label, hint),
+      input);
+  };
+
   const priceText = h("p.eval-note");
-  const costWarning = h("p.eval-warning", { role: "note" },
-    "真实评测会消耗模型 API 余额或 Coding Plan 额度。USD 是按配置费率换算的估算，不能查询订阅剩余额度；本地预算仅在运行边界约束，可能超出，建议另设供应商限额。试点后需再次确认才继续。请在可信、隔离的评测主机运行，判题会执行候选代码。");
+  const costWarning = h("div.eval-warning", { role: "note" },
+    h("p.eval-warning-title", {}, "真实评测会消耗模型 API 余额或 Coding Plan 额度"),
+    h("ul.eval-warning-list", {},
+      h("li", {}, "USD 按配置费率估算，无法查询订阅剩余额度；本地门禁仅在运行边界生效，实际消耗可能超出预算，建议另设供应商限额。"),
+      h("li", {}, "12 次试点结束后自动暂停，须再次确认才会继续剩余 48 次。"),
+      h("li", {}, "判题会执行候选代码，请在可信、隔离的评测主机运行。")));
+
   const liveFields = h("div.eval-live-fields", {},
-    h("label.eval-field", {}, "模型（已配置 USD 费率）", model),
-    h("label.eval-field", {}, "推理档位", effort),
-    ...Object.values(fields).map(({ label, input }) => h("label.eval-field", {}, label, input)),
-    priceText, costWarning);
+    h("div.eval-live-row", {},
+      h("label.eval-field", {}, "模型（已配置 USD 费率）", model),
+      h("label.eval-field", {}, "推理档位", effort),
+      makeField("attempt_usd")),
+    h("div.eval-budget-groups", {},
+      h("fieldset.eval-budget-group", {},
+        h("legend", {}, "试点阶段（12 次）"),
+        makeField("pilot_usd"),
+        makeField("pilot_tokens")),
+      h("fieldset.eval-budget-group", {},
+        h("legend", {}, "完整计划（60 次）"),
+        makeField("total_usd"),
+        makeField("total_tokens"))),
+    priceText,
+    costWarning);
+
   const notice = h("p.eval-note", { role: "status" }, "载入评测状态…");
   const error = h("p.eval-error", { role: "alert", hidden: true });
+  const formHint = h("span.eval-form-hint", { role: "status" });
   const history = h("div.eval-history");
   let snapshot = null, disposed = false, pending = false, fetching = false, timer = null;
   let retryPayload = null, generation = 0, lastJobs = "";
   const start = button("开始评测", startRun, "primary");
   const refresh = button("刷新", () => pull());
+
   root.append(
     h("header.eval-header", {}, h("h2", {}, icon("flask"), "评测"), refresh),
     notice,
     h("section.eval-card", {}, h("h3", {}, "新建评测"),
-      h("label.eval-field", {}, "评测模式", mode), liveFields, error,
-      h("div.eval-actions", {}, start)),
+      h("label.eval-field", {}, "评测模式", mode),
+      modeHint,
+      liveFields,
+      error,
+      h("div.eval-actions", {}, formHint, start)),
     h("section.eval-card", {}, h("h3", {}, "运行记录"), history));
+
   const budget = () => Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.input.valueAsNumber]));
   function selectedPrice() {
     return snapshot?.prices.find(row => row.model === model.value);
   }
   function updateForm() {
     const live = mode.value === "live";
+    modeHint.textContent = MODE_HINTS[mode.value] || "";
     liveFields.hidden = !live;
+    for (const key of ["pilot_tokens", "total_tokens"]) {
+      const f = fields[key];
+      if (f.hint) {
+        const short = formatTokenCount(f.input.valueAsNumber);
+        f.hint.textContent = short ? `≈ ${short}` : "";
+      }
+    }
     const price = selectedPrice();
     priceText.textContent = price
-      ? `每百万 Token：输入 $${price.input_per_million} / 输出 $${price.output_per_million} / 缓存 $${price.cached_input_per_million ?? price.input_per_million}`
+      ? `配置费率（每百万 Token）：输入 $${price.input_per_million} / 输出 $${price.output_per_million} / 缓存 $${price.cached_input_per_million ?? price.input_per_million}`
       : "没有可验证的 USD 定价，请先在模型设置配置价格。";
-    start.disabled = pending || !snapshot?.available || snapshot?.busy
-      || (live && (!price || !evaluationBudgetValid(budget())));
+
+    let disabledReason = "";
+    if (!snapshot) disabledReason = "正在载入评测状态…";
+    else if (!snapshot.available) disabledReason = "评测器不可用，请查看上方原因";
+    else if (snapshot.busy) disabledReason = "当前已有评测正在运行";
+    else if (live && snapshot.jobs.some(job => job.mode === "live" && job.status === "interrupted" && !job.reviewed)) disabledReason = "请先核对中断的真实评测";
+    else if (live && !price) disabledReason = "请先为所选模型配置 USD 定价";
+    else if (live) disabledReason = evaluationBudgetIssue(budget());
+
+    start.disabled = pending || Boolean(disabledReason);
     start.textContent = live ? "开始真实试点" : "开始免费评测";
+    formHint.textContent = pending ? "提交中…" : disabledReason;
+    formHint.hidden = !formHint.textContent;
+    for (const control of history.querySelectorAll("button[data-eval-action]")) {
+      control.disabled = pending || control.dataset.locked === "true";
+    }
   }
+
   mode.addEventListener("change", () => { retryPayload = null; updateForm(); });
   model.addEventListener("change", () => { retryPayload = null; updateForm(); });
   effort.addEventListener("change", () => { retryPayload = null; updateForm(); });
   for (const { input } of Object.values(fields)) input.addEventListener("input", () => { retryPayload = null; updateForm(); });
+
   function fail(exc) {
     error.hidden = false;
     error.textContent = exc.message || "评测操作失败";
   }
   async function mutation(action, payload) {
+    if (pending || disposed) return;
     generation += 1;
     pending = true; error.hidden = true; updateForm();
     try {
@@ -110,13 +188,14 @@ export function createEvaluationPanel() {
       pending = true; updateForm();
       const cap = job.phase === "full" || full ? job.budget.total_usd : job.budget.pilot_usd;
       const ok = await confirmBox(
-        `继续 ${job.model} 真实评测，当前阶段累计费用门禁 $${cap}（含已运行部分）。仍将消耗 Coding Plan / API 额度。`,
+        `继续 ${job.model} 真实评测，当前阶段累计费用门禁 $${cap}（含已运行部分）。仍将消耗 Coding Plan / API 额度，实际消耗可能超出门禁。`,
         "确认继续", { danger: false, title: "确认继续真实评测" });
       pending = false; updateForm();
       if (!ok || disposed) return;
     }
     await mutation("resume", { id: job.id, acknowledge_cost: job.mode === "live", continue_full: full });
   }
+
   function drawJobs() {
     if (!snapshot.jobs.length) {
       history.replaceChildren(h("p.eval-note", {}, "暂无评测记录。"));
@@ -128,39 +207,59 @@ export function createEvaluationPanel() {
     const oldLabel = oldFocus?.textContent;
     history.replaceChildren(...snapshot.jobs.map(job => {
       const status = evaluationStatus(job.status);
+      const tone = evaluationStatusTone(job.status);
       const target = job.mode === "live" && job.phase === "pilot" ? 12 : job.planned;
       const progress = h("progress", { max: Math.max(1, target), value: job.completed, ariaLabel: "评测结算进度" });
-      const rows = Object.entries(job.summary || {}).map(([key, row]) =>
-        h("div.eval-summary-row", {}, h("b", {}, key === "single" ? "单 Agent" : "分支 + 验证"),
-          h("span", {}, `${row.runs ?? 0} 次 · 通过率 ${typeof row.pass_rate === "number" ? (row.pass_rate * 100).toFixed(1) + "%" : "—"}`),
-          h("span", {}, `耗时 P50 ${typeof row.duration_p50_s === "number" ? row.duration_p50_s.toFixed(1) + "s" : "—"}`),
-          job.mode === "live" ? h("span", {}, `每成功任务 ${typeof row.cost_per_successful_task === "number" ? "$" + row.cost_per_successful_task.toFixed(4) : "—"} · 计价覆盖 ${typeof row.cost_coverage === "number" ? (row.cost_coverage * 100).toFixed(0) + "%" : "—"}`) : null));
-      const checks = job.checks?.length ? h("details", { "data-key": job.id + ":checks", open: opened.has(job.id + ":checks") }, h("summary", {}, "题目校验明细"),
+      const summaryEntries = Object.entries(job.summary || {});
+      const summaryBlock = summaryEntries.length ? h("div.eval-summary-grid", {},
+        ...summaryEntries.map(([key, row]) =>
+          h("div.eval-summary-row", {},
+            h("b", {}, key === "single" ? "单 Agent" : "分支 + 验证"),
+            h("span", {}, `${row.runs ?? 0} 次 · 通过率 ${typeof row.pass_rate === "number" ? (row.pass_rate * 100).toFixed(1) + "%" : "—"}`),
+            h("span", {}, `耗时 P50 ${typeof row.duration_p50_s === "number" ? row.duration_p50_s.toFixed(1) + "s" : "—"}`),
+            job.mode === "live" ? h("span", {}, `每成功任务 ${typeof row.cost_per_successful_task === "number" ? "$" + row.cost_per_successful_task.toFixed(4) : "—"} · 计价覆盖 ${typeof row.cost_coverage === "number" ? (row.cost_coverage * 100).toFixed(0) + "%" : "—"}`) : null)))
+        : null;
+      const checks = job.checks?.length ? h("details", { "data-key": job.id + ":checks", open: opened.has(job.id + ":checks") }, h("summary", {}, `题目校验明细（${job.checks.length}）`),
         ...job.checks.map(row => h("div.eval-summary-row", {}, row.task, h("span", {}, row.status === "passed" ? "通过" : row.status === "draft" ? "草稿" : row.missing?.length ? "缺少 " + row.missing.join(", ") : "失败")))) : null;
-      const attempts = job.attempts?.length ? h("details", { "data-key": job.id + ":attempts", open: opened.has(job.id + ":attempts") }, h("summary", {}, "逐次尝试"),
+      const attempts = job.attempts?.length ? h("details", { "data-key": job.id + ":attempts", open: opened.has(job.id + ":attempts") }, h("summary", {}, `逐次尝试（${job.attempts.length}）`),
         ...job.attempts.map(row => h("div.eval-summary-row", {},
           h("span", {}, `${row.task} · ${row.strategy} · #${row.attempt}`),
           h("span", {}, row.passed === true ? "通过" : row.passed === false ? "未通过" : "未知"),
           job.mode === "live" ? h("span", {}, `Token ${row.tokens ?? "—"} · 费用 ${row.cost_usd == null ? "—" : "$" + row.cost_usd.toFixed(4)}`) : null))) : null;
+      const reasonText = evaluationReason(job.reason);
       return h("article.eval-run", { "data-job-id": job.id, tabIndex: -1 },
-        h("div.eval-run-heading", {}, h("b", {}, MODES[job.mode] || job.mode), h("span", {}, status)),
-        h("p.eval-note", {}, `${new Date(job.created_at * 1000).toLocaleString()} · ${job.sha?.slice(0, 7) || (job.artifact_sha256 ? "安装产物 " + job.artifact_sha256.slice(0, 12) : "—")}${job.model ? " · " + job.model : ""}`),
-        progress, h("p", {}, `已结算 ${job.completed} / ${target || "待发现"}`),
+        h("div.eval-run-heading", {},
+          h("b", {}, MODES[job.mode] || job.mode),
+          h("span.eval-status-badge", { "data-tone": tone },
+            h("span.eval-status-dot", { ariaHidden: "true" }),
+            status)),
+        h("p.eval-meta", {}, `${new Date(job.created_at * 1000).toLocaleString()} · ${job.sha?.slice(0, 7) || (job.artifact_sha256 ? "安装产物 " + job.artifact_sha256.slice(0, 12) : "—")}${job.model ? " · " + job.model : ""}`),
+        h("div.eval-progress-row", {},
+          h("span", {}, `已结算 ${job.completed} / ${target || "待发现"}`),
+          job.current ? h("span.eval-note", {}, `${activeEvaluation(job.status) ? "正在执行" : "待核对"}：${job.current.task} / ${job.current.strategy}`) : null),
+        progress,
         job.preflight_planned && job.preflight_completed < job.preflight_planned ? h("p.eval-note", {}, `前置校验：${job.preflight_completed} / ${job.preflight_planned}`) : null,
-        job.current ? h("p.eval-note", {}, `正在执行：${job.current.task} / ${job.current.strategy}`) : null,
+        summaryBlock,
         h("p.eval-note", {}, evaluationUsage(job)),
         job.budget ? h("p.eval-note", {}, `本阶段累计门禁：$${job.phase === "pilot" ? job.budget.pilot_usd : job.budget.total_usd} / ${(job.phase === "pilot" ? job.budget.pilot_tokens : job.budget.total_tokens).toLocaleString()} Token · 单次 $${job.budget.attempt_usd}`) : null,
         job.mode === "fake" ? h("p.eval-note", {}, "以下通过率为合成数据，仅验证评测器，不代表模型能力。") : null,
-        h("p.eval-note", {}, evaluationReason(job.reason)),
-        ...rows, checks, attempts,
+        reasonText ? h("p.eval-note", {}, reasonText) : null,
+        checks, attempts,
         h("div.eval-actions", {},
-          activeEvaluation(job.status) ? button(job.status === "pausing" ? "等待结算…" : "暂停评测", () => mutation("pause", { id: job.id })) : null,
+          activeEvaluation(job.status) ? button(
+            job.status === "pausing" ? "等待结算…" : "暂停评测",
+            () => mutation("pause", { id: job.id }),
+            "",
+            { disabled: job.status === "pausing" || pending, "data-eval-action": "pause", "data-locked": String(job.status === "pausing") },
+          ) : null,
           job.status === "interrupted" && !job.reviewed && !snapshot.busy ? button("核对中断", async () => {
-            if (await confirmBox("请先在供应商账户确认实际扣费，并确认旧进程已经退出。核对后仅允许新建评测，不会重跑未知尝试。", "已人工核对", { danger: false })) {
-              await mutation("review", { id: job.id, acknowledge_review: true });
-            }
-          }) : null,
-          job.resumable && !snapshot.busy ? button(job.mode === "live" && job.phase === "pilot" && job.completed >= 12 ? "确认继续剩余 48 次" : "继续评测", () => resume(job)) : null));
+            if (pending || disposed) return;
+            pending = true; updateForm();
+            const ok = await confirmBox("请先在供应商账户确认实际扣费，并确认旧进程已经退出。核对后仅允许新建评测，不会重跑未知尝试。", "已人工核对", { danger: false });
+            pending = false; updateForm();
+            if (ok && !disposed) await mutation("review", { id: job.id, acknowledge_review: true });
+          }, "", { disabled: pending, "data-eval-action": "review" }) : null,
+          job.resumable && !snapshot.busy ? button(job.mode === "live" && job.phase === "pilot" && job.completed >= 12 ? "确认继续剩余 48 次" : "继续评测", () => resume(job), "primary", { disabled: pending, "data-eval-action": "resume" }) : null));
     }));
     if (oldRow) {
       const row = [...history.querySelectorAll(".eval-run")].find(el => el.dataset.jobId === oldRow);
@@ -168,6 +267,7 @@ export function createEvaluationPanel() {
       (target || row)?.focus({ preventScroll: true });
     }
   }
+
   async function pull() {
     if (disposed || fetching) return;
     fetching = true;
