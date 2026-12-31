@@ -123,17 +123,32 @@ def test_packaged_mode_no_unverified_evaluator(tmp_path, monkeypatch):
 
 def test_close_pauses_owned_session_and_source_sync_is_exclusive(tmp_path, monkeypatch):
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
-    control = EvaluationControl()
+    control = EvaluationControl(detach_workers=False)
     job_id = uuid.uuid4().hex
     control.start({"mode": "preflight", "id": job_id})
     try:
         with pytest.raises(EvaluationError, match="正在运行"):
             control.source_sync(lambda: pytest.fail("不得在评测运行时同步源码"))
     finally:
-        control.close()
+        control.close(pause_active=True)
     job = _wait(control, job_id)
     assert job["status"] not in evaluation.ACTIVE
     assert control.source_sync(lambda: "ok") == "ok"
+
+
+def test_close_keeps_detached_worker_running_across_web_restart(tmp_path, monkeypatch):
+    """默认 detached 模式下，Web close() 不会暂停或中断运行中的评测 worker。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    control = EvaluationControl(detach_workers=True)
+    job_id = uuid.uuid4().hex
+    control.start({"mode": "preflight", "id": job_id})
+    control.close()
+    assert not (control.root / job_id / "pause").exists()
+    # 新建控制实例模拟 Web 重启后接续观测同一任务直至完成。
+    restarted = EvaluationControl(detach_workers=True)
+    job = _wait(restarted, job_id)
+    assert job["status"] == "complete"
+    assert job["reason"] == "preflight_finished"
 
 
 @pytest.mark.parametrize(

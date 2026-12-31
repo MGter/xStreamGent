@@ -36,7 +36,6 @@ from starlette.middleware import Middleware
 from starlette.requests import HTTPConnection, Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
-from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from xsgent.agent.sandbox_linux import select_sandbox_provider
@@ -54,6 +53,7 @@ from xsgent.web.preview import (
     OfficePdfCache,
 )
 from xsgent.web.routes.auth import WebAuth
+from xsgent.web.static_assets import DynamicStaticFiles
 
 _log = get_logger(__name__)
 
@@ -334,6 +334,15 @@ def create_app(
                 if isinstance(error, BaseException):
                     raise error
 
+    static_assets = DynamicStaticFiles(STATIC_DIR)
+
+    async def web_assets_version(request: Request) -> JSONResponse:
+        client_host = request.client.host if request.client else ""
+        if not (_is_loopback(client_host) or auth.allowed(request)):
+            return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+        _, source, rev = await asyncio.to_thread(static_assets.current_info)
+        return JSONResponse({"ok": True, "revision": rev, "source": source})
+
     return Starlette(
         routes=[
             *auth_routes,
@@ -349,8 +358,9 @@ def create_app(
             ),
             Route("/api/sessions/{session_id}/unfreeze", session_unfreeze_route, methods=["POST"]),
             Route("/api/update/health", update_health, methods=["GET"]),
+            Route("/api/web/assets/version", web_assets_version, methods=["GET"]),
             *ws_routes,
-            Mount("/static", StaticFiles(directory=STATIC_DIR)),
+            Mount("/static", static_assets),
         ],
         middleware=[
             Middleware(_IPAccessControl, policy=policy),

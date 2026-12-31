@@ -143,11 +143,12 @@ def _positive(payload: dict[str, Any], key: str, *, integer: bool = False) -> in
 
 
 class EvaluationControl:
-    """一个本机评测会话写者；由 Web 生命周期持有执行进程。"""
+    """一个本机评测会话写者；默认脱离 Web 生命管道运行以支持前台无感重启。"""
 
-    def __init__(self, home: Path | None = None) -> None:
+    def __init__(self, home: Path | None = None, *, detach_workers: bool = True) -> None:
         self.home = (home or xsgent_home()).resolve()
         self.root = self.home / "evaluations"
+        self.detach_workers = bool(detach_workers)
         self._children: dict[str, subprocess.Popen] = {}
         self._children_lock = threading.Lock()
         self._closing = False
@@ -323,7 +324,8 @@ class EvaluationControl:
         if self._closing:
             raise EvaluationError("评测服务正在停止")
         assets, repo = _evaluation_assets()
-        job.update(status="queued", reason=None, queued_at=time.time())
+        detached = self.detach_workers
+        job.update(status="queued", reason=None, queued_at=time.time(), detached=detached)
         (path / "pause").unlink(missing_ok=True)
         _write(path / "job.json", job)
         # 真实调用使用本机模型设置；零费用模式严格剥离继承的凭据及配置。
@@ -336,18 +338,21 @@ class EvaluationControl:
         env["PYTHONNOUSERSITE"] = "1"
         flags: dict[str, Any] = (
             {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
-            if sys.platform == "win32" else {}
+            if sys.platform == "win32" else ({"start_new_session": True} if detached else {})
         )
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-m", "xsgent.app.evaluation", job["id"]],
-                cwd=repo if repo is not None else assets, env=env, stdin=subprocess.PIPE,
+                cwd=repo if repo is not None else assets, env=env,
+                stdin=subprocess.DEVNULL if detached else subprocess.PIPE,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags,
             )
         except OSError as exc:
             job.update(status="failed", reason="worker_start_failed")
             _write(path / "job.json", job)
             raise EvaluationError("评测进程启动失败") from exc
+        job["pid"] = proc.pid
+        _write(path / "job.json", job)
         with self._children_lock:
             self._children[job["id"]] = proc
 
@@ -360,10 +365,11 @@ class EvaluationControl:
 
         threading.Thread(target=reap, daemon=True, name="xsgent-eval-reaper").start()
 
-    def close(self) -> None:
-        """Web 停机先请求结算暂停；父进程管道关闭后 worker 取消当前调用。"""
+    def close(self, *, pause_active: bool | None = None) -> None:
+        """停机时默认保留 detached worker 运行；显式 ``pause_active=True`` 时暂停结算。"""
         self._closing = True
-        if not self.root.is_dir():
+        should_pause = (not self.detach_workers) if pause_active is None else bool(pause_active)
+        if not should_pause or not self.root.is_dir():
             return
         with hold_io_lock(self.root / ".admission.lock", exclusive=True, blocking=True):
             with self._children_lock:
@@ -762,17 +768,18 @@ def _worker(job_id: str) -> None:
             _write(path / "job.json", job)
         worker_done = threading.Event()
 
-        def watch_parent() -> None:
-            # stdin 是 Web 持有的生命管道；浏览器断线不关闭它。
-            # Web 退出、崩溃或关闭管道时，禁止派发新尝试并中断当前等待。
-            if os.read(sys.stdin.fileno(), 1) == b"" and not worker_done.is_set():
-                (path / "pause").touch(mode=0o600, exist_ok=True)
-                if sys.platform == "win32":
-                    signal.raise_signal(signal.SIGINT)
-                else:
-                    os.kill(os.getpid(), signal.SIGINT)
+        if not job.get("detached"):
+            def watch_parent() -> None:
+                # 非脱离模式：stdin 是 Web 持有的生命管道；浏览器断线不关闭它。
+                # Web 退出、崩溃或关闭管道时，禁止派发新尝试并中断当前等待。
+                if os.read(sys.stdin.fileno(), 1) == b"" and not worker_done.is_set():
+                    (path / "pause").touch(mode=0o600, exist_ok=True)
+                    if sys.platform == "win32":
+                        signal.raise_signal(signal.SIGINT)
+                    else:
+                        os.kill(os.getpid(), signal.SIGINT)
 
-        threading.Thread(target=watch_parent, daemon=True, name="xsgent-eval-parent").start()
+            threading.Thread(target=watch_parent, daemon=True, name="xsgent-eval-parent").start()
         try:
             if job["mode"] == "live":
                 _execute(path, job)
