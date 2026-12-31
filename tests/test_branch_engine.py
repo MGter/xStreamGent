@@ -1766,6 +1766,7 @@ async def test_branch_usage_and_completed_telemetry_include_role_and_is_verifier
                 description="普通分支",
                 prompt="p",
                 role="explorer",
+                model="group/swam",
                 wait=True,
             )
         )
@@ -1799,9 +1800,11 @@ async def test_branch_usage_and_completed_telemetry_include_role_and_is_verifier
     plain_done = payloads("branch/completed", "plain")
     assert plain_done and plain_done[-1]["role"] == "explorer"
     assert plain_done[-1]["is_verifier"] is False
+    assert plain_done[-1]["model"] == "group/swam"
     target_done = payloads("branch/completed", "t")
     assert target_done and target_done[-1]["role"] is None
     assert target_done[-1]["is_verifier"] is False
+    assert "model" in target_done[-1]
 
     graph_events = load_graph_events(tmp_path / "branches" / "graph.jsonl")
 
@@ -1815,9 +1818,12 @@ async def test_branch_usage_and_completed_telemetry_include_role_and_is_verifier
     v_done = graph_completed(verifier_id)
     assert v_done and v_done[-1]["role"] == "verifier"
     assert v_done[-1]["is_verifier"] is True
+    assert "model" in v_done[-1]
     p_done = graph_completed("plain")
     assert p_done and p_done[-1]["role"] == "explorer"
     assert p_done[-1]["is_verifier"] is False
+    assert p_done[-1]["model"] == "group/swam"
     t_done = graph_completed("t")
     assert t_done and t_done[-1]["role"] is None
     assert t_done[-1]["is_verifier"] is False
+    assert "model" in t_done[-1]
