@@ -311,6 +311,73 @@ _SAFE_REASONS = {
     "missing_worker", "missing_review", "workers_without_verified_review",
     "missing_parent_retrieval", "final_revision_unverified", "legacy_swarm_unverified",
 }
+DIAGNOSTIC_REASON_CODES: frozenset[str] = frozenset(
+    {
+        "bootstrap_conflict",
+        "test_not_run",
+        "test_query_only",
+        "no_test_executed",
+        "revision_changed",
+        "receipt_unavailable",
+    }
+)
+
+
+def classify_attempt_diagnostics(
+    rec: Mapping[str, Any], *, strategy: str | None = None
+) -> list[str]:
+    """将评测样本映射为受控诊断词表（仅保留枚举代码，绝不透出原始路径/命令/日志）。"""
+    codes: set[str] = set()
+    existing = rec.get("diagnostic_reasons")
+    if isinstance(existing, Sequence) and not isinstance(existing, str | bytes):
+        for item in existing:
+            if isinstance(item, str) and item in DIAGNOSTIC_REASON_CODES:
+                codes.add(item)
+
+    check_output = str(rec.get("check_output") or "")
+    lower_out = check_output.lower()
+    if ("agents.md" in lower_out or "xsgent.md" in lower_out) and (
+        "白名单" in check_output or "unexpected" in lower_out or "not allowed" in lower_out
+    ):
+        codes.add("bootstrap_conflict")
+
+    obs = rec.get("strategy_observed")
+    strat = strategy or (str(rec.get("strategy")) if rec.get("strategy") else None)
+    if isinstance(obs, Mapping):
+        telemetry_known = obs.get("telemetry_status") == "known"
+        raw_unverified = obs.get("unverified_reasons")
+        unverified = (
+            {str(r) for r in raw_unverified if isinstance(r, str)}
+            if isinstance(raw_unverified, Sequence) and not isinstance(raw_unverified, str | bytes)
+            else set()
+        )
+        receipts = _nonneg_int(obs.get("verified_check_receipts")) or 0
+        verifiers_spawned = _nonneg_int(obs.get("verifiers_spawned")) or 0
+        needs_verifier = strat == "swarm_verified" or verifiers_spawned > 0
+
+        if not telemetry_known:
+            codes.add("receipt_unavailable")
+        elif needs_verifier and receipts == 0:
+            if (
+                obs.get("revision_changed") is True
+                or "stale_workspace_revision" in unverified
+            ):
+                codes.add("revision_changed")
+            if obs.get("test_query_only") is True:
+                codes.add("test_query_only")
+            if obs.get("no_test_executed") is True:
+                codes.add("no_test_executed")
+            if not (codes & {"revision_changed", "test_query_only", "no_test_executed"}):
+                if (
+                    obs.get("verifier_reran_checks") is False
+                ):
+                    codes.add("test_not_run")
+                else:
+                    codes.add("receipt_unavailable")
+    elif strat == "swarm_verified":
+        codes.add("receipt_unavailable")
+
+    return sorted(codes)
 
 
 def _sanitize_observer(obs: Any) -> dict[str, Any]:
@@ -517,6 +584,24 @@ def build_sanitized_evidence_pack(
                 if _nonneg_int(tokens_raw.get(k)) is not None
             }
 
+            sanitized_observer = _sanitize_observer(rec.get("strategy_observed"))
+            task_passed = (
+                rec.get("task_passed")
+                if isinstance(rec.get("task_passed"), bool)
+                else (
+                    rec.get("verification_ok")
+                    if isinstance(rec.get("verification_ok"), bool)
+                    else None
+                )
+            )
+            execution_ok = (
+                rec.get("execution_ok") if isinstance(rec.get("execution_ok"), bool) else None
+            )
+            evidence_available = (
+                rec.get("evidence_available")
+                if isinstance(rec.get("evidence_available"), bool)
+                else (sanitized_observer.get("telemetry_status") == "known")
+            )
             sanitized_attempts.append(
                 {
                     "attempt_id": f"att-{len(sanitized_attempts) + 1}",
@@ -524,12 +609,18 @@ def build_sanitized_evidence_pack(
                     "strategy": str(strat_name),
                     "attempt": attempt_no,
                     "verdict_category": _classify_verdict(rec),
+                    "task_passed": task_passed,
+                    "execution_ok": execution_ok,
                     "strategy_adhered": (
                         rec.get("strategy_adhered")
                         if isinstance(rec.get("strategy_adhered"), bool)
                         else None
                     ),
-                    "observer": _sanitize_observer(rec.get("strategy_observed")),
+                    "evidence_available": evidence_available,
+                    "diagnostic_reasons": classify_attempt_diagnostics(
+                        rec, strategy=str(strat_name)
+                    ),
+                    "observer": sanitized_observer,
                     "metrics": {
                         "duration_s": _finite_nonneg(rec.get("duration_s")),
                         "cost_usd": (

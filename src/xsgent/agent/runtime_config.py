@@ -31,6 +31,7 @@ from xsgent.config import (
     DEFAULT_BRANCH_DEFAULT_CONTEXT,
     DEFAULT_BRANCH_PRUNE_POLICY,
     DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS,
+    DEFAULT_BRANCH_REQUIRE_VERIFIER_CHECKS,
     DEFAULT_BRANCH_ROUTER_ENABLED,
     DEFAULT_BRANCH_VERIFIER_MAX_TURNS,
     DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS,
@@ -122,6 +123,7 @@ class BranchOptions:
     branch_verifier_max_turns: int = DEFAULT_BRANCH_VERIFIER_MAX_TURNS
     branch_verifier_token_limit: int | None = DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT
     branch_require_review_items: bool = DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS
+    branch_require_verifier_checks: bool = DEFAULT_BRANCH_REQUIRE_VERIFIER_CHECKS
 
 
 @dataclass(frozen=True)
@@ -240,6 +242,7 @@ class BranchReviewPolicy:
     mode_default_context: ContextMode | None = None
     prune_policy: PrunePolicy = DEFAULT_BRANCH_PRUNE_POLICY
     require_review_items: bool = DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS
+    require_verifier_checks: bool = DEFAULT_BRANCH_REQUIRE_VERIFIER_CHECKS
 
 
 @dataclass(frozen=True)

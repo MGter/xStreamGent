@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -43,14 +44,133 @@ def verification_revision(root: Path) -> str | None:
     return None
 
 
+_SHELL_COMPOUND_OR_REDIRECT_MARKS = (
+    ";",
+    "&&",
+    "||",
+    "|",
+    "\n",
+    "\r",
+    "&",
+    ">",
+    "<",
+    "`",
+    "$(",
+    "…",
+)
+_NON_EXECUTING_TEST_FLAGS = frozenset(
+    {
+        "--version",
+        "-V",
+        "--help",
+        "-h",
+        "--collect-only",
+        "--co",
+        "--list-tests",
+        "-N",
+        "--show-only",
+        "--print-labels",
+        "--quiet",
+        "-Q",
+        "--dashboard",
+        "-D",
+        "-T",
+        "-M",
+        "-S",
+        "-SP",
+        "--script",
+        "--build-and-test",
+        "--help-full",
+        "--help-command",
+        "--help-manual",
+        "--help-variable",
+    }
+)
+_NON_TEST_COMMANDS = frozenset({"cmake", "echo", "true", "false", "printf", ":"})
+_CTEST_ZERO_TESTS_RE = re.compile(
+    r"(?:no\s+tests\s+were\s+found"
+    r"|total\s+tests:\s*0\b"
+    r"|0\s+tests?\s+passed,\s*0\s+tests?\s+failed"
+    r"|\b0/0\s+test)",
+    re.IGNORECASE,
+)
+
+
+def _split_single_command_tokens(command: str) -> list[str]:
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return []
+    # 跳过前导环境变量赋值（如 CTEST_OUTPUT_ON_FAILURE=1）与 env 包装器
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "env":
+            idx += 1
+            continue
+        if "=" in tok and not tok.startswith("-"):
+            name, _, _ = tok.partition("=")
+            if name.isidentifier():
+                idx += 1
+                continue
+        break
+    return tokens[idx:]
+
+
+def _test_executable(tokens: list[str]) -> str:
+    """Resolve the command family without treating wrappers as proof of execution."""
+    if not tokens:
+        return ""
+    exe = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return exe.removesuffix(".exe")
+
+
 def is_independent_test_command(command: str) -> bool:
-    """仅接受单条实际测试命令，排除帮助/版本/收集/复合 shell 的假证明。"""
+    """仅接受单条实际测试命令，排除帮助/版本/收集/仅构建/复合 shell 的假证明。"""
     from xsgent.status import classify_verify_level
 
-    if any(mark in command for mark in (";", "&&", "||", "|", "\n", "…", "--version",
-                                        "--help", "--collect-only", "--co", "--list-tests")):
+    stripped = command.strip()
+    if not stripped:
         return False
-    return classify_verify_level(command) in {"L3", "L4"}
+    if any(mark in stripped for mark in _SHELL_COMPOUND_OR_REDIRECT_MARKS):
+        return False
+    tokens = _split_single_command_tokens(stripped)
+    if not tokens:
+        return False
+    exe = _test_executable(tokens)
+    if exe in _NON_TEST_COMMANDS:
+        return False
+    for tok in tokens[1:]:
+        if tok.split("=", 1)[0] in _NON_EXECUTING_TEST_FLAGS:
+            return False
+        if tok.startswith(
+            ("--help-", "--show-only=", "--test-action", "--test-model", "--test-track")
+        ):
+            return False
+    return classify_verify_level(stripped) in {"L3", "L4"}
+
+
+def ctest_output_ran_tests(command: str, output: str) -> bool:
+    """对 ctest 命令校验确实执行了测试，拒绝 'No tests were found' / 0 tests 假通过。"""
+    tokens = _split_single_command_tokens(command.strip())
+    if not tokens:
+        return False
+    exe = _test_executable(tokens)
+    if exe != "ctest":
+        return True
+    # A missing summary is unknown, not a successful nonempty test run.
+    if not output or _CTEST_ZERO_TESTS_RE.search(output):
+        return False
+    match = re.search(
+        r"\b\d+% tests passed,\s*\d+ tests failed out of ([1-9]\d*)\b",
+        output, re.IGNORECASE,
+    )
+    # CTest may exit 0 when all tests are skipped or disabled. Require at
+    # least one actual Passed/Failed case alongside the nonzero summary.
+    return match is not None and re.search(
+        r"(?m)^\s*\d+/\d+ Test\s+#\d+:.*(?:\bPassed\b|\*\*\*Failed\b)",
+        output,
+    ) is not None
 
 
 def _read_text(path: Path) -> str | None:

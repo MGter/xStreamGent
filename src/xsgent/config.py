@@ -82,6 +82,7 @@ DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS = 180
 DEFAULT_BRANCH_VERIFIER_MAX_TURNS = 15
 DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT = 400_000
 DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS = True
+DEFAULT_BRANCH_REQUIRE_VERIFIER_CHECKS = False
 # 设计 0030：执行策略开关（off / observe / enforce）
 # 审计修复 #1：默认启用分级稳健策略（仍支持配置/环境变量覆盖为 off/observe/enforce）
 POLICY_MODES = ("off", "observe", "enforce")
@@ -195,6 +196,7 @@ BRANCH_VERIFIER_TIMEOUT_SECONDS_ENV = ("XSGENT_BRANCH_VERIFIER_TIMEOUT_SECONDS",
 BRANCH_VERIFIER_MAX_TURNS_ENV = ("XSGENT_BRANCH_VERIFIER_MAX_TURNS",)
 BRANCH_VERIFIER_TOKEN_LIMIT_ENV = ("XSGENT_BRANCH_VERIFIER_TOKEN_LIMIT",)
 BRANCH_REQUIRE_REVIEW_ITEMS_ENV = ("XSGENT_BRANCH_REQUIRE_REVIEW_ITEMS",)
+BRANCH_REQUIRE_VERIFIER_CHECKS_ENV = ("XSGENT_BRANCH_REQUIRE_VERIFIER_CHECKS",)
 BRANCH_BUDGET_MODE_ENV = ("XSGENT_BRANCH_BUDGET_MODE",)
 FILE_HINT_MODE_ENV = ("XSGENT_FILE_HINT_MODE",)
 READ_BUDGET_MODE_ENV = ("XSGENT_READ_BUDGET_MODE",)
@@ -692,6 +694,7 @@ class Settings(BaseModel):
     branch_verifier_token_limit: int | None = DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT
     # 定义验收条目的分支是否强制逐条举证
     branch_require_review_items: bool = DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS
+    branch_require_verifier_checks: bool = DEFAULT_BRANCH_REQUIRE_VERIFIER_CHECKS
     # 设计 0030：执行策略开关（off/observe/enforce，默认分级稳健策略）
     branch_budget_mode: str = DEFAULT_BRANCH_BUDGET_MODE
     file_hint_mode: str = DEFAULT_FILE_HINT_MODE
@@ -2999,6 +3002,7 @@ class _BranchSettingsFragment:
     branch_verifier_max_turns: int
     branch_verifier_token_limit: int | None
     branch_require_review_items: bool
+    branch_require_verifier_checks: bool
 
 
 def _parse_branch_settings(
@@ -3197,6 +3201,15 @@ def _parse_branch_settings(
         "yes",
         "on",
     )
+    require_verifier_checks_raw = env.get(
+        BRANCH_REQUIRE_VERIFIER_CHECKS_ENV[0],
+        file_cfg.get("branch_require_verifier_checks", DEFAULT_BRANCH_REQUIRE_VERIFIER_CHECKS),
+    )
+    branch_require_verifier_checks = (
+        require_verifier_checks_raw
+        if isinstance(require_verifier_checks_raw, bool)
+        else str(require_verifier_checks_raw).strip().lower() in ("1", "true", "yes", "on")
+    )
     return _BranchSettingsFragment(
         max_active_branches=max_active_branches,
         max_branch_depth=max_branch_depth,
@@ -3217,6 +3230,7 @@ def _parse_branch_settings(
         branch_verifier_max_turns=branch_verifier_max_turns,
         branch_verifier_token_limit=branch_verifier_token_limit,
         branch_require_review_items=branch_require_review_items,
+        branch_require_verifier_checks=branch_require_verifier_checks,
     )
 
 
@@ -3401,6 +3415,7 @@ def load_settings(
     branch_verifier_max_turns = _branch_cfg.branch_verifier_max_turns
     branch_verifier_token_limit = _branch_cfg.branch_verifier_token_limit
     branch_require_review_items = _branch_cfg.branch_require_review_items
+    branch_require_verifier_checks = _branch_cfg.branch_require_verifier_checks
 
     def _policy_mode(name: str, env_key: str) -> str:
         fallback = POLICY_DEFAULT_MODES.get(name, DEFAULT_POLICY_MODE)
@@ -3600,6 +3615,7 @@ def load_settings(
         branch_verifier_max_turns=branch_verifier_max_turns,
         branch_verifier_token_limit=branch_verifier_token_limit,
         branch_require_review_items=branch_require_review_items,
+        branch_require_verifier_checks=branch_require_verifier_checks,
         branch_budget_mode=branch_budget_mode,
         file_hint_mode=file_hint_mode,
         read_budget_mode=read_budget_mode,

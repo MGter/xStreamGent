@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 import platform
 import subprocess
 from collections.abc import Mapping
@@ -195,12 +196,27 @@ def has_project_instructions(cwd: Path) -> bool:
     )
 
 
-def agents_md_bootstrap_note(cwd: Path) -> str | None:
+DISABLE_AGENTS_MD_BOOTSTRAP_ENV = "XSGENT_DISABLE_AGENTS_MD_BOOTSTRAP"
+_STRICT_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def is_agents_md_bootstrap_disabled(env: Mapping[str, str] | None = None) -> bool:
+    """严格解析评测工作区是否禁用 AGENTS.md 自动引导；仅精确真值生效，默认 False。"""
+    source = os.environ if env is None else env
+    raw = source.get(DISABLE_AGENTS_MD_BOOTSTRAP_ENV)
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in _STRICT_TRUE_VALUES
+
+
+def agents_md_bootstrap_note(cwd: Path, *, allow_bootstrap: bool = True) -> str | None:
     """git 仓库还没有 AGENTS.md 时，要求代理在动手执行任务之前先在仓库根写一份。
 
     不在 git 仓库里（例如在多个项目的上级目录启动）时返回 None：没有可靠的“项目根”，
-    写到工作区只会在错误的位置生成文件。已有指令文件时也返回 None。
+    写到工作区只会在错误的位置生成文件。已有指令文件或受控评测显式禁用时也返回 None。
     """
+    if not allow_bootstrap or is_agents_md_bootstrap_disabled():
+        return None
     repo = find_repo_root(cwd.resolve())
     if repo is None or has_project_instructions(cwd):
         return None

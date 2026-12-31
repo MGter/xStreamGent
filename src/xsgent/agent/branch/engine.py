@@ -450,6 +450,8 @@ class BranchHandle:
     last_review_approved: bool | None = None
     last_review_reason_class: ReviewReasonClass | None = None
     last_review_reran_checks: bool | None = None
+    # Transient: incomplete verifier transactions must re-submit after restore.
+    last_review_revision: str | None = None
     last_review_items: tuple[ReviewItemVerdict, ...] = ()
     last_review_diff_lines: int | None = None
     last_review_feedback: str = ""
@@ -606,6 +608,7 @@ class BranchEngine:
         )
         self.prune_policy: PrunePolicy = review_policy.prune_policy
         self.require_review_items = review_policy.require_review_items
+        self.require_verifier_checks = bool(review_policy.require_verifier_checks)
         self._root = bindings.root
         self.budget_exceeded = False
         self._external_tokens = 0
@@ -2456,13 +2459,27 @@ class BranchEngine:
         prompt_parts.append(f"目标分支产出摘要：\n{result.answer.strip() or '（无文本）'}")
         if wt_facts:
             prompt_parts.append(f"worktree 核查事实：\n{wt_facts}")
-        prompt_parts.append(
-            "请以「向上守意图、向下守熵增」的方式验收：逐条核对验收标准与非目标，并审视 diff 与"
-            "worktree 事实中是否存在越界、平行实现、防御性堆砌或架构违规。"
-            "不要重复执行目标分支摘要中已报告过的全量测试/检查（pytest/ruff/pyright），"
-            "只核对验收标准、diff 与确定性事实；也不要编写新测试脚本或修改源码，"
-            "仅当 diff 无法判定某个具体疑点时，才做定向只读复现。"
-        )
+        if self.require_verifier_checks:
+            prompt_parts.append(
+                "请以「向上守意图、向下守熵增」的方式验收：逐条核对验收标准与非目标，并审视 diff 与"
+                "worktree 事实中是否存在越界、平行实现、防御性堆砌或架构违规。"
+                "当前启用了严格独立验证策略（require_verifier_checks=true）："
+                "在提交 approve=true 之前，你必须先在未修改工作区的前提下独立执行"
+                "至少一条真实目标测试命令（例如 `ctest --test-dir <build_dir> "
+                "--output-on-failure --no-tests=error` "
+                "或 `pytest ...`；禁止用 `--help`/`-N`/`--show-only`/`--collect-only`/"
+                "`cmake --build` 或复合 shell 替代），"
+                "取得通过回执后再提交 `branch_review(..., approve=true, reran_checks=true)`。"
+                "严禁编写新测试脚本或修改源码。"
+            )
+        else:
+            prompt_parts.append(
+                "请以「向上守意图、向下守熵增」的方式验收：逐条核对验收标准与非目标，并审视 diff 与"
+                "worktree 事实中是否存在越界、平行实现、防御性堆砌或架构违规。"
+                "不要重复执行目标分支摘要中已报告过的全量测试/检查（pytest/ruff/pyright），"
+                "只核对验收标准、diff 与确定性事实；也不要编写新测试脚本或修改源码，"
+                "仅当 diff 无法判定某个具体疑点时，才做定向只读复现。"
+            )
         prompt_parts.append(
             f'完成后必须调用 `branch_review(branch_id="{handle.snapshot.branch_id}", '
             'approve=true/false, feedback="...", reason_class=..., reran_checks=...)`。'
@@ -2574,21 +2591,6 @@ class BranchEngine:
             if isinstance(raw_diff_lines, int) and not isinstance(raw_diff_lines, bool)
             else None
         )
-        reviewer_handle = self._by_branch_id.get(reviewer)
-        if reviewer_handle is not None:
-            reviewer_handle.review_submitted = True
-            reviewer_handle.last_review_approved = bool(approve)
-            reviewer_handle.last_review_reason_class = reason_class
-            reviewer_handle.last_review_reran_checks = reran_checks
-            reviewer_handle.last_review_items = item_verdicts
-            reviewer_handle.last_review_diff_lines = diff_lines_total
-            reviewer_handle.last_review_feedback = feedback.strip()
-            reviewer_handle.add_event(
-                "review_submitted",
-                f"{'通过' if approve else '退回'} @{target.snapshot.branch_id}: {feedback[:160]}",
-            )
-            reviewer_handle.persist()
-        self._review_seq += 1
         # 当前生产 verifier 在共享工作区运行；独立 worktree 的检验证据
         # 尚不能证明实际目标 checkout，保守不签发跨工作区回执。
         workspace_revision = review_workspace_revision if target.worktree_id is None else None
@@ -2605,7 +2607,55 @@ class BranchEngine:
             and r.get("workspace_revision") == workspace_revision
             and r.get("status") in {"passed", "failed"}
             and isinstance(r.get("receipt_id"), str)
+            and bool(r["receipt_id"].strip())
         ]
+        if self.require_verifier_checks and approve:
+            if reran_checks is not True:
+                raise BranchControlError(
+                    SIGNAL_INVALID,
+                    "严格验证策略下 approve=true 必须先独立复跑目标测试并将 reran_checks=true",
+                )
+            if target.worktree_id is not None:
+                raise BranchControlError(
+                    SIGNAL_INVALID,
+                    "严格验证策略下不允许对独立 worktree 签发跨工作区通过回执",
+                )
+            if not workspace_revision:
+                raise BranchControlError(
+                    SIGNAL_INVALID,
+                    "严格验证策略下缺少可信的当前工作区版本（workspace_revision），无法签发通过",
+                )
+            failed_receipts = [r for r in normalized_receipts if r["status"] == "failed"]
+            if len(normalized_receipts) != len(check_receipts or ()):
+                raise BranchControlError(SIGNAL_INVALID, "严格验证策略下存在无效或过期回执")
+            if failed_receipts:
+                raise BranchControlError(
+                    SIGNAL_INVALID,
+                    "严格验证策略下当前工作区版本存在未解决的失败测试回执，禁止 approve=true",
+                )
+            passed_receipts = [r for r in normalized_receipts if r["status"] == "passed"]
+            if not passed_receipts:
+                raise BranchControlError(
+                    SIGNAL_INVALID,
+                    "严格验证策略下 approve=true 需要至少 1 条当前工作区版本的"
+                    "有效通过测试回执（runtime_verification_report）",
+                )
+        reviewer_handle = self._by_branch_id.get(reviewer)
+        if reviewer_handle is not None:
+            reviewer_handle.review_submitted = True
+            reviewer_handle.last_review_approved = bool(approve)
+            reviewer_handle.last_review_reason_class = reason_class
+            reviewer_handle.last_review_reran_checks = reran_checks
+            reviewer_handle.last_review_revision = workspace_revision
+            reviewer_handle.last_review_items = item_verdicts
+            reviewer_handle.last_review_diff_lines = diff_lines_total
+            reviewer_handle.last_review_feedback = feedback.strip()
+            reviewer_handle.add_event(
+                "review_submitted",
+                f"{'通过' if approve else '退回'} @{target.snapshot.branch_id}: {feedback[:160]}",
+            )
+            reviewer_handle.persist()
+        self._review_seq += 1
         payload = {
             "branch_id": target.snapshot.branch_id,
             "reviewer": reviewer,
@@ -2783,6 +2833,32 @@ class BranchEngine:
             verifier.last_review_items = ()
             verifier.last_review_diff_lines = None
             verifier.last_review_feedback = reject_feedback
+
+        if self.require_verifier_checks and verifier.last_review_approved:
+            from xsgent.agent.branch.review_facts import verification_revision
+
+            # The model may keep operating after submitting a verdict. Recheck the
+            # exact revision at settlement, not just at the tool-call boundary.
+            current_revision = (
+                await asyncio.to_thread(verification_revision, self._root)
+                if self._root is not None else None
+            )
+            if not current_revision or current_revision != verifier.last_review_revision:
+                review_invalid = True
+                verifier.last_review_approved = False
+                verifier.last_review_reason_class = None
+                verifier.last_review_feedback = (
+                    "严格验收结算时工作区版本已变更或不可观测，必须重新验证。"
+                )
+                invalid_payload = {
+                    "branch_id": target_id, "reviewer": verifier.snapshot.branch_id,
+                    "approve": False, "invalid": True,
+                    "reason_class": None, "reran_checks": verifier.last_review_reran_checks,
+                    "feedback": verifier.last_review_feedback, "items": [],
+                }
+                self.graph.append("branch/review_invalid", **invalid_payload)
+                self.graph.append("branch/reviewed", **invalid_payload)
+                self._emit_telemetry("branch/review_invalid", invalid_payload)
 
         # 结束 verifier 并释放槽位
         v_final: BranchState = "completed" if result.status == "completed" else result.status

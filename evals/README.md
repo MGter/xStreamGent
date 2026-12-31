@@ -172,3 +172,7 @@ uv run python evals/run.py --tag cpp --strict-dry-run
 - [Exercism C++](https://github.com/exercism/cpp)：MIT 的 C++ 练习及 CMake 测试结构，适合思想参考与基础能力补齐，不宜作为全部 Harness ROI 证据。
 
 外部真实仓库暂不默认打入安装包或自动下载；先挑小批量确定性任务，固定仓库 commit、判题版本、镜像 digest 与许可证，校验原始失败/参考修复通过；分开记录官方和改编任务、禁参考答案泄露与未来提交访问，另做成本门禁。当前 C++ 扩展采用原生题库和既有执行器，没有引入新的编排器或云端付费服务。
+
+### v0.42.1 真实试点修订
+
+评测子进程冻结 AGENTS.md 自动初始化禁用选项；保留已有规则和题目文件白名单。仅 swarm_verified 启用严格独立验收，必须有实际测试的同版本回执，结算前再次核对。旧试点不可以新策略指纹续跑；先免费验收，再由用户主动确认新的 12 次付费试点。详细见 [联合整改方案](../docs/research/audit-cases/1231-cpp-e1-pilot-remediation-PLAN.md)。

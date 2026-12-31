@@ -597,6 +597,7 @@ def _resume_fingerprint(
     route_hash = hashlib.sha256(json.dumps(route_environment, sort_keys=True).encode()).hexdigest()
     return {
         "task_set_hash": compute_task_set_hash(tasks),
+        "agents_md_bootstrap_disabled": True,
         "task_order": [task.id for task in tasks],
         "model": effective_model,
         "seed": args.seed,
@@ -666,6 +667,39 @@ def _read_price_snapshot() -> dict[str, dict[str, float | None]]:
         return {}
 
 
+EVAL_WORKSPACE_SCOPE_NOTE = (
+    "[eval workspace rule] Stay strictly within the files allowed by the task; "
+    "do not create extra project instruction files such as AGENTS.md or XSGENT.md."
+)
+
+
+def build_eval_subprocess_env(
+    home: Path,
+    *,
+    base_env: dict[str, str] | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    temperature: float | None = None,
+    seed: int | None = None,
+    require_verifier_checks: bool = False,
+) -> dict[str, str]:
+    """构造隔离评测子进程环境：不修改全局 os.environ，且强制禁用 AGENTS.md 自动初始化。"""
+    env = dict(os.environ if base_env is None else base_env)
+    env["XSGENT_HOME"] = str(home)
+    env["XSGENT_DISABLE_AGENTS_MD_BOOTSTRAP"] = "1"
+    # Explicit false overrides frozen user config as well as inherited environment.
+    env["XSGENT_BRANCH_REQUIRE_VERIFIER_CHECKS"] = "1" if require_verifier_checks else "0"
+    if model:
+        env["XSGENT_MODEL"] = model
+    if reasoning_effort:
+        env["XSGENT_REASONING_EFFORT"] = reasoning_effort
+    if temperature is not None:
+        env["XSGENT_TEMPERATURE"] = str(temperature)
+    if seed is not None:
+        env["XSGENT_SEED"] = str(seed)
+    return env
+
+
 def run_task(
     task: Task,
     *,
@@ -692,16 +726,14 @@ def run_task(
             permission,
             "--cwd",
             str(workspace),
-            task.prompt,
+            f"{EVAL_WORKSPACE_SCOPE_NOTE}\n\n{task.prompt}",
         ]
-        env = dict(os.environ)
-        env["XSGENT_HOME"] = str(home)
-        if model:
-            env["XSGENT_MODEL"] = model
-        if temperature is not None:
-            env["XSGENT_TEMPERATURE"] = str(temperature)
-        if seed is not None:
-            env["XSGENT_SEED"] = str(seed)
+        env = build_eval_subprocess_env(
+            home,
+            model=model,
+            temperature=temperature,
+            seed=seed,
+        )
         record: dict[str, Any] = {
             "task": task.id,
             "attempt": attempt,

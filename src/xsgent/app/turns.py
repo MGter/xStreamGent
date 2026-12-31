@@ -859,6 +859,7 @@ async def run_agent_turn_unlocked(
                 branch_verifier_max_turns=settings.branch_verifier_max_turns,
                 branch_verifier_token_limit=settings.branch_verifier_token_limit,
                 branch_require_review_items=settings.branch_require_review_items,
+                branch_require_verifier_checks=settings.branch_require_verifier_checks,
             ),
             policy=policy_from_settings(settings),
             worktree_post_apply_cmd=settings.worktree_post_apply_cmd,

@@ -518,3 +518,71 @@ async def test_real_verifier_shell_receipt_is_bound_to_current_run(tmp_path, mon
     finally:
         ACTIVE_SPEND_BUDGET.reset(token)
         await agent.aclose()
+
+
+@pytest.mark.asyncio
+async def test_real_cpp_ctest_receipt_rejects_empty_and_query(tmp_path, monkeypatch):
+    """Build and execute a real synthetic C++ test through the verifier tool path."""
+    import shutil
+
+    from _runtime_factories import make_agent
+
+    from xsgent.agent.approval import ApprovalService
+    from xsgent.agent.permissions import ApprovalPolicy, PermissionState, SandboxMode
+    from xsgent.agent.session import Session
+    from xsgent.agent.tools import build_default_registry
+    from xsgent.config import ModelPrice
+    from xsgent.llm import ACTIVE_SPEND_BUDGET, SpendBudget, ToolCall
+
+    if not shutil.which("cmake") or not shutil.which("ctest"):
+        pytest.skip("CMake/CTest unavailable")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / ".gitignore").write_text("build/\nempty/\n", encoding="utf-8")
+    (root / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.15)\n"
+        "project(receipt LANGUAGES CXX)\nenable_testing()\n"
+        "add_executable(check main.cpp)\nadd_test(NAME smoke COMMAND check)\n",
+        encoding="utf-8",
+    )
+    (root / "main.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+    for argv in (
+        ["git", "init", "-q"],
+        ["git", "add", "."],
+        ["git", "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid",
+         "commit", "-qm", "fixture"],
+        ["cmake", "-S", ".", "-B", "build"],
+        ["cmake", "--build", "build", "--config", "Debug"],
+    ):
+        subprocess.run(argv, cwd=root, check=True, capture_output=True)
+    (root / "empty").mkdir()
+    session = Session(id="cpp-verifier-test", cwd=str(root), created_at="2026-01-01T00:00:00Z")
+    session.permission = PermissionState(
+        sandbox=SandboxMode.DANGER_FULL_ACCESS, approval=ApprovalPolicy.NEVER,
+    )
+    agent = make_agent(
+        llm=cast(Any, object()), registry=build_default_registry(root),
+        approval_service=ApprovalService(session), branch_role_kind="verifier",
+        branch_id="v1",
+    )
+    agent._branch_run_id = "synthetic-cpp-run"
+    price = ModelPrice(model="synthetic", input_per_million=1, output_per_million=1)
+    token = ACTIVE_SPEND_BUDGET.set(SpendBudget(1, lambda _u, _p: 0.0, price))
+    try:
+        for call_id, argv in (
+            ("cpp-real", ["ctest", "--test-dir", "build", "-C", "Debug", "--output-on-failure"]),
+            ("cpp-query", ["ctest", "--test-dir", "build", "-N"]),
+            ("cpp-empty", ["ctest", "--test-dir", "empty"]),
+        ):
+            await agent._execute_tool_with_meta(
+                ToolCall(id=call_id, name="run_command", arguments=json.dumps({"argv": argv})),
+                session,
+            )
+        reports = {r["report_id"]: r for r in session._verification_reports}
+        assert reports["shell-cpp-real"]["status"] == "passed"
+        assert reports["shell-cpp-real"]["receipt_revision"]
+        assert not reports["shell-cpp-query"].get("receipt_revision")
+        assert not reports["shell-cpp-empty"].get("receipt_revision")
+    finally:
+        ACTIVE_SPEND_BUDGET.reset(token)
+        await agent.aclose()

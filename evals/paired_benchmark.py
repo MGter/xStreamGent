@@ -130,7 +130,7 @@ STRATEGIES: dict[str, StrategySpec] = {
 }
 
 OBSERVER_SCHEMA_VERSION = 3
-STRATEGY_SCHEMA_VERSION = 3
+STRATEGY_SCHEMA_VERSION = 4
 SCHEDULE_POLICY = "balanced_ab_ba_v1"
 E1_PILOT_TASK_IDS: tuple[str, ...] = (
     "py-fix-failing-test",
@@ -155,6 +155,8 @@ STRICT_COMPARABILITY_FIELDS: tuple[str, ...] = (
     "observer_schema_version",
     "strategy_schema_version",
     "strategy_instructions_hash",
+    "agents_md_bootstrap_disabled",
+    "require_verifier_checks_strategies",
 )
 SECONDARY_COMPARABILITY_FIELDS: tuple[str, ...] = (
     "harness_git_sha",
@@ -798,6 +800,10 @@ def build_experiment_fingerprint(
         "tools_hash": tools_hash or compute_tools_hash(),
         "observer_schema_version": OBSERVER_SCHEMA_VERSION,
         "strategy_schema_version": STRATEGY_SCHEMA_VERSION,
+        "agents_md_bootstrap_disabled": True,
+        "require_verifier_checks_strategies": sorted(
+            name for name in DEFAULT_STRATEGIES if STRATEGIES[name].uses_verifier
+        ),
         "strategy_instructions_hash": _sha256_json({
             name: spec.instruction for name, spec in STRATEGIES.items()
         }),
@@ -1854,7 +1860,12 @@ def _real_run_task(
         if frozen_config is not None:
             _materialize_eval_config(home, frozen_config)
         runner.prepare_workspace(task, workspace)
-        prompt = f"{strategy.instruction}\n\n{task.prompt}"
+        scope_note = getattr(runner, "EVAL_WORKSPACE_SCOPE_NOTE", "")
+        prompt = (
+            f"{strategy.instruction}\n\n{scope_note}\n\n{task.prompt}"
+            if scope_note
+            else f"{strategy.instruction}\n\n{task.prompt}"
+        )
         command = [
             *(command_prefix if command_prefix is not None else runner.xsgent_command()),
             "run",
@@ -1868,12 +1879,12 @@ def _real_run_task(
         if per_attempt_budget_usd is not None:
             command.extend(["--max-budget-usd", str(per_attempt_budget_usd)])
         command.append(prompt)
-        env = dict(os.environ)
-        env["XSGENT_HOME"] = str(home)
-        if model:
-            env["XSGENT_MODEL"] = model
-        if reasoning_effort:
-            env["XSGENT_REASONING_EFFORT"] = reasoning_effort
+        env = runner.build_eval_subprocess_env(
+            home,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            require_verifier_checks=strategy.uses_verifier,
+        )
 
         record: dict[str, Any] = {
             "strategy": strategy.name,
@@ -1973,11 +1984,16 @@ def _real_run_task(
 
         answer = payload.get("result") or ""
         check = runner.run_check(task, workspace, answer)
+        from xsgent.app.audit.profiling import classify_attempt_diagnostics
+
         execution_ok = record.get("exit_code") == 0 and not record.get("error")
         record["execution_ok"] = execution_ok
         record["verification_ok"] = check.passed
+        record["task_passed"] = bool(check.passed)
+        record["evidence_available"] = bool(observed.get("telemetry_status") == "known")
         record["passed"] = bool(execution_ok and check.passed)
         record["check_output"] = check.output
+        record["diagnostic_reasons"] = classify_attempt_diagnostics(record, strategy=strategy.name)
         return record
 
 

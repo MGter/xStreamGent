@@ -519,6 +519,7 @@ class Agent:
             effective_token_limit if effective_token_limit > 0 else None
         )
         self._branch_require_review_items = br.branch_require_review_items
+        self._branch_require_verifier_checks = br.branch_require_verifier_checks
         self._policy = options.policy if options.policy is not None else RuntimePolicy()
         self._registry.context = replace(
             self._registry.context,
@@ -1248,6 +1249,7 @@ class Agent:
                     branch_verifier_max_turns=self._branch_verifier_max_turns,
                     branch_verifier_token_limit=self._branch_verifier_token_limit,
                     branch_require_review_items=self._branch_require_review_items,
+                    branch_require_verifier_checks=self._branch_require_verifier_checks,
                 ),
                 policy=self._policy,
                 worktree_post_apply_cmd=self._worktree_post_apply_cmd,
@@ -1305,6 +1307,7 @@ class Agent:
                 branch_default_context=self._branch_default_context,
                 prune_policy=self._branch_prune_policy,
                 require_review_items=self._branch_require_review_items,
+                require_verifier_checks=self._branch_require_verifier_checks,
             ),
             bindings=BranchRuntimeBindings(
                 parent_session_id=session.id,
@@ -4051,7 +4054,8 @@ class Agent:
         receipt_revision: str | None = None
         if (
             self._branch_role_kind == "verifier" and call.name == "run_command"
-            and ACTIVE_SPEND_BUDGET.get() is not None and self._registry.remote is None
+            and (ACTIVE_SPEND_BUDGET.get() is not None or self._branch_require_verifier_checks)
+            and self._registry.remote is None
         ):
             from xsgent.agent.branch.review_facts import verification_revision
 
@@ -4245,12 +4249,14 @@ class Agent:
                     )
             if receipt_revision_before and meta.cmd is not None and meta.cmd.is_verify:
                 from xsgent.agent.branch.review_facts import (
+                    ctest_output_ran_tests,
                     is_independent_test_command,
                     verification_revision,
                 )
 
                 if (
                     is_independent_test_command(meta.cmd.command_preview)
+                    and ctest_output_ran_tests(meta.cmd.command_preview, result)
                     and not meta.cmd.background and not meta.cmd.timed_out
                     and meta.cmd.exit_code is not None and not meta.cmd.masked_failure
                 ):
@@ -5183,7 +5189,10 @@ class Agent:
                 )
                 revision: str | None = None
                 receipts: list[dict[str, Any]] = []
-                if ACTIVE_SPEND_BUDGET.get() is not None and self._registry.remote is None:
+                if (
+                    ACTIVE_SPEND_BUDGET.get() is not None
+                    or self._branch_require_verifier_checks
+                ) and self._registry.remote is None:
                     from xsgent.agent.branch.review_facts import verification_revision
 
                     revision = await asyncio.to_thread(verification_revision, self._registry.root)

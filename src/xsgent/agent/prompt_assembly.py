@@ -23,6 +23,7 @@ from xsgent.persona import persona_prompt_note
 from xsgent.project_context import (
     agents_md_bootstrap_note,
     environment_note,
+    is_agents_md_bootstrap_disabled,
     project_instructions_note,
 )
 from xsgent.prompt import build_system_prompt, permission_prompt_text
@@ -44,7 +45,12 @@ def _project_note(
     cleaning 不为 None 时，超过阈值且已有清洗缓存的文件以清洗版注入。
     """
     remote = registry.remote if registry is not None else None
+    bootstrap_disabled = is_agents_md_bootstrap_disabled()
     if remote is not None:
+        if bootstrap_disabled:
+            raise RuntimeError(
+                "远端工作区暂不支持 XSGENT_DISABLE_AGENTS_MD_BOOTSTRAP 评测隔离模式"
+            )
         try:
             notes = remote.context_notes(environment=False)
         except Exception as exc:  # 远端暂时不可用：本轮不带项目指令，不让回合失败
@@ -54,7 +60,11 @@ def _project_note(
         bootstrap = notes.get("bootstrap_note") if depth == 0 else None
     else:
         note = project_instructions_note(root, replacements=cached_replacements(root, cleaning))
-        bootstrap = agents_md_bootstrap_note(root) if depth == 0 else None
+        bootstrap = (
+            agents_md_bootstrap_note(root, allow_bootstrap=not bootstrap_disabled)
+            if depth == 0
+            else None
+        )
         # 删除最后一份本地指令时，不因仍有全局指令或处于 Git 仓库就要求重新建档。
         if previous is not None and bootstrap and not previous.endswith(bootstrap):
             bootstrap = None
