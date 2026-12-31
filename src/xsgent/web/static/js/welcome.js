@@ -541,44 +541,109 @@ function renderWelcomeLogo() {
 }
 
 function renderWelcomeShell(root, ctx) {
-  const { meta, starters, onSuggest } = ctx;
-  const userName = resolveUserName(ctx.data);
+  const { meta, starters } = ctx;
+  const greetingText = formatGreeting(resolveUserName(ctx.data));
   const wsLabel = meta
     ? (meta.remote ? `SSH: ${meta.remote}:${pathBaseName(meta.place || meta.root)}` : (pathBaseName(meta.place || meta.root) || meta.place))
     : "";
+  const wsTitle = meta?.root ?? "";
+  const startersKey = JSON.stringify(starters || []);
 
-  const header = h("div.welcome-head", {},
-    h("div.welcome-greeting", {},
-      renderWelcomeLogo(),
-      h("h2.welcome-greeting-text", {}, formatGreeting(userName))),
-    wsLabel ? h("span.welcome-ws-badge", { title: meta?.root ?? "" }, icon("folder"), h("span", {}, wsLabel)) : null);
+  let shell = ctx.shell;
+  const mounted = shell && shell.header.isConnected && shell.overview.isConnected
+    && root.contains(shell.header) && root.contains(shell.overview);
 
-  const starterGrid = h("div.starters.welcome-starters", {},
-    ...starters.map((text) => h("button", {
-      type: "button",
-      onclick: () => onSuggest(text, starters),
-    }, text)));
+  if (!mounted) {
+    const greetingEl = h("h2.welcome-greeting-text", {}, greetingText);
+    const header = h("div.welcome-head", {},
+      h("div.welcome-greeting", {}, renderWelcomeLogo(), greetingEl));
+    const wsBadgeEl = wsLabel
+      ? h("span.welcome-ws-badge", { title: wsTitle }, icon("folder"), h("span", {}, wsLabel))
+      : null;
+    if (wsBadgeEl) header.append(wsBadgeEl);
 
-  const hadSummaryFocus = root.querySelector(".welcome-overview-disclosure > summary") === document.activeElement;
-  const overview = h("details.welcome-overview-disclosure", { open: Boolean(ctx.overviewOpen) },
-    h("summary", {}, "使用概览（本机统计）"),
-    ctx.overviewOpen ? renderCardContent(root, ctx) : null);
-  overview.addEventListener("toggle", () => {
-    if (!overview.isConnected || ctx.overviewOpen === overview.open) return;
-    ctx.overviewOpen = overview.open;
-    store(OVERVIEW_OPEN_KEY, ctx.overviewOpen);
-    if (overview.open) {
-      if (ctx.data && ctx.lastKey === filterKeyOf(ctx.filters, workspaceKeyOf(ctx.meta))) {
+    const starterGrid = h("div.starters.welcome-starters");
+    const summary = h("summary", {}, "使用概览（本机统计）");
+    const overview = h("details.welcome-overview-disclosure", { open: Boolean(ctx.overviewOpen) }, summary);
+    overview.addEventListener("toggle", () => {
+      if (!overview.isConnected || ctx.overviewOpen === overview.open) return;
+      ctx.overviewOpen = overview.open;
+      store(OVERVIEW_OPEN_KEY, ctx.overviewOpen);
+      if (overview.open) {
+        if (ctx.data && ctx.lastKey === filterKeyOf(ctx.filters, workspaceKeyOf(ctx.meta))) {
+          renderWelcomeShell(root, ctx);
+        } else fetchOverview(root, ctx);
+      } else {
+        ctx.reqSeq += 1;
+        ctx.loading = false;
         renderWelcomeShell(root, ctx);
-      } else fetchOverview(root, ctx);
-    } else {
-      ctx.reqSeq += 1;
-      ctx.loading = false;
-      renderWelcomeShell(root, ctx);
+      }
+    });
+
+    shell = {
+      header,
+      greetingEl,
+      greetingText,
+      wsBadgeEl,
+      wsLabel,
+      wsTitle,
+      starterGrid,
+      startersKey: "",
+      summary,
+      overview,
+      cardEl: null,
+    };
+    ctx.shell = shell;
+    root.replaceChildren(header, starterGrid, overview);
+  } else {
+    if (shell.greetingText !== greetingText) {
+      shell.greetingEl.textContent = greetingText;
+      shell.greetingText = greetingText;
     }
-  });
-  root.replaceChildren(header, starterGrid, overview);
-  if (hadSummaryFocus) overview.querySelector("summary")?.focus({ preventScroll: true });
+    if (shell.wsLabel !== wsLabel || shell.wsTitle !== wsTitle) {
+      if (shell.wsBadgeEl) shell.wsBadgeEl.remove();
+      shell.wsBadgeEl = wsLabel
+        ? h("span.welcome-ws-badge", { title: wsTitle }, icon("folder"), h("span", {}, wsLabel))
+        : null;
+      if (shell.wsBadgeEl) shell.header.append(shell.wsBadgeEl);
+      shell.wsLabel = wsLabel;
+      shell.wsTitle = wsTitle;
+    }
+  }
+
+  if (shell.startersKey !== startersKey) {
+    shell.starterGrid.replaceChildren(
+      ...(starters || []).map((text) => h("button", {
+        type: "button",
+        onclick: () => ctx.onSuggest(text, ctx.starters),
+      }, text)));
+    shell.startersKey = startersKey;
+  }
+
+  if (shell.overview.open !== Boolean(ctx.overviewOpen)) {
+    shell.overview.open = Boolean(ctx.overviewOpen);
+  }
+
+  if (ctx.overviewOpen) {
+    const activeTabFocused = Boolean(
+      shell.cardEl && shell.cardEl.contains(document.activeElement)
+      && document.activeElement?.getAttribute?.("role") === "tab"
+    );
+    const nextCard = renderCardContent(root, ctx);
+    if (shell.cardEl && shell.cardEl.parentElement === shell.overview) {
+      // 复用已有 .welcome-card 节点仅替换内部内容，避免切 tab/筛选时重播进场动画。
+      shell.cardEl.replaceChildren(...nextCard.childNodes);
+    } else {
+      shell.cardEl = nextCard;
+      shell.overview.replaceChildren(shell.summary, nextCard);
+    }
+    if (activeTabFocused) {
+      shell.cardEl.querySelector(".welcome-tabs button.is-active")?.focus({ preventScroll: true });
+    }
+  } else if (shell.cardEl) {
+    shell.cardEl.remove();
+    shell.cardEl = null;
+  }
 }
 
 async function fetchOverview(root, ctx, { force = false } = {}) {
