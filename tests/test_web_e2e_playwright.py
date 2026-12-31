@@ -1607,6 +1607,8 @@ def test_web_ui_contract_layout_touch_and_drawer_focus(
                     page, server.base_url, server.token
                 )
                 prompt = page.locator("textarea.prompt:visible").first
+                prompt.fill("中" * 39)
+                assert prompt.evaluate("(el) => el.scrollHeight <= el.clientHeight + 1")
                 prompt.fill("Synthetic draft")
                 page.wait_for_timeout(100)
                 result = page.evaluate("""() => {
@@ -1643,6 +1645,29 @@ def test_web_ui_contract_layout_touch_and_drawer_focus(
                     for row in result["buttons"]
                 ), result
                 assert any(row["label"] == "发送" and row["hit"] for row in result["buttons"])
+                config_toggle = page.locator(".composer-mobile-config-btn")
+                config = page.locator(".composer-config")
+                if touch:
+                    playwright_sync.expect(config_toggle).to_be_visible()
+                    playwright_sync.expect(config).to_be_hidden()
+                    label = config_toggle.inner_text()
+                    assert "网络" in label or "严格策略不可用" in label
+                    config_toggle.click()
+                    playwright_sync.expect(config_toggle).to_have_attribute("aria-expanded", "true")
+                    playwright_sync.expect(config.locator(".chip.perm")).to_be_visible()
+                    playwright_sync.expect(config.locator(".chip.model")).to_be_focused()
+                    page.keyboard.press("Escape")
+                    playwright_sync.expect(config).to_be_hidden()
+                    playwright_sync.expect(config_toggle).to_be_focused()
+                    playwright_sync.expect(config_toggle).to_have_attribute(
+                        "aria-expanded", "false"
+                    )
+                    for button in page.locator(".composer-meta-bar button:visible").all():
+                        rect = button.bounding_box()
+                        assert rect and rect["width"] >= 44 and rect["height"] >= 44
+                else:
+                    playwright_sync.expect(config_toggle).to_be_hidden()
+                    playwright_sync.expect(config).to_be_visible()
                 if width == 1440:
                     def pane_width(side: str, page: Any = page) -> float:
                         return page.locator(f"#{side}-sidebar").evaluate(
@@ -1721,6 +1746,27 @@ def test_web_ui_contract_layout_touch_and_drawer_focus(
                     playwright_sync.expect(stop).to_be_visible()
                     rect = stop.bounding_box()
                     assert rect and rect["width"] >= 44 and rect["height"] >= 44
+                    # Running + long draft is the highest-density control state.
+                    page.set_viewport_size({"width": 320, "height": 720})
+                    long_draft = "\n".join(["Synthetic multiline draft"] * 18)
+                    prompt.fill(long_draft)
+                    for name in ("放入暂存区", "直接插入当前回合", "冰冻会话", "停止当前回合"):
+                        button = page.get_by_role("button", name=name, exact=True)
+                        playwright_sync.expect(button).to_be_visible()
+                    assert prompt.evaluate(
+                        "(el) => el.scrollHeight > el.clientHeight && "
+                        "getComputedStyle(el).overflowY === 'auto'"
+                    )
+                    assert prompt.input_value() == long_draft
+                    controls = page.locator(".composer-actions button:visible")
+                    for button in controls.all():
+                        assert button.evaluate("""el => {
+                            const r = el.getBoundingClientRect();
+                            const hit = document.elementFromPoint(r.x+r.width/2, r.y+r.height/2);
+                            return r.width >= 44 && r.height >= 44 && r.left>=0 &&
+                              r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight &&
+                              (hit===el || el.contains(hit));
+                        }"""), button.get_attribute("aria-label")
                     stop.click()
                     deadline = time.monotonic() + 8
                     while server.running_views() and time.monotonic() < deadline:
@@ -1760,6 +1806,15 @@ def test_web_ui_contract_skin_settings_navigation(
                     options = page.locator(".skin-menu button.skin-option")
                     playwright_sync.expect(options).to_have_count(7)
                     options.nth(index).click()
+                    if width == 390:
+                        toggle = page.locator(".composer-mobile-config-btn")
+                        playwright_sync.expect(toggle).to_be_visible()
+                        assert toggle.evaluate("""el => {
+                            const r = el.getBoundingClientRect();
+                            return r.width>=44 && r.height>=44 && r.left>=0 && r.right<=innerWidth;
+                        }""")
+                        assert "·" in toggle.inner_text()
+                    page.screenshot(path=str(tmp_path / f"composer-{width}-skin-{index}.png"))
                     settings = page.locator('#topbar [data-hint="settings"]')
                     settings.click()
                     box = page.get_by_role("dialog", name="设置", exact=True)

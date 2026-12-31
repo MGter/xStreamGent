@@ -3282,7 +3282,13 @@ dialog.image-lightbox img { display: block; max-width: 92vw; max-height: 92vh; b
 .lightbox-btn:hover { background: rgb(255 255 255 / .24); }
 .lightbox-btn .icon svg { width: 13.5px; height: 13.5px; }
 
-.prompt { display: block; resize: none; border: none; background: none !important; padding: 2px 0 8px !important; line-height: 24px; font-size: 14px; }
+.prompt { display: block; resize: none; border: none; background: none !important; padding: 2px 0 8px !important; line-height: 24px; font-size: 14px; overflow-y: hidden; }
+.composer-mobile-config-btn { display: none; }
+.composer-mobile-config-btn.active { background: var(--boost); color: var(--fg); }
+.composer-mobile-config-btn[data-level="danger"] { color: var(--red); }
+.composer-mobile-config-btn[data-level="write"] { color: var(--green); }
+.composer-mobile-config-btn[data-level="read"] { color: var(--blue); }
+.composer-mobile-config-btn[data-level="custom"] { color: var(--yellow); }
 .prompt:focus { outline: none; box-shadow: none; }
 .composer-bar { display: flex; align-items: center; gap: 4px 8px; min-width: 0; flex-wrap: wrap; }
 .composer-config, .composer-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
@@ -4361,7 +4367,7 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
   #topbar { gap: 4px; padding: 0 6px; }
   .top-cluster { gap: 2px; }
 }
-/* 窄输入区先重排控件，权限和模型值保持文本；低频开关从会话更多访问。 */
+/* 窄屏与触控端：紧凑输入区；空间不足时自然换行，不隐藏运行控制。 */
 @media (max-width: 640px), (pointer: coarse) {
   :root { --shell-header: 52px; }
   #topbar .icon-button, #topbar .bc-title {
@@ -4369,16 +4375,77 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
     min-height: var(--touch-target);
   }
   #topbar .icon-button { width: var(--touch-target); }
-  .composer-config, .composer-actions { flex: 1 1 100%; gap: 4px; }
-  .composer-config .chip, .composer-actions button, .composer-meta-bar button {
+  .composer { padding: 4px 10px max(10px, env(safe-area-inset-bottom)); }
+  .composer-meta-bar {
+    flex-wrap: wrap;
+    gap: 2px 4px;
+    padding: 0 4px 4px;
+  }
+  .composer-box {
+    border-radius: var(--radius-lg);
+    padding: 8px 10px 6px 12px;
+  }
+  .prompt {
+    min-height: 28px;
+    line-height: 24px;
+  }
+  .composer-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .composer-config {
+    display: none;
+    flex: 0 0 auto;
+    width: 100%;
+    gap: 6px;
+    padding: 2px 0 6px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .composer-box.is-mobile-config-open .composer-config {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .composer-config .chip {
+    min-height: var(--touch-target);
+    min-width: var(--touch-target);
+    padding: 0 10px;
+    border-radius: var(--radius);
+    background: var(--boost);
+  }
+  .composer-config .chip.model { max-width: min(100%, 210px); }
+  .composer-config .chip.perm .chip-label { white-space: normal; text-align: left; }
+  .composer-config .chip.perm { flex: 1 1 160px; min-width: var(--touch-target); }
+  .composer-actions {
+    flex: 0 0 auto;
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 2px;
+  }
+  .composer-actions button {
     min-height: var(--touch-target);
     min-width: var(--touch-target);
   }
-  .composer-actions .icon-button, .composer-actions .round { width: var(--touch-target); }
-  .composer-config .chip.model { max-width: min(100%, 190px); }
-  .composer-config .chip.perm .chip-label { white-space: normal; text-align: left; }
-  .composer-config .chip.perm { flex: 1 1 155px; min-width: var(--touch-target); }
-  .composer-meta-bar { flex-wrap: wrap; }
+  .composer-actions .icon-button, .composer-actions .round {
+    width: var(--touch-target);
+    border-radius: 50%;
+  }
+  .composer-actions .composer-mobile-config-btn {
+    display: inline-flex;
+    width: auto;
+    max-width: 100%;
+    flex: 0 1 auto;
+    padding: 0 8px;
+    border-radius: var(--radius);
+    gap: 4px;
+  }
+  .composer-config-label {
+    font-size: 11.5px;
+    white-space: normal;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
   .composer-quick-tools { display: none; }
   .session-actions .icon-button, .drawer-header .icon-button {
     width: var(--touch-target); min-height: var(--touch-target);
@@ -7046,12 +7113,19 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
 }
 
 @media (max-width: 640px), (pointer: coarse) {
-  /* 后置于语音/冰冻等历史组件的单独尺寸声明，统一实际点击目标。 */
+  /* 后置于语音/冰冻等历史组件的单独尺寸声明，统一聊天框内实际点击目标。 */
   .composer-bar .composer-actions button,
   .composer-bar .composer-config button,
-  .composer-meta-bar button { min-height: var(--touch-target); min-width: var(--touch-target); }
+  .composer-meta-bar .ctx-meter,
+  .composer-meta-bar .composer-metrics,
+  .composer-meta-bar .composer-elapsed { min-height: var(--touch-target); min-width: var(--touch-target); }
   .composer-bar .composer-actions .icon-button,
-  .composer-bar .composer-actions .round { width: var(--touch-target); }
+  .composer-bar .composer-actions .round { width: var(--touch-target); border-radius: 50%; }
+  .composer-bar .composer-actions .composer-mobile-config-btn {
+    width: auto;
+    border-radius: var(--radius);
+  }
+  .prompt, .prompt-mirror { font-size: 16px; }
 }
 
 @media (max-width: 900px) {

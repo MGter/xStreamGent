@@ -1213,12 +1213,28 @@ export class ChatPane {
     this.promptMirror = h("div.prompt-mirror", { ariaHidden: "true" });
     this.promptWrap = h("div.prompt-wrap", {}, this.promptMirror, this.prompt);
     this.attachBtn = iconButton("paperclip", "添加文件或图片（也可直接粘贴或拖入）", () => this.fileInput.click(), "composer-attach-btn");
+    this.slashBtn = iconButton("slash", "命令", () => this.toggleCommands(), "composer-slash-btn");
+    this.mobileConfigOpen = false;
+    const configId = `composer-config-${newRequestId()}`;
+    this.mobileConfigLabel = h("span.composer-config-label", {}, "权限状态未知");
+    this.mobileConfigBtn = h("button.icon-button.composer-mobile-config-btn", {
+      type: "button",
+      title: "模型、思考强度与权限设置",
+      ariaLabel: "模型与权限设置（权限状态未知）",
+      ariaExpanded: "false",
+      "aria-controls": configId,
+      onclick: () => {
+        this.toggleMobileConfig();
+        if (this.mobileConfigOpen) this.model.focus();
+        else this.mobileConfigBtn.focus();
+      },
+    }, icon("settings"), this.mobileConfigLabel);
     this.composerBox = h("div.composer-box", {}, this.attachBar, this.composerFoldRow, this.speech.row, this.promptWrap, h("div.composer-bar", {},
-      h("div.composer-config", { role: "group", ariaLabel: "当前会话配置" },
+      h("div.composer-config", { id: configId, role: "group", ariaLabel: "当前会话配置" },
         this.model, this.effort, this.permission),
       h("div.composer-actions", { role: "group", ariaLabel: "输入与运行操作" },
-        iconButton("slash", "命令", () => this.toggleCommands()),
-        this.composerQuickTools, this.attachBtn, this.speech.button,
+        this.slashBtn,
+        this.composerQuickTools, this.attachBtn, this.mobileConfigBtn, this.speech.button,
         this.stage, this.inject, this.freezeBtn, this.stop, this.send)), this.fileInput);
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerMetaBar, this.composerBox);
     this.freezeBanner = h("div.freeze-banner", { hidden: true, role: "status" });
@@ -1235,6 +1251,27 @@ export class ChatPane {
     // 点菜单（含滚动条）和“/”按钮不抢走输入框的焦点
     for (const el of [this.slash, $("[aria-label=命令]", form)]) el.addEventListener("mousedown", (event) => event.preventDefault());
     this.prompt.addEventListener("keydown", (event) => this.onKey(event));
+    this._compactMql = window.matchMedia("(max-width: 640px), (pointer: coarse)");
+    this._onCompactChange = () => {
+      if (!this._isCompactViewport()) {
+        if (this.mobileConfigOpen) this.toggleMobileConfig(false);
+        if (document.activeElement === this.mobileConfigBtn) this.model.focus();
+      } else if (!this.mobileConfigOpen && [this.model, this.effort, this.permission].includes(document.activeElement)) {
+        this.mobileConfigBtn.focus();
+      }
+      this.drawSend();
+      this.resize();
+    };
+    this._compactMql.addEventListener("change", this._onCompactChange);
+    this._onComposerResize = () => this.resize();
+    window.addEventListener("resize", this._onComposerResize);
+    this.composerBox.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !event.defaultPrevented && this.mobileConfigOpen) {
+        this.toggleMobileConfig(false);
+        this.mobileConfigBtn.focus();
+        event.preventDefault();
+      }
+    });
   }
 
   // ---- 面板接口 ------------------------------------------------------------------
@@ -1649,6 +1686,10 @@ export class ChatPane {
     this._closeEffortPopover?.();
     this._closeContextPopover?.();
     if (this._onSkinChange) window.removeEventListener("xsgent:skin-change", this._onSkinChange);
+    if (this._compactMql && this._onCompactChange) {
+      this._compactMql.removeEventListener?.("change", this._onCompactChange);
+      window.removeEventListener("resize", this._onComposerResize);
+    }
       if (this._syncSuggestDwell) {
         document.removeEventListener("visibilitychange", this._syncSuggestDwell);
         window.removeEventListener("focus", this._syncSuggestDwell);
@@ -1805,7 +1846,10 @@ export class ChatPane {
   }
 
   #commitState(next) {
-    if (this.session !== next.session) this.speech?.cancel();
+    if (this.session !== next.session) {
+      this.speech?.cancel();
+      this.toggleMobileConfig(false);
+    }
     this.session = next.session;
     this.version = next.version;
     this.streamRev = next.streamRev;
@@ -2392,6 +2436,10 @@ export class ChatPane {
     );
     this.permission.className = `chip perm ${permission.level}`;
     const networkLabel = permissionNetworkLabel(permission);
+    this.mobileConfigLabel.textContent = `${permission.label} · ${networkLabel}`;
+    this.mobileConfigBtn.dataset.level = permission.level;
+    this.mobileConfigBtn.title = `模型与权限设置（当前：${permission.label}；${networkLabel}）`;
+    this.mobileConfigBtn.setAttribute("aria-label", this.mobileConfigBtn.title);
     this.permission.title = `读写权限：${permission.label}；${permission.networkSummary ?? networkLabel}（${keyLabel(state.keys.permission)} 快速切换）`;
     this.permission.setAttribute("aria-label", `读写权限：${permission.label}；${networkLabel}`);
     this.permission.replaceChildren(
@@ -2859,13 +2907,14 @@ export class ChatPane {
     const sessionReady = Boolean(this.session && this.meta?.id === this.session);
     this.prompt.readOnly = archived || !sessionReady;
     if (archived && this.speech?.run) this.speech.cancel();
+    const compact = this._isCompactViewport();
     this.prompt.placeholder = !sessionReady
       ? "正在打开会话…"
       : archived
       ? "会话已归档，请先恢复再运行"
       : running
-        ? "继续输入、粘贴文件或截图：Enter 暂存（本轮后自动发送）· Ctrl+Enter 直接插入"
-        : "描述任务、直接粘贴文件或截图，或输入 / 使用命令";
+        ? (compact ? (TOUCH.matches ? "继续输入（点击暂存或插入）" : "继续输入（Enter 暂存）") : "继续输入、粘贴文件或截图：Enter 暂存（本轮后自动发送）· Ctrl+Enter 直接插入")
+        : (compact ? "输入消息，或 / 使用命令" : "描述任务、直接粘贴文件或截图，或输入 / 使用命令");
     const canResumeQueue = !running && empty && Boolean(this.meta?.queuePaused) && Boolean(this.meta?.queuedItems?.length);
     this.send.disabled = !sessionReady || archived || uploading || (empty && !canResumeQueue);
     this.send.title = uploading ? "正在上传附件，请稍候…" : canResumeQueue ? "恢复发送队列中的消息（Enter）" : "发送（Enter）";
@@ -3722,17 +3771,36 @@ export class ChatPane {
     }
     if (this.composerFolded) {
       this.prompt.style.height = "92px";
+      this.prompt.style.overflowY = "auto";
       this.syncPromptMirror();
       return;
     }
-    if (!val || (!val.includes("\n") && val.length < 40)) {
+    if (!val) {
       if (this.prompt.style.height !== "") this.prompt.style.height = "";
+      this.prompt.style.overflowY = "hidden";
       this.syncPromptMirror();
       return;
     }
     this.prompt.style.height = "auto";
-    this.prompt.style.height = `${Math.min(this.prompt.scrollHeight, innerHeight * 0.4)}px`;
+    const maxHeight = this._isCompactViewport() ? Math.min(innerHeight * 0.34, 168) : innerHeight * 0.4;
+    const scrollHeight = this.prompt.scrollHeight;
+    this.prompt.style.height = `${Math.min(scrollHeight, maxHeight)}px`;
+    this.prompt.style.overflowY = scrollHeight > maxHeight ? "auto" : "hidden";
     this.syncPromptMirror();
+  }
+
+  _isCompactViewport() {
+    return Boolean(this._compactMql?.matches);
+  }
+
+  toggleMobileConfig(force) {
+    const next = typeof force === "boolean" ? force : !this.mobileConfigOpen;
+    this.mobileConfigOpen = next;
+    this.composerBox?.classList.toggle("is-mobile-config-open", next);
+    if (this.mobileConfigBtn) {
+      this.mobileConfigBtn.setAttribute("aria-expanded", String(next));
+      this.mobileConfigBtn.classList.toggle("active", next);
+    }
   }
 
   /** “/”按钮：展开命令列表，再点收回，并还原展开前写到一半的内容。 */
@@ -3965,6 +4033,7 @@ export class ChatPane {
     }
     this.pendingSubmit = clearPendingSubmit(this.pendingSubmit, requestId);
     if (this.session === session) {
+      this.toggleMobileConfig(false);
       if (this.prompt.value.trim() === text) this.prompt.value = "";
       this._pickedSuggestion = null;
       if (sentAttachments.length) {

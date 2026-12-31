@@ -9,7 +9,7 @@
 | 版本 | 状态 |
 | --- | --- |
 | [v0.30.0 正式 Release](https://github.com/MGter/xStreamGent/releases/latest) | 已发布的稳定安装包 |
-| **v0.43.1** 开发主线 | 新增十题日志与系统排障专项（共 46 题）；C++ 评测隔离、严格独立验收回执与证据诊断，尚未正式发布；上一评测基线 [v0.40.0 CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52894039760) |
+| **v0.43.2** 开发主线 | 移动端输入区紧凑布局与触控、权限状态改进； 新增十题日志与系统排障专项（共 46 题）；C++ 评测隔离、严格独立验收回执与证据诊断，尚未正式发布；上一评测基线 [v0.40.0 CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52894039760) |
 
 ## 快速开始
 
