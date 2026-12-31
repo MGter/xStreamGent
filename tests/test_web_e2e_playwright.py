@@ -1636,25 +1636,47 @@ def test_web_ui_contract_layout_touch_and_drawer_focus(
                 ), result
                 assert any(row["label"] == "发送" and row["hit"] for row in result["buttons"])
                 if width == 1440:
-                    splitter = page.locator("#left-splitter")
-                    splitter.focus()
-                    splitter.press("ArrowRight")
-                    preferred = page.locator("#left-sidebar").evaluate(
+                    def pane_width(side: str, page: Any = page) -> float:
+                        return page.locator(f"#{side}-sidebar").evaluate(
+                            "(el) => el.getBoundingClientRect().width"
+                        )
+
+                    def saved_width(side: str, page: Any = page) -> str | None:
+                        return page.evaluate(
+                            "(key) => localStorage.getItem(key)", f"xsgent:{side}-width"
+                        )
+
+                    for side, key in (("left", "ArrowRight"), ("right", "ArrowLeft")):
+                        assert pane_width(side) == 300
+                        splitter = page.locator(f"#{side}-splitter")
+                        splitter.focus()
+                        splitter.press(key)
+                        assert pane_width(side) == 320
+                        assert saved_width(side) == "320"
+                    # 自动缩窄导致压缩/隐藏（包括进入移动抽屉模式），不能清除桌面偏好。
+                    for compact in (901, 390):
+                        page.set_viewport_size({"width": compact, "height": 768})
+                        page.wait_for_timeout(100)
+                        assert saved_width("left") == saved_width("right") == "320"
+                        page.set_viewport_size({"width": 1440, "height": 900})
+                        page.wait_for_timeout(100)
+                        assert pane_width("left") == pane_width("right") == 320
+
+                    # 主动关开仅复位对应侧栏，不影响另一侧。
+                    for side, other, other_width in (
+                        ("left", "right", 320), ("right", "left", 300),
+                    ):
+                        toggle = page.locator(f"#{side}-drawer-toggle")
+                        toggle.click()
+                        assert saved_width(side) is None
+                        toggle.click()
+                        playwright_sync.expect(toggle).to_have_attribute("aria-expanded", "true")
+                        assert pane_width(side) == 300
+                        assert pane_width(other) == other_width
+                        assert saved_width(side) is None
+                    assert page.locator("#center-stage").evaluate(
                         "(el) => el.getBoundingClientRect().width"
-                    )
-                    toggle = page.locator("#left-drawer-toggle")
-                    toggle.click()
-                    toggle.click()
-                    assert page.locator("#left-sidebar").evaluate(
-                        "(el) => el.getBoundingClientRect().width"
-                    ) == preferred
-                    page.set_viewport_size({"width": 901, "height": 768})
-                    page.wait_for_timeout(100)
-                    page.set_viewport_size({"width": 1440, "height": 900})
-                    page.wait_for_timeout(100)
-                    assert page.locator("#left-sidebar").evaluate(
-                        "(el) => el.getBoundingClientRect().width"
-                    ) == preferred
+                    ) >= 480
                     overview = page.locator(".welcome-overview-disclosure")
                     assert overview.count() and overview.evaluate("(el) => el.open")
                     playwright_sync.expect(page.locator(".welcome-kpis")).to_be_visible()

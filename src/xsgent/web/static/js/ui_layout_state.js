@@ -1,12 +1,13 @@
 // 工作台布局只计算展示尺寸，不改写用户保留的栏宽或开关。
 export const MIN_CHAT_WIDTH = 480;
+export const DEFAULT_SIDE_WIDTH = 300;
 
 export function dockedLayout(width, { leftOpen, rightOpen, leftWidth, rightWidth, prefer = "left" }) {
   const safeWidth = Math.max(0, Math.floor(Number(width) || 0));
   const clamp = (value, min, max, fallback) =>
     Math.max(min, Math.min(max, Number.isFinite(value) ? Math.round(value) : fallback));
-  const left = clamp(leftWidth, 210, 480, 300);
-  const right = clamp(rightWidth, 280, Math.max(420, Math.floor(safeWidth * .72)), 300);
+  const left = clamp(leftWidth, 210, 480, DEFAULT_SIDE_WIDTH);
+  const right = clamp(rightWidth, 280, Math.max(420, Math.floor(safeWidth * .72)), DEFAULT_SIDE_WIDTH);
   // 两条分隔线留一点余量，防止小数像素与边框挤出中央工作区。
   const budget = Math.max(0, safeWidth - MIN_CHAT_WIDTH - 8);
   let l = Boolean(leftOpen), r = Boolean(rightOpen);

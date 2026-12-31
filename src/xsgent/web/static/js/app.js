@@ -21,7 +21,7 @@ import { agentsPanel, disposeSubagents, filesPanel, focusSessionSearch, focusSub
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, pathBaseName, store, toast, worksInTerminal } from "./util.js";
 import { invalidateWelcomeCache, syncWelcomeGreeting } from "./welcome.js";
-import { dockedLayout, MIN_CHAT_WIDTH } from "./ui_layout_state.js";
+import { DEFAULT_SIDE_WIDTH, dockedLayout, MIN_CHAT_WIDTH } from "./ui_layout_state.js";
 
 const narrow = matchMedia("(max-width: 900px)");
 const subagents = new Map(); // 会话 id → 子代理行
@@ -83,8 +83,8 @@ const ui = {
   leftWanted: store("left-open") ?? true,
   rightWanted: store("right-open") ?? true,
   rightMax: false,
-  leftWidth: Number(store("left-width")) || 300,
-  rightWidth: Number(store("right-width")) || 300,
+  leftWidth: Number(store("left-width")) || DEFAULT_SIDE_WIDTH,
+  rightWidth: Number(store("right-width")) || DEFAULT_SIDE_WIDTH,
   prefer: "left",
 };
 
@@ -500,6 +500,12 @@ function setLeftOpen(open) {
     ui.leftOpen = Boolean(open);
     if (ui.leftOpen) ui.rightOpen = false;
   } else {
+    // 显式关闭结束本次临时调宽；响应式隐藏不改变 Wanted 或首选宽度。
+    // 从旧版本已关闭状态重新打开时也清除残留宽度。
+    if (!open || !ui.leftWanted) {
+      ui.leftWidth = DEFAULT_SIDE_WIDTH;
+      store("left-width", null);
+    }
     ui.leftWanted = store("left-open", Boolean(open));
     if (open) ui.prefer = "left";
   }
@@ -519,6 +525,10 @@ function setRightOpen(open) {
     ui.rightOpen = Boolean(open);
     if (ui.rightOpen) ui.leftOpen = false;
   } else {
+    if (!open || !ui.rightWanted) {
+      ui.rightWidth = DEFAULT_SIDE_WIDTH;
+      store("right-width", null);
+    }
     ui.rightWanted = store("right-open", Boolean(open));
     if (open) ui.prefer = "right";
   }
