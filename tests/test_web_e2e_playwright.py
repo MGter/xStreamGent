@@ -1656,10 +1656,15 @@ def test_web_ui_contract_layout_touch_and_drawer_focus(
                         "(el) => el.getBoundingClientRect().width"
                     ) == preferred
                     overview = page.locator(".welcome-overview-disclosure")
-                    assert overview.count() and not overview.evaluate("(el) => el.open")
+                    assert overview.count() and overview.evaluate("(el) => el.open")
+                    playwright_sync.expect(page.locator(".welcome-kpis")).to_be_visible()
+                    overview.locator("summary").click()
+                    assert not overview.evaluate("(el) => el.open")
                     overview.locator("summary").click()
                     playwright_sync.expect(page.locator(".welcome-kpis")).to_be_visible()
                 if width == 390:
+                    overview = page.locator(".welcome-overview-disclosure")
+                    assert overview.count() and not overview.evaluate("(el) => el.open")
                     left = page.locator("#left-drawer-toggle")
                     left.click()
                     drawer = page.get_by_role("dialog", name="项目与会话")

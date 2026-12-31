@@ -4,7 +4,16 @@ import { api, state } from "./api.js";
 import { $, h, icon, iconButton, pathBaseName, store } from "./util.js";
 
 const FILTER_STORE_KEY = "welcome-filter";
+const OVERVIEW_OPEN_KEY = "welcome-overview-open";
 const CACHE_TTL_MS = 20_000;
+
+function loadOverviewOpen() {
+  const saved = store(OVERVIEW_OPEN_KEY);
+  if (typeof saved === "boolean") return saved;
+  return typeof matchMedia === "function"
+    ? !matchMedia("(max-width: 900px)").matches
+    : true;
+}
 const RANGE_OPTIONS = [
   { value: null, label: "全部" },
   { value: 30, label: "30 天" },
@@ -557,6 +566,7 @@ function renderWelcomeShell(root, ctx) {
   overview.addEventListener("toggle", () => {
     if (!overview.isConnected || ctx.overviewOpen === overview.open) return;
     ctx.overviewOpen = overview.open;
+    store(OVERVIEW_OPEN_KEY, ctx.overviewOpen);
     if (overview.open) {
       if (ctx.data && ctx.lastKey === filterKeyOf(ctx.filters, workspaceKeyOf(ctx.meta))) {
         renderWelcomeShell(root, ctx);
@@ -622,7 +632,7 @@ export function renderWelcome(root, { meta, starters, onSuggest }) {
   if (!ctx) {
     ctx = {
       reqSeq: 0,
-      overviewOpen: false,
+      overviewOpen: loadOverviewOpen(),
       pinnedDay: null,
       tiersOpen: false,
       loading: false,
