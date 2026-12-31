@@ -1078,6 +1078,18 @@ class BranchEngine:
                     f"[{handle.snapshot.branch_id}] 无法写入工作树待结算标记：{type(exc).__name__}"
                 )
 
+    def record_run_model(
+        self, handle: BranchHandle, run_id: str | None, model: str | None
+    ) -> bool:
+        """Bind a resolved model only for the current live branch run."""
+        if not self._can_accept_run_callback(handle, run_id):
+            return False
+        snap = handle.snapshot
+        if isinstance(model, str) and model.strip() and not snap.model:
+            snap.model = model.strip()
+        self.trace.model(snap, model)
+        return True
+
     def record_phase(
         self, handle: BranchHandle, run_id: str | None, phase: StatusPhase, detail: str
     ) -> bool:

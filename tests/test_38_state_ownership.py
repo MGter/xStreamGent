@@ -73,6 +73,11 @@ async def test_branch_engine_ignores_stale_phase_and_usage(tmp_path: Path) -> No
         run_id = handle.current_run_id
         assert not engine.record_phase(handle, "previous-run", StatusPhase.AWAITING_APPROVAL, "")
         assert handle.snapshot.state == "running"
+        assert not engine.record_run_model(handle, "previous-run", "stale-model")
+        assert engine.record_run_model(handle, run_id, "resolved-model")
+        assert handle.snapshot.model == "resolved-model"
+        assert engine.record_run_model(handle, run_id, "next-model")
+        assert handle.snapshot.model == "resolved-model"
         assert engine.record_phase(handle, run_id, StatusPhase.AWAITING_APPROVAL, "approve")
         assert handle.snapshot.state == "awaiting_approval"
         assert engine.record_phase(handle, run_id, StatusPhase.THINKING, "")
@@ -97,6 +102,8 @@ async def test_branch_engine_ignores_stale_phase_and_usage(tmp_path: Path) -> No
         assert not engine.record_usage(
             handle, {"total_tokens": 999}, run_id=handle.current_run_id
         )
+        assert not engine.record_run_model(handle, handle.current_run_id, "late-model")
+        assert handle.snapshot.model == "resolved-model"
         assert handle.snapshot.state == "completed"
         assert handle.snapshot.usage["total_tokens"] == 8
         assert handle.snapshot.worktree_state == "active"

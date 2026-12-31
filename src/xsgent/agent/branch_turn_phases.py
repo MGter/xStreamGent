@@ -125,9 +125,7 @@ async def prepare_branch_turn(
         child_llm = agent._model_pool.client_for(child_model, reasoning_effort=child_effort)
 
     resolved_model = getattr(child_llm, "model_name", None) or child_model or agent._model
-    if isinstance(resolved_model, str) and resolved_model.strip() and not snap.model:
-        snap.model = resolved_model.strip()
-    engine.trace.model(snap, resolved_model)
+    engine.record_run_model(handle, run_id, resolved_model)
     allowed_mcp = agent._allowed_mcp_servers(
         expert, list(spec.mcp_servers) if (spec and spec.mcp_servers is not None) else None
     )
