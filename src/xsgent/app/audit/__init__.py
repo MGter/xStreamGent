@@ -22,6 +22,13 @@ from xsgent.app.audit.exporter import (
     redact_audit_payload,
     render_audit_markdown,
 )
+from xsgent.app.audit.profiling import (
+    EVIDENCE_PACK_SCHEMA_VERSION,
+    build_sanitized_evidence_pack,
+    find_evidence_pack_leaks,
+    merge_intervals,
+    profile_execution_spans,
+)
 from xsgent.app.audit.redact import (
     KeywordRule,
     RedactConfigError,
@@ -61,6 +68,7 @@ from xsgent.app.audit.view_model import (
 )
 
 __all__ = [
+    "EVIDENCE_PACK_SCHEMA_VERSION",
     "ContentMode",
     "ExportBundleResult",
     "ExportDryRunResult",
@@ -83,6 +91,7 @@ __all__ = [
     "build_multi_audit_view_model",
     "build_multi_session_audit",
     "build_rsi_report",
+    "build_sanitized_evidence_pack",
     "build_scoped_export_bundle",
     "build_session_audit",
     "classify_task_archetype",
@@ -93,6 +102,7 @@ __all__ = [
     "dry_run_scoped_export",
     "evaluate_findings",
     "export_session_audit",
+    "find_evidence_pack_leaks",
     "format_audit_text",
     "format_cohort_text",
     "format_multi_text",
@@ -100,9 +110,11 @@ __all__ = [
     "generate_eval_skeleton",
     "load_redact_rules_config",
     "load_review",
+    "merge_intervals",
     "parse_since_days",
     "prepare_export_audit",
     "preview_export_selection",
+    "profile_execution_spans",
     "project_session_stats_only",
     "redact_audit_payload",
     "redact_obj",

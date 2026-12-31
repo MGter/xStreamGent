@@ -232,6 +232,16 @@ def prepare_workspace(task: Task, dest: Path, *, solution: bool = False, git: bo
         subprocess.run(["git", "init", "-q"], **quiet)
         subprocess.run(["git", "add", "-A"], **quiet)
         subprocess.run(["git", *identity, "commit", "-q", "-m", "initial"], **quiet)
+        # 评测运行时的自有过程文件不能让已审核的源代码版本持续抖动。
+        # 初始文件先提交，因而即使夹具包含这些路径，任何已有文件变更仍会被追踪。
+        exclude = dest / ".git" / "info" / "exclude"
+        if exclude.is_file():
+            with exclude.open("a", encoding="utf-8") as stream:
+                stream.write(
+                    "\n/.xsgent/handoffs/\n/.xsgent/task-leases.json\n"
+                    "/.xsgent/task-leases.json.lock\n"
+                )
+
 
 
 def reference_answer(task: Task) -> str:

@@ -594,6 +594,16 @@ class EvaluationControl:
                 } if isinstance(price, dict) and price.get("currency") == "USD" else None,
             },
         }
+        if ledger.get("results_by_strategy"):
+            from xsgent.app.audit.profiling import (
+                build_sanitized_evidence_pack,
+                find_evidence_pack_leaks,
+            )
+
+            evidence = build_sanitized_evidence_pack(ledger, allowed_task_ids=E1_TASKS)
+            if find_evidence_pack_leaks(evidence):
+                raise EvaluationError("评测证据包脱敏校验失败，已拒绝导出")
+            payload["evidence"] = evidence
         cleaned, _ = redact_audit_payload(payload, profile="strict")
         return filename, cleaned
 

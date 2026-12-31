@@ -107,19 +107,30 @@ STRATEGIES: dict[str, StrategySpec] = {
     "swarm_verified": StrategySpec(
         name="swarm_verified",
         title="分支协作 + 独立验收",
-        description="使用 branch_spawn 派发 worker，并配置独立 verifier 通过 branch_review 验收。",
+        description=(
+            "使用 branch_spawn 派发 worker，并配置独立 verifier 运行可证伪检查后"
+            "通过 branch_review 验收闭环。"
+        ),
         instruction=(
-            "[benchmark strategy: swarm_verified] Use branch_spawn with worker(s) and an "
-            "independent verifier role that runs checks and approves/rejects via "
-            "branch_review before finalizing."
+            "[benchmark strategy: swarm_verified] Follow the full verified branch lifecycle: "
+            "1) Use branch_spawn(verify=true, wait=true, isolation='none', "
+            "acceptance=...) for workers with explicit disjoint write scopes. "
+            "2) The engine automatically creates the independent verifier; do not use "
+            "a fictitious reviewer_of tool argument. Specify a targeted read-only test "
+            "command in acceptance that the verifier must actually run on the final revision. "
+            "3) Wait for valid branch_review and remediation if rejected. "
+            "4) Retrieve approved worker results explicitly via branch_wait(branch_ids=[...], "
+            "until='done') and do not edit the reviewed workspace afterwards. "
+            "Independent check evidence and branch retrieval are required; never merely claim "
+            "checks passed. Do not hard-code the hidden judge or run its private files."
         ),
         uses_swarm=True,
         uses_verifier=True,
     ),
 }
 
-OBSERVER_SCHEMA_VERSION = 2
-STRATEGY_SCHEMA_VERSION = 2
+OBSERVER_SCHEMA_VERSION = 3
+STRATEGY_SCHEMA_VERSION = 3
 SCHEDULE_POLICY = "balanced_ab_ba_v1"
 E1_PILOT_TASK_IDS: tuple[str, ...] = (
     "py-fix-failing-test",
@@ -141,6 +152,9 @@ STRICT_COMPARABILITY_FIELDS: tuple[str, ...] = (
     "reasoning_effort",
     "harness_dirty",
     "benchmark_mode",
+    "observer_schema_version",
+    "strategy_schema_version",
+    "strategy_instructions_hash",
 )
 SECONDARY_COMPARABILITY_FIELDS: tuple[str, ...] = (
     "harness_git_sha",
@@ -782,6 +796,11 @@ def build_experiment_fingerprint(
         "task_set_hash": task_set_hash or compute_task_set_hash(tasks),
         "prompt_hash": prompt_hash or compute_prompt_hash(tasks),
         "tools_hash": tools_hash or compute_tools_hash(),
+        "observer_schema_version": OBSERVER_SCHEMA_VERSION,
+        "strategy_schema_version": STRATEGY_SCHEMA_VERSION,
+        "strategy_instructions_hash": _sha256_json({
+            name: spec.instruction for name, spec in STRATEGIES.items()
+        }),
     }
     if hinfo.get("harness_artifact_sha256") is not None:
         fp["harness_artifact_sha256"] = hinfo["harness_artifact_sha256"]
@@ -952,6 +971,17 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "telemetry_unknown": 0,
             "telemetry_coverage": 0.0,
             "strategy_adherence_rate": None,
+            "compliant_runs": 0,
+            "non_compliant_runs": 0,
+            "unknown_adherence_runs": 0,
+            "compliant_subset": {
+                "runs": 0,
+                "passed_runs": 0,
+                "pass_rate": None,
+                "cost_per_successful_task": None,
+                "duration_p50_s": None,
+                "tokens_mean": None,
+            },
         }
 
     by_task: dict[str, list[dict[str, Any]]] = {}
@@ -992,6 +1022,45 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     adherence_flags = [
         bool(r["strategy_adhered"]) for r in records if isinstance(r.get("strategy_adhered"), bool)
     ]
+    compliant_recs = [r for r in records if r.get("strategy_adhered") is True]
+    non_compliant_count = sum(1 for r in records if r.get("strategy_adhered") is False)
+    unknown_adherence_count = total_runs - len(compliant_recs) - non_compliant_count
+
+    comp_passed = sum(1 for r in compliant_recs if r.get("passed"))
+    comp_costs = [
+        r for r in compliant_recs if _finite_nonnegative(r.get("cost_usd"))
+        and (r.get("fake") is True or r.get("cost_complete") is True)
+    ]
+    comp_total_cost = sum(float(r["cost_usd"]) for r in comp_costs) if comp_costs else None
+    comp_passed_cost = sum(1 for r in comp_costs if r.get("passed"))
+    comp_cost_per_success = (
+        round(comp_total_cost / comp_passed_cost, 6)
+        if comp_total_cost is not None and comp_passed_cost > 0
+        and len(comp_costs) == len(compliant_recs)
+        else None
+    )
+    comp_durations = [
+        float(r["duration_s"])
+        for r in compliant_recs
+        if isinstance(r.get("duration_s"), int | float)
+    ]
+    comp_toks = [
+        float(r["tokens"]["total_tokens"])
+        for r in compliant_recs
+        if isinstance(r.get("tokens"), dict)
+        and isinstance(r["tokens"].get("total_tokens"), int | float)
+    ]
+    compliant_subset = {
+        "runs": len(compliant_recs),
+        "passed_runs": comp_passed,
+        "pass_rate": round(comp_passed / len(compliant_recs), 4) if compliant_recs else None,
+        "cost_per_successful_task": comp_cost_per_success,
+        "cost_coverage": (
+            round(len(comp_costs) / len(compliant_recs), 4) if compliant_recs else None
+        ),
+        "duration_p50_s": _percentile(comp_durations, 0.50),
+        "tokens_mean": round(sum(comp_toks) / len(comp_toks), 1) if comp_toks else None,
+    }
 
     return {
         "runs": total_runs,
@@ -1018,6 +1087,10 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
             if adherence_flags
             else None
         ),
+        "compliant_runs": len(compliant_recs),
+        "non_compliant_runs": non_compliant_count,
+        "unknown_adherence_runs": unknown_adherence_count,
+        "compliant_subset": compliant_subset,
     }
 
 
@@ -1176,18 +1249,42 @@ def _strategy_adherence(observed: dict[str, Any], spec: StrategySpec) -> bool | 
     if observed.get("telemetry_status") == "unknown" or observed.get("subagents_spawned") is None:
         return None
     sub_count = int(observed.get("subagents_spawned") or 0)
+    branch_used = bool(observed.get("branch_used"))
     wt_used = bool(observed.get("worktree_used"))
-    swarm_used = bool(observed.get("swarm_used"))
-    verifier_used = bool(observed.get("verifier_used"))
+    legacy_swarm_used = bool(
+        observed.get("legacy_swarm_used")
+        if "legacy_swarm_used" in observed
+        else observed.get("swarm_used")
+    )
+    verified_review = bool(
+        observed.get("verified_review")
+        if "verified_review" in observed
+        else observed.get("verifier_used")
+    )
+    workers_spawned = observed.get("workers_spawned")
+    has_worker = (
+        (int(workers_spawned) > 0)
+        if isinstance(workers_spawned, int)
+        else (sub_count > 0 or branch_used)
+    )
     if spec.uses_swarm:
         if spec.uses_verifier:
-            return (swarm_used or sub_count > 0) and verifier_used
-        return swarm_used
+            return (has_worker or legacy_swarm_used) and verified_review
+        return legacy_swarm_used or branch_used
     if spec.uses_worktree:
         return sub_count > 0 and wt_used
     if spec.uses_subagent:
-        return sub_count > 0 and not wt_used and not swarm_used and not verifier_used
-    return sub_count == 0 and not swarm_used and not wt_used and not verifier_used
+        return (
+            sub_count > 0 and not wt_used and not legacy_swarm_used
+            and not verified_review and not observed.get("verifiers_spawned")
+        )
+    return (
+        sub_count == 0
+        and not branch_used
+        and not legacy_swarm_used
+        and not wt_used
+        and not verified_review
+    )
 
 
 def _unknown_observed(reason: str) -> dict[str, Any]:
@@ -1196,20 +1293,46 @@ def _unknown_observed(reason: str) -> dict[str, Any]:
         "telemetry_reason": reason,
         "observer_version": OBSERVER_SCHEMA_VERSION,
         "subagents_spawned": None,
+        "branch_used": None,
         "worktree_used": None,
+        "legacy_swarm_used": None,
         "swarm_used": None,
+        "verified_review": None,
         "verifier_used": None,
+        "workers_spawned": None,
+        "verifiers_spawned": None,
+        "review_targets_matched": None,
+        "verified_check_receipts": None,
+        "valid_approvals": None,
+        "valid_rejections": None,
+        "unverified_reviews": None,
+        "waived_reviews": None,
+        "parent_consumed": None,
+        "final_delivered": None,
+        "unverified_reasons": [reason],
     }
+
+
+def _receipt_is_valid(receipt: Any, revision: str) -> bool:
+    """仅接受由当前 verifier 运行时签发、同版本、有限枚举状态的检查回执。"""
+    return (
+        isinstance(receipt, dict)
+        and receipt.get("source") == "runtime_verification_report"
+        and isinstance(receipt.get("receipt_id"), str)
+        and bool(receipt["receipt_id"])
+        and receipt.get("workspace_revision") == revision
+        and receipt.get("status") in {"passed", "failed"}
+    )
 
 
 def _observe_strategy_from_session(
     session_id: str | None, *, sessions_dir: Path | None = None
 ) -> dict[str, Any]:
-    """从会话日志与审计结构提取实际观测到的执行策略指标。
+    """从会话日志与审计结构提取实际观测到的执行策略指标与独立验收闭环证据。
 
-    统一解析当前 ``branch/*`` 事件并保留旧 ``swarm/*``、``subagent/*`` 显式兼容；
-    会话缺失、空文件、JSONL 损坏或无有效事件时返回 ``telemetry_status="unknown"``，
-    绝不补造 0/False 作为策略合规证据。
+    严格区分普通 branch、worktree、旧 swarm 与有效独立 verifier review，不混淆策略类别；
+    不盲信模型自报 ``reran_checks=True``，要求独立检查回执/工具执行证据且工作区与修订匹配；
+    会话缺失、空文件、JSONL 损坏或无有效事件时返回 ``telemetry_status="unknown"``。
     """
     if not session_id:
         return _unknown_observed("missing_session_id")
@@ -1231,15 +1354,7 @@ def _observe_strategy_from_session(
 
         parsed_events = 0
         corrupt_lines = 0
-        spawned_ids: set[str] = set()
-        reviewer_targets: dict[str, str] = {}
-        review_events: list[dict[str, Any]] = []
-        execution_seen = False
-        legacy_sub_started = 0
-        worktree_used = False
-        swarm_used = False
-        verifier_used = False
-
+        events: list[dict[str, Any]] = []
         for line in raw_lines:
             try:
                 ev = json.loads(line)
@@ -1250,46 +1365,131 @@ def _observe_strategy_from_session(
                 corrupt_lines += 1
                 continue
             parsed_events += 1
+            events.append(ev)
+
+        if corrupt_lines > 0:
+            return _unknown_observed("corrupt_jsonl")
+
+        spawned_ids: set[str] = set()
+        worker_ids: set[str] = set()
+        verifier_ids: set[str] = set()
+        reviewer_targets: dict[str, str] = {}
+        branch_worktrees: dict[str, str] = {}
+        latest_revision: dict[str, str] = {}
+        review_events: list[tuple[int, dict[str, Any]]] = []
+
+        execution_seen = False
+        legacy_sub_started = 0
+        branch_used = False
+        worktree_used = False
+        legacy_swarm_used = False
+        parent_consumed = False
+        consumed_at: dict[str, int] = {}
+        final_delivered = False
+        final_revision: str | None = None
+        final_index = -1
+        last_branch_or_review_idx = -1
+
+        for idx, ev in enumerate(events):
             ev_type = str(ev.get("type") or "")
             if ev_type in {
                 "turn/completed",
                 "tool/executed",
                 "branch/spawned",
+                "branch/completed",
+                "branch/reviewed",
                 "subagent/started",
                 "subagent/completed",
             } or ev_type.startswith("swarm/"):
                 execution_seen = True
+
             if ev_type == "branch/spawned":
-                bid = str(ev.get("branch_id") or ev.get("child_id") or f"anon-{parsed_events}")
+                branch_used = True
+                last_branch_or_review_idx = idx
+                bid = str(ev.get("branch_id") or ev.get("child_id") or f"anon-{idx}")
                 spawned_ids.add(bid)
-                if ev.get("role") == "verifier" and ev.get("reviewer_of"):
-                    reviewer_targets[bid] = str(ev["reviewer_of"])
-                if ev.get("worktree_id") or ev.get("isolation") == "worktree":
+                role = str(ev.get("role") or "")
+                if role == "verifier":
+                    verifier_ids.add(bid)
+                    if ev.get("reviewer_of"):
+                        reviewer_targets[bid] = str(ev["reviewer_of"])
+                else:
+                    worker_ids.add(bid)
+                wt = ev.get("worktree_id")
+                if wt or ev.get("isolation") == "worktree":
                     worktree_used = True
-            elif ev_type == "branch/reviewed":
-                review_events.append(ev)
+                    if wt:
+                        branch_worktrees[bid] = str(wt)
+                rev = ev.get("workspace_revision") or ev.get("head_sha")
+                if rev:
+                    latest_revision[bid] = str(rev)
+
+            elif ev_type in {"branch/completed", "branch/revision", "worktree/updated"}:
+                if ev_type.startswith("branch/"):
+                    branch_used = True
+                last_branch_or_review_idx = idx
+                bid = str(ev.get("branch_id") or ev.get("child_id") or "")
+                rev = ev.get("workspace_revision") or ev.get("head_sha")
+                if bid and rev:
+                    latest_revision[bid] = str(rev)
+                if bid and ev.get("worktree_id"):
+                    branch_worktrees[bid] = str(ev["worktree_id"])
+                    worktree_used = True
+
+            elif ev_type in {"branch/reviewed", "branch/review_invalid"}:
+                branch_used = True
+                last_branch_or_review_idx = idx
+                review_events.append((idx, ev))
+
+            elif ev_type == "branch/consumed":
+                branch_used = True
+                if ev.get("caller") == "trunk" and ev.get("state") in {"completed", "idle"}:
+                    bid = str(ev.get("branch_id") or "")
+                    if bid:
+                        consumed_at[bid] = idx
+                        parent_consumed = True
+
             elif ev_type == "worktree/applied":
                 if not bool(ev.get("check_only", False)):
                     worktree_used = True
+                    parent_consumed = True
+
             elif ev_type == "subagent/started":
+                last_branch_or_review_idx = idx
                 bid = str(ev.get("branch_id") or ev.get("child_id") or ev.get("id") or "")
                 if bid:
                     spawned_ids.add(bid)
+                    worker_ids.add(bid)
                 else:
                     legacy_sub_started += 1
                 if ev.get("isolation") == "worktree" or ev.get("worktree_id"):
                     worktree_used = True
+
             elif ev_type == "subagent/completed":
+                last_branch_or_review_idx = idx
                 if ev.get("isolation") == "worktree" or isinstance(ev.get("worktree"), dict):
                     worktree_used = True
+
             elif ev_type.startswith("swarm/"):
-                swarm_used = True
+                legacy_swarm_used = True
+                last_branch_or_review_idx = idx
                 if "review" in ev_type:
-                    review_events.append(ev)
+                    review_events.append((idx, ev))
+
             elif ev_type == "tool/executed":
                 tool = str(ev.get("tool") or "")
                 if tool.startswith("swarm_"):
-                    swarm_used = True
+                    legacy_swarm_used = True
+
+            elif ev_type == "turn/completed":
+                if (
+                    last_branch_or_review_idx >= 0 and idx > last_branch_or_review_idx
+                    and ev.get("status") == "completed"
+                ):
+                    final_delivered = True
+                    final_index = idx
+                    final_revision = str(ev.get("workspace_revision") or "") or None
+
             elif ev_type == "message":
                 msg = ev.get("message")
                 if isinstance(msg, dict) and msg.get("role") == "assistant":
@@ -1297,22 +1497,133 @@ def _observe_strategy_from_session(
                         fn = tc.get("function") if isinstance(tc, dict) else None
                         tname = str((fn or {}).get("name") or "") if isinstance(fn, dict) else ""
                         if tname.startswith("swarm_"):
-                            swarm_used = True
+                            legacy_swarm_used = True
 
-        if not execution_seen or corrupt_lines > 0:
-            return _unknown_observed(
-                "corrupt_jsonl" if corrupt_lines > 0 else "no_execution_events"
-            )
-        verifier_used = any(
-            bool(ev.get("reviewer"))
-            and reviewer_targets.get(str(ev["reviewer"])) == str(ev.get("branch_id"))
-            and str(ev["reviewer"]) != str(ev.get("branch_id"))
-            and ev.get("invalid") is False
-            and ev.get("reran_checks") is True
-            and isinstance(ev.get("approve"), bool)
-            and not ev.get("review_items_waived")
-            for ev in review_events
+        if not execution_seen:
+            return _unknown_observed("no_execution_events")
+
+        # 逐条核验 branch/reviewed 事件的独立性、检查实证与工作区修订一致性
+        review_targets_matched = 0
+        verified_check_receipts = 0
+        valid_approvals = 0
+        valid_rejections = 0
+        unverified_reviews = 0
+        waived_reviews = 0
+        unverified_reasons: set[str] = set()
+        target_latest_valid_verdict: dict[str, tuple[bool, str, int]] = {}
+
+        for rev_idx, ev in review_events:
+            target_id = str(ev.get("branch_id") or "")
+            reviewer_id = str(ev.get("reviewer") or "")
+            approve_val = ev.get("approve")
+            target_latest_valid_verdict.pop(target_id, None)
+
+            if ev.get("review_items_waived"):
+                waived_reviews += 1
+                unverified_reviews += 1
+                unverified_reasons.add("review_waived")
+                continue
+
+            if not reviewer_id:
+                unverified_reviews += 1
+                unverified_reasons.add("missing_verifier")
+                continue
+
+            if reviewer_id == target_id:
+                unverified_reviews += 1
+                unverified_reasons.add("self_review")
+                continue
+
+            if reviewer_targets.get(reviewer_id) != target_id:
+                unverified_reviews += 1
+                unverified_reasons.add("review_target_mismatch")
+                continue
+
+            review_targets_matched += 1
+
+            if ev.get("invalid") is not False or not isinstance(approve_val, bool):
+                unverified_reviews += 1
+                unverified_reasons.add("review_invalid")
+                continue
+
+            if ev.get("reran_checks") is not True:
+                unverified_reviews += 1
+                unverified_reasons.add("missing_check_evidence")
+                continue
+
+            # Worktree 审阅当前未接入目标 checkout 的真实独立验证，拒绝跨树回执。
+            if branch_worktrees.get(target_id) or ev.get("worktree_id"):
+                unverified_reviews += 1
+                unverified_reasons.add("worktree_mismatch")
+                continue
+            reviewed_rev = str(ev.get("workspace_revision") or "")
+            if not ev.get("check_receipts"):
+                unverified_reviews += 1
+                unverified_reasons.add("missing_check_evidence")
+                continue
+            if not reviewed_rev or (
+                latest_revision.get(target_id) and latest_revision[target_id] != reviewed_rev
+            ):
+                unverified_reviews += 1
+                unverified_reasons.add("stale_workspace_revision")
+                continue
+            raw_receipts = ev.get("check_receipts")
+            inline: list[Any] = raw_receipts if isinstance(raw_receipts, list) else []
+            receipts = [r for r in inline if _receipt_is_valid(r, reviewed_rev)]
+            if not receipts:
+                unverified_reviews += 1
+                unverified_reasons.add("missing_check_evidence")
+                continue
+            # 不允许一个成功回执洗白同版本的失败；重新验收必须明确新版本。
+            if approve_val and (
+                len(receipts) != len(inline) or any(r["status"] != "passed" for r in receipts)
+            ):
+                unverified_reviews += 1
+                unverified_reasons.add("check_receipt_failed")
+                continue
+            verified_check_receipts += len({r["receipt_id"] for r in receipts})
+            if approve_val:
+                valid_approvals += 1
+            else:
+                valid_rejections += 1
+            target_latest_valid_verdict[target_id] = (approve_val, reviewed_rev, rev_idx)
+
+        approved_targets = [
+            tid for tid, (is_ok, _, _) in target_latest_valid_verdict.items() if is_ok
+        ]
+        rejected_without_reverify = [
+            tid for tid, (is_ok, _, _) in target_latest_valid_verdict.items() if not is_ok
+        ]
+        if rejected_without_reverify:
+            unverified_reasons.add("rejected_without_reverify")
+        if worker_ids - set(approved_targets):
+            unverified_reasons.add("workers_without_verified_review")
+        # 所有被派发的 worker 都要有验收及验收后的主线检索；不能靠最终文本冒充。
+        retrieved = all(
+            idx < consumed_at.get(tid, -1) < final_index
+            for tid, (ok, _, idx) in target_latest_valid_verdict.items() if ok
         )
+        stable_final = bool(final_revision) and all(
+            revision == final_revision
+            for ok, revision, _ in target_latest_valid_verdict.values() if ok
+        )
+        if not retrieved:
+            unverified_reasons.add("missing_parent_retrieval")
+        if not stable_final:
+            unverified_reasons.add("final_revision_unverified")
+
+        if not worker_ids and legacy_sub_started == 0 and not legacy_swarm_used:
+            unverified_reasons.add("missing_worker")
+        if not verifier_ids and not approved_targets:
+            unverified_reasons.add("missing_verifier")
+        if verifier_ids and not review_events:
+            unverified_reasons.add("missing_review")
+
+        verified_review = (
+            bool(worker_ids) and worker_ids <= set(approved_targets)
+            and not rejected_without_reverify and retrieved and stable_final and final_delivered
+        )
+        parent_consumed = (retrieved and bool(approved_targets)) or parent_consumed
 
         sub_count = len(spawned_ids) + legacy_sub_started
         try:
@@ -1328,20 +1639,79 @@ def _observe_strategy_from_session(
                 for k in ("total_tasks", "tasks_total", "agents", "members")
                 if isinstance(swarm_doc.get(k), int | float)
             ):
-                swarm_used = True
+                legacy_swarm_used = True
         except Exception:
             pass
+
+        if legacy_swarm_used and not verified_review and not review_events:
+            unverified_reasons.add("legacy_swarm_unverified")
 
         return {
             "telemetry_status": "known",
             "observer_version": OBSERVER_SCHEMA_VERSION,
             "subagents_spawned": sub_count,
+            "branch_used": branch_used,
             "worktree_used": worktree_used,
-            "swarm_used": swarm_used,
-            "verifier_used": verifier_used,
+            "legacy_swarm_used": legacy_swarm_used,
+            "swarm_used": legacy_swarm_used,
+            "verified_review": verified_review,
+            "verifier_used": verified_review,
+            "workers_spawned": len(worker_ids) + legacy_sub_started,
+            "verifiers_spawned": len(verifier_ids),
+            "review_targets_matched": review_targets_matched,
+            "verified_check_receipts": verified_check_receipts,
+            "valid_approvals": valid_approvals,
+            "valid_rejections": valid_rejections,
+            "unverified_reviews": unverified_reviews,
+            "waived_reviews": waived_reviews,
+            "parent_consumed": parent_consumed,
+            "final_delivered": final_delivered,
+            "unverified_reasons": [] if verified_review else sorted(unverified_reasons),
         }
     except Exception:
         return _unknown_observed("observer_error")
+
+
+def _evaluation_execution_spans(session_id: str | None, sessions_dir: Path) -> list[dict[str, Any]]:
+    """从根会话的真实准入/逻辑 stream 事件投影相对单调跨度。"""
+    if not session_id:
+        return []
+    from xsgent.agent.session import SessionStore
+
+    spans: list[dict[str, Any]] = []
+    try:
+        store = SessionStore(sessions_dir)
+        for event in store.read_events(session_id):
+            if event.get("type") != "llm/budget_admission":
+                continue
+            kind = event.get("kind")
+            if kind == "budget_wait":
+                start = event.get("wait_start_mono")
+                end = event.get("acquired_mono")
+                if end is None:
+                    end = event.get("released_mono")
+            elif kind == "logical_stream":
+                start, end = event.get("start_mono"), event.get("end_mono")
+            else:
+                continue
+            if not _finite_nonnegative(start) or not _finite_nonnegative(end) or end < start:
+                continue
+            span = {
+                key: event[key] for key in (
+                    "unit_id", "call_id", "parent_span_id", "outcome", "price_known",
+                    "model", "reasoning_effort", "context_window_tokens", "usage",
+                ) if key in event
+            }
+            span.update(kind=kind, start_ms=float(start) * 1000, end_ms=float(end) * 1000)
+            spans.append(span)
+    except (OSError, ValueError):
+        return []
+    if spans:
+        origin = min(span["start_ms"] for span in spans)
+        for span in spans:
+            span["start_ms"] -= origin
+            span["end_ms"] -= origin
+    return spans
 
 
 def _approval_counts_from_session(
@@ -1409,14 +1779,29 @@ def _fake_run_task(
     cost_usd = round(total_tokens * 0.000012, 6)
     asked = 1 if (digest[4] % 5 == 0) else 0
     denied = 1 if (asked and digest[5] % 3 == 0) else 0
+    is_branch = strategy.uses_subagent or strategy.uses_swarm
     observed = {
         "telemetry_status": "known",
         "synthetic": True,
         "observer_version": OBSERVER_SCHEMA_VERSION,
-        "subagents_spawned": (1 if (strategy.uses_subagent or strategy.uses_swarm) else 0),
+        "subagents_spawned": (2 if strategy.uses_verifier else (1 if is_branch else 0)),
+        "branch_used": is_branch,
         "worktree_used": strategy.uses_worktree,
-        "swarm_used": strategy.uses_swarm,
+        "legacy_swarm_used": False,
+        "swarm_used": False,
+        "verified_review": strategy.uses_verifier,
         "verifier_used": strategy.uses_verifier,
+        "workers_spawned": (1 if is_branch else 0),
+        "verifiers_spawned": (1 if strategy.uses_verifier else 0),
+        "review_targets_matched": (1 if strategy.uses_verifier else 0),
+        "verified_check_receipts": (1 if strategy.uses_verifier else 0),
+        "valid_approvals": (1 if strategy.uses_verifier else 0),
+        "valid_rejections": 0,
+        "unverified_reviews": 0,
+        "waived_reviews": 0,
+        "parent_consumed": is_branch,
+        "final_delivered": True,
+        "unverified_reasons": [],
     }
     return {
         "strategy": strategy.name,
@@ -1584,6 +1969,7 @@ def _real_run_task(
         observed = _observe_strategy_from_session(session_id, sessions_dir=sessions_dir)
         record["strategy_observed"] = observed
         record["strategy_adhered"] = _strategy_adherence(observed, strategy)
+        record["execution_spans"] = _evaluation_execution_spans(session_id, sessions_dir)
 
         answer = payload.get("result") or ""
         check = runner.run_check(task, workspace, answer)

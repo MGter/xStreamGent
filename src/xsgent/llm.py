@@ -985,11 +985,21 @@ class SpendBudget:
         init=False,
         repr=False,
     )
+    on_admission_event: Callable[[dict[str, Any]], None] | None = None
     _changed: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+    admission_events: list[dict[str, Any]] = field(default_factory=list, init=False, repr=False)
 
     @property
     def reserved(self) -> float:
         return sum(quote.upper_cost_usd for quote, _sent in self._outstanding.values())
+
+    def _emit_admission_event(self, payload: dict[str, Any]) -> None:
+        # 生产事件进入已有会话日志，不保留第二份无限增长的内存账本。
+        if self.on_admission_event is None:
+            self.admission_events.append(payload)
+        else:
+            with contextlib.suppress(Exception):
+                self.on_admission_event(payload)
 
     def _wake_waiters(self) -> None:
         # Rotate the event synchronously: no notification tasks or lost wake-up
@@ -998,16 +1008,110 @@ class SpendBudget:
         wake.set()
 
     @contextlib.asynccontextmanager
-    async def serial_admission(self) -> AsyncIterator[None]:
+    async def serial_admission(
+        self,
+        *,
+        unit_id: str | None = None,
+        call_id: str | None = None,
+        parent_span_id: str | None = None,
+        wait_reason: str = "spend_budget_serial_admission",
+    ) -> AsyncIterator[None]:
         """Unknown upper bound: preserve serialization even with future reserved calls."""
-        while True:
-            async with self.lock:
-                self.ensure_available()
-                if not self._outstanding:
-                    yield
-                    return
-                changed = self._changed
-            await changed.wait()
+        ctx_unit = ACTIVE_EXECUTION_UNIT.get() or {}
+        eff_unit = unit_id or ctx_unit.get("unit_id") or "root"
+        eff_parent = parent_span_id or ctx_unit.get("parent_span_id")
+        wait_start_mono = time.monotonic()
+        recorded = False
+        try:
+            while True:
+                async with self.lock:
+                    self.ensure_available()
+                    if not self._outstanding:
+                        acquired_mono = time.monotonic()
+                        wait_ms = round((acquired_mono - wait_start_mono) * 1000.0, 3)
+                        outcome = "settled"
+                        try:
+                            yield
+                        except (asyncio.CancelledError, GeneratorExit):
+                            outcome = "cancelled"
+                            raise
+                        except TimeoutError:
+                            outcome = "timeout"
+                            raise
+                        except Exception:
+                            outcome = "error"
+                            raise
+                        finally:
+                            released_mono = time.monotonic()
+                            held_ms = round((released_mono - acquired_mono) * 1000.0, 3)
+                            if outcome == "settled" and self.unknown:
+                                outcome = "unknown"
+                            recorded = True
+                            self._emit_admission_event(
+                                {
+                                    "kind": "budget_wait",
+                                    "unit_id": eff_unit,
+                                    "call_id": call_id,
+                                    "parent_span_id": eff_parent,
+                                    "wait_reason": wait_reason,
+                                    "wait_start_mono": wait_start_mono,
+                                    "acquired_mono": acquired_mono,
+                                    "released_mono": released_mono,
+                                    "wait_ms": wait_ms,
+                                    "held_ms": held_ms,
+                                    "outcome": outcome,
+                                    "budget_spent_usd": round(self.spent, 6),
+                                    "budget_limit_usd": round(self.limit, 6),
+                                    "budget_unknown": self.unknown,
+                                }
+                            )
+                        return
+                    changed = self._changed
+                await changed.wait()
+        except asyncio.CancelledError:
+            if not recorded:
+                cancel_mono = time.monotonic()
+                self._emit_admission_event(
+                    {
+                        "kind": "budget_wait",
+                        "unit_id": eff_unit,
+                        "call_id": call_id,
+                        "parent_span_id": eff_parent,
+                        "wait_reason": wait_reason,
+                        "wait_start_mono": wait_start_mono,
+                        "acquired_mono": None,
+                        "released_mono": cancel_mono,
+                        "wait_ms": round((cancel_mono - wait_start_mono) * 1000.0, 3),
+                        "held_ms": 0.0,
+                        "outcome": "cancelled",
+                        "budget_spent_usd": round(self.spent, 6),
+                        "budget_limit_usd": round(self.limit, 6),
+                        "budget_unknown": self.unknown,
+                    }
+                )
+            raise
+        except BudgetLimitError:
+            if not recorded:
+                err_mono = time.monotonic()
+                self._emit_admission_event(
+                    {
+                        "kind": "budget_wait",
+                        "unit_id": eff_unit,
+                        "call_id": call_id,
+                        "parent_span_id": eff_parent,
+                        "wait_reason": wait_reason,
+                        "wait_start_mono": wait_start_mono,
+                        "acquired_mono": None,
+                        "released_mono": err_mono,
+                        "wait_ms": round((err_mono - wait_start_mono) * 1000.0, 3),
+                        "held_ms": 0.0,
+                        "outcome": "unknown" if self.unknown else "error",
+                        "budget_spent_usd": round(self.spent, 6),
+                        "budget_limit_usd": round(self.limit, 6),
+                        "budget_unknown": self.unknown,
+                    }
+                )
+            raise
 
     @contextlib.asynccontextmanager
     async def verified_reservation(
@@ -1145,6 +1249,11 @@ class SpendBudget:
 
 ACTIVE_SPEND_BUDGET: contextvars.ContextVar[SpendBudget | None] = contextvars.ContextVar(
     "xsgent_active_spend_budget",
+    default=None,
+)
+
+ACTIVE_EXECUTION_UNIT: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "xsgent_active_execution_unit",
     default=None,
 )
 
@@ -1816,10 +1925,14 @@ class LLM:
         self._last_request_id = options.request_id
         budget = ACTIVE_SPEND_BUDGET.get()
         if budget is not None:
-            async with budget.serial_admission():
+            async with budget.serial_admission(call_id=options.request_id):
                 price = budget.price_for(
                     self.model_name, find_model_price(options.settings, self.model_name)
                 )
+                # 逻辑 stream 边界，不伪装为 SDK 实际出站或服务商物理 TTFT。
+                stream_start = time.monotonic()
+                first_output: float | None = None
+                measured_usage: dict[str, int] | None = None
                 completed = False
                 try:
                     async with contextlib.aclosing(
@@ -1839,8 +1952,13 @@ class LLM:
                         )
                     ) as stream:
                         async for event in stream:
+                            if first_output is None and isinstance(
+                                event, (TextDelta, ReasoningDelta, ToolCallDelta)
+                            ):
+                                first_output = time.monotonic()
                             if isinstance(event, TurnComplete):
-                                options.observation.usage(_observed_usage(event.usage))
+                                measured_usage = _observed_usage(event.usage)
+                                options.observation.usage(measured_usage)
                                 budget.charge(event.usage, price)
                                 if (options.observation.uncertain_extra_cost()
                                     or event.retry_count or event.param_fallback_count):
@@ -1851,6 +1969,28 @@ class LLM:
                     if not completed:
                         # 失败或取消可能已产生服务端费用但没有 usage，不继续假装余额精确。
                         budget.charge(None, price)
+                    settle_mono = time.monotonic()
+                    unit = ACTIVE_EXECUTION_UNIT.get() or {}
+                    budget._emit_admission_event({
+                        "kind": "logical_stream",
+                        "unit_id": unit.get("unit_id", "trunk"),
+                        "parent_span_id": unit.get("parent_span_id"),
+                        "call_id": options.request_id,
+                        "model": self.model_name,
+                        "reasoning_effort": getattr(options.settings, "reasoning_effort", None),
+                        "start_mono": stream_start,
+                        "end_mono": settle_mono,
+                        "first_output_mono": first_output,
+                        "outcome": "unknown" if budget.unknown else (
+                            "settled" if completed else "error"
+                        ),
+                        "price_known": bool(completed and not budget.unknown and measured_usage),
+                        "usage": measured_usage if completed else None,
+                        "context_window_tokens": (
+                            measured_usage.get("prompt_tokens")
+                            if measured_usage and not budget.unknown else None
+                        ),
+                    })
                     self._publish_observation(options)
             return
         try:

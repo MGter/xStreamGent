@@ -2501,6 +2501,8 @@ class BranchEngine:
         self, branch_id: str, *, reviewer: str, run_id: str | None,
         approve: bool, feedback: str = "", reason_class: ReviewReasonClass | None = None,
         reran_checks: bool | None = None, items: Sequence[ReviewItemVerdict] | None = None,
+        check_receipts: Sequence[dict[str, Any]] | None = None,
+        review_workspace_revision: str | None = None,
     ) -> dict[str, Any]:
         target = self.resolve(branch_id)
         verifier = self._by_branch_id.get(reviewer)
@@ -2517,6 +2519,8 @@ class BranchEngine:
         return self.submit_review(
             branch_id, reviewer=reviewer, approve=approve, feedback=feedback,
             reason_class=reason_class, reran_checks=reran_checks, items=items,
+            check_receipts=check_receipts,
+            review_workspace_revision=review_workspace_revision,
         )
 
     def submit_review(
@@ -2529,6 +2533,8 @@ class BranchEngine:
         reason_class: ReviewReasonClass | None = None,
         reran_checks: bool | None = None,
         items: Sequence[ReviewItemVerdict] | None = None,
+        check_receipts: Sequence[dict[str, Any]] | None = None,
+        review_workspace_revision: str | None = None,
     ) -> dict[str, Any]:
         """由 `branch_review` 工具调用：记录结构化验收结论，严禁自然语言推断。"""
         from xsgent.agent.branch.review_facts import validate_review_submission
@@ -2571,6 +2577,23 @@ class BranchEngine:
             )
             reviewer_handle.persist()
         self._review_seq += 1
+        # 当前生产 verifier 在共享工作区运行；独立 worktree 的检验证据
+        # 尚不能证明实际目标 checkout，保守不签发跨工作区回执。
+        workspace_revision = review_workspace_revision if target.worktree_id is None else None
+        normalized_receipts = [
+            {
+                "receipt_id": r["receipt_id"],
+                "status": r["status"],
+                "workspace_revision": workspace_revision,
+                "source": "runtime_verification_report",
+            }
+            for r in (check_receipts or ())
+            if workspace_revision
+            and r.get("source") == "runtime_verification_report"
+            and r.get("workspace_revision") == workspace_revision
+            and r.get("status") in {"passed", "failed"}
+            and isinstance(r.get("receipt_id"), str)
+        ]
         payload = {
             "branch_id": target.snapshot.branch_id,
             "reviewer": reviewer,
@@ -2582,6 +2605,9 @@ class BranchEngine:
             "items": [item.to_dict() for item in item_verdicts],
             "diff_lines_total": diff_lines_total,
             "failed_item_count": failed_item_count,
+            "worktree_id": target.snapshot.worktree_id,
+            "workspace_revision": workspace_revision,
+            "check_receipts": normalized_receipts,
             "review_items_waived": bool(
                 approve and target_items and not item_verdicts and not self.require_review_items
             ),

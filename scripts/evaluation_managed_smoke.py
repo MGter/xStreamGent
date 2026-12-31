@@ -252,6 +252,14 @@ def smoke(root: Path, bundle: Path | None):
                 and row.get("cost_complete") is True and row.get("usage_verified") is True
                 for row in records
             ), records
+            assert all(
+                {span["kind"] for span in row.get("execution_spans", ())}
+                >= {"budget_wait", "logical_stream"} for row in records
+            ), "installed runtime admission telemetry is missing"
+            evidence = _request(port, f"/api/evaluation/{live}/export")["evidence"]
+            assert len(evidence["attempts"]) == 12
+            assert all(a["event_topology"] for a in evidence["attempts"])
+            assert "provider_snapshot" not in evidence
             print(
                 f"installed real-mode synthetic provider: {len(records)} settled attempts; "
                 "exact installed artifact observed, cost/usage verified, pause/resume, no paid API",

@@ -223,12 +223,19 @@ def test_f4_benchmark_telemetry_schema_and_unknown_adherence(tmp_path: Path) -> 
         {"type": "branch/spawned", "branch_id": "b1", "worktree_id": "wt1"},
         {"type": "branch/spawned", "branch_id": "v1", "role": "verifier", "reviewer_of": "b1"},
         {
+            "type": "tool/executed",
+            "branch_id": "v1",
+            "tool": "pytest",
+            "ok": True,
+        },
+        {
             "type": "branch/reviewed",
             "branch_id": "b1",
             "reviewer": "v1",
             "approve": True,
             "invalid": False,
             "reran_checks": True,
+            "check_receipts": [{"receipt_id": "chk-1", "command": "pytest", "exit_code": 0}],
         },
         {"type": "worktree/applied", "worktree_id": "wt1"},
     ]
@@ -236,9 +243,10 @@ def test_f4_benchmark_telemetry_schema_and_unknown_adherence(tmp_path: Path) -> 
     obs = pb._observe_strategy_from_session("s-f4", sessions_dir=tmp_path)
     assert obs["telemetry_status"] == "known"
     assert obs["subagents_spawned"] == 2
-    assert obs["verifier_used"] is True
+    # Generic worktree review without same-checkout runtime evidence cannot prove compliance.
+    assert obs["verifier_used"] is False
     assert obs["worktree_used"] is True
-    assert pb._strategy_adherence(obs, spec) is True
+    assert pb._strategy_adherence(obs, spec) is False
 
     # Summary reports telemetry coverage
     summary = pb.summarize_strategy(

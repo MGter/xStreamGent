@@ -9,7 +9,7 @@
 | 版本 | 状态 |
 | --- | --- |
 | [v0.30.0 正式 Release](https://github.com/MGter/xStreamGent/releases/latest) | 已发布的稳定安装包 |
-| **v0.40.0** 开发主线 | 评测定价、脱敏导出与安全删除，尚未正式发布；上一代码基线 [v0.39.2 CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52891320725) |
+| **v0.41.0** 开发主线 | E1 契约、验收证据与预算等待剖析，尚未正式发布；上一评测基线 [v0.40.0 CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52894039760) |
 
 ## 快速开始
 

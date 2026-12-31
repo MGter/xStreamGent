@@ -27,6 +27,32 @@ _LAYERING_TEST = "tests/test_layering.py"
 _VERSION_FILES = ("pyproject.toml", "src/xsgent/__init__.py")
 
 
+def verification_revision(root: Path) -> str | None:
+    """仅在完整可观测工作树上签发验证版本；限制/失败不能冒充相同版本。"""
+    from xsgent.agent.branch.handoff import collect_worktree_state
+    from xsgent.agent.git_state import GitStateError
+
+    try:
+        state = collect_worktree_state(root)
+        if state.get("supported") and not state.get("limitations") and not state.get("missing"):
+            head, dirty = state.get("head"), state.get("dirty_digest")
+            if isinstance(head, str) and head and isinstance(dirty, str) and dirty:
+                return f"{head}:{dirty}"
+    except (OSError, RuntimeError, ValueError, GitStateError):
+        pass
+    return None
+
+
+def is_independent_test_command(command: str) -> bool:
+    """仅接受单条实际测试命令，排除帮助/版本/收集/复合 shell 的假证明。"""
+    from xsgent.status import classify_verify_level
+
+    if any(mark in command for mark in (";", "&&", "||", "|", "\n", "…", "--version",
+                                        "--help", "--collect-only", "--co", "--list-tests")):
+        return False
+    return classify_verify_level(command) in {"L3", "L4"}
+
+
 def _read_text(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8", errors="replace")

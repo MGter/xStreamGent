@@ -226,6 +226,7 @@ from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数�
 )
 from xsgent.errors import classify_error  # 工具异常三分类（可重试/不可重试/需要人工介入)
 from xsgent.llm import (  # 模型客户端和流式事件类型
+    ACTIVE_EXECUTION_UNIT,
     ACTIVE_SPEND_BUDGET,
     LLM,
     AssistantTurn,
@@ -1920,8 +1921,17 @@ class Agent:
                     self._max_budget_usd,
                     lambda usage, price: calculate_cost(usage, price).total_cost,
                     self._model_price,
+                    on_admission_event=lambda payload: session.record_telemetry(
+                        "llm/budget_admission", payload,
+                    ),
                 )
             )
+        final_review_revision: str | None = None
+        execution_unit_token = ACTIVE_EXECUTION_UNIT.set({
+            "unit_id": self._branch_id or "trunk",
+            # turn_id is not a span ID; do not invent a dependency edge.
+            "turn_id": acc.turn_id,
+        })
         self._turn_cost_usd = 0.0
         try:
             if session.depth == 0:
@@ -1975,6 +1985,15 @@ class Agent:
                 raise AgentError(
                     budget.message(), status=TurnStatus.MAX_TURNS, error_code="BUDGET_EXCEEDED"
                 )
+            if (
+                session.depth == 0 and budget_token is not None and self._branch_engine is not None
+                and self._registry.remote is None
+            ):
+                from xsgent.agent.branch.review_facts import verification_revision
+
+                final_review_revision = await asyncio.to_thread(
+                    verification_revision, self._registry.root,
+                )
             claim_outcome = "completed"
         except asyncio.CancelledError:
             turn_status = TurnStatus.CANCELLED
@@ -1995,6 +2014,7 @@ class Agent:
             )
             raise
         finally:
+            ACTIVE_EXECUTION_UNIT.reset(execution_unit_token)
             if session.depth == 0:
                 self._current_trunk_goal = None
             if budget_token is not None:
@@ -2030,6 +2050,8 @@ class Agent:
                 "usage_delta": usage_to_dict(usage_delta),
                 "harness": self._harness_dict(session),
             }
+            if final_review_revision:
+                summary["workspace_revision"] = final_review_revision
             if git_net_diff is not None:
                 summary["git_net_diff"] = git_net_diff
             if turn_status is TurnStatus.CANCELLED:
@@ -4024,6 +4046,18 @@ class Agent:
             else self._features.hooks
         )
         meta = ToolExecMeta()
+        # 独立评测回执来自实际 shell 验证与前后工作树版本，绝不接受模型自报。
+        receipt_revision_before: str | None = None
+        receipt_revision: str | None = None
+        if (
+            self._branch_role_kind == "verifier" and call.name == "run_command"
+            and ACTIVE_SPEND_BUDGET.get() is not None and self._registry.remote is None
+        ):
+            from xsgent.agent.branch.review_facts import verification_revision
+
+            receipt_revision_before = await asyncio.to_thread(
+                verification_revision, self._registry.root,
+            )
         meta.discovery = discovery
         tool = self._registry.get(call.name)
         if tool is not None:
@@ -4209,6 +4243,20 @@ class Agent:
                         f"\n\n错误：PostToolUse 钩子执行异常（{kind.value}）："
                         f"{type(exc).__name__}: {exc}。工具可能已执行，请先检查目标状态。"
                     )
+            if receipt_revision_before and meta.cmd is not None and meta.cmd.is_verify:
+                from xsgent.agent.branch.review_facts import (
+                    is_independent_test_command,
+                    verification_revision,
+                )
+
+                if (
+                    is_independent_test_command(meta.cmd.command_preview)
+                    and not meta.cmd.background and not meta.cmd.timed_out
+                    and meta.cmd.exit_code is not None and not meta.cmd.masked_failure
+                ):
+                    after = await asyncio.to_thread(verification_revision, self._registry.root)
+                    if after == receipt_revision_before:
+                        receipt_revision = after
         except asyncio.CancelledError:
             meta.status = ToolStatus.CANCELLED
             meta.reason_code = ReasonCode.CANCELLED
@@ -4273,6 +4321,7 @@ class Agent:
             pre_hook_ms=pre_hook_ms,
             post_hook_ms=post_hook_ms,
             tool_result=outcome,
+            receipt_revision=receipt_revision,
         )
         level = (
             logging.WARNING
@@ -4341,6 +4390,7 @@ class Agent:
         pre_hook_ms: int,
         post_hook_ms: int,
         tool_result: ToolResult | None = None,
+        receipt_revision: str | None = None,
     ) -> None:
         acc = self._active_turn
         if acc is not None:
@@ -4443,6 +4493,10 @@ class Agent:
                     "changed_files": list(self._turn_edited_paths),
                     "workspace_version": self._workspace_version(),
                     "incomplete": cmd.command_preview.endswith("…"),
+                    # 仅当前 verifier run 的可信前后版本检查能签发回执。
+                    **({"receipt_revision": receipt_revision,
+                        "branch_run_id": self._branch_run_id}
+                       if receipt_revision and self._branch_run_id else {}),
                 },
             )
 
@@ -5054,6 +5108,17 @@ class Agent:
                     caller_branch_id=caller,
                     interruptible=True,
                 )
+                if caller == "trunk":
+                    for row in res.get("reached", []):
+                        if (
+                            row.get("state") in {"completed", "idle"}
+                            and row.get("last_review_approved") is True
+                        ):
+                            session.record_telemetry("branch/consumed", {
+                                "branch_id": row.get("branch_id"),
+                                "state": row.get("state"),
+                                "caller": "trunk",
+                            })
                 return json.dumps(res, ensure_ascii=False, indent=2)
 
             if call.name == BRANCH_STOP_TOOL:
@@ -5116,6 +5181,27 @@ class Agent:
                     if args.items
                     else None
                 )
+                revision: str | None = None
+                receipts: list[dict[str, Any]] = []
+                if ACTIVE_SPEND_BUDGET.get() is not None and self._registry.remote is None:
+                    from xsgent.agent.branch.review_facts import verification_revision
+
+                    revision = await asyncio.to_thread(verification_revision, self._registry.root)
+                    if revision and self._branch_run_id:
+                        for report in session._verification_reports:
+                            if (
+                                report.get("branch_run_id") == self._branch_run_id
+                                and report.get("receipt_revision") == revision
+                                and report.get("status") in {"passed", "failed"}
+                                and not report.get("incomplete")
+                                and report.get("report_id")
+                            ):
+                                receipts.append({
+                                    "receipt_id": str(report["report_id"]),
+                                    "status": report["status"],
+                                    "workspace_revision": revision,
+                                    "source": "runtime_verification_report",
+                                })
                 return json.dumps(
                     engine.submit_run_review(
                         args.branch_id,
@@ -5126,6 +5212,8 @@ class Agent:
                         reason_class=args.reason_class,
                         reran_checks=args.reran_checks,
                         items=review_items,
+                        check_receipts=receipts,
+                        review_workspace_revision=revision,
                     ),
                     ensure_ascii=False,
                     indent=2,
