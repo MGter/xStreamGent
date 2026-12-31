@@ -117,7 +117,7 @@ def test_packaged_mode_no_unverified_evaluator(tmp_path, monkeypatch):
     monkeypatch.setattr(evaluation, "_source_repo", lambda: None)
     control = EvaluationControl(tmp_path)
     assert not control.snapshot()["available"]
-    with pytest.raises(EvaluationError, match="源码"):
+    with pytest.raises(EvaluationError, match="评测器"):
         control.start({"id": uuid.uuid4().hex, "mode": "fake"})
 
 

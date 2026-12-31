@@ -1505,3 +1505,21 @@ def test_version_reports_current_package_without_model_configuration() -> None:
     result = CliRunner().invoke(cli.main, ["--version"])
     assert result.exit_code == 0
     assert result.output.strip() == f"xsgent, version {__version__}"
+
+
+async def test_cli_turn_preserves_budget_and_max_turns(tmp_path, monkeypatch):
+    """CLI run --max-budget-usd must reach the actual unlocked turn, not TypeError."""
+    seen: dict[str, Any] = {}
+
+    async def unlocked(*args: Any, **kwargs: Any):
+        seen.update(kwargs)
+        return "synthetic"
+
+    monkeypatch.setattr(cli.turns, "run_agent_turn_unlocked", unlocked)
+    session = SessionStore(tmp_path).create(tmp_path)
+    assert await cli._run_agent_turn(
+        _settings(), "synthetic", cast(Any, None), session, cast(Any, None),
+        max_turns_override=7, max_budget_usd=0.5,
+    ) == "synthetic"
+    assert seen["max_turns_override"] == 7
+    assert seen["max_budget_usd"] == 0.5

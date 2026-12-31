@@ -206,8 +206,15 @@ async def _run_agent_turn_unlocked(
     output_schema: dict[str, Any] | None = None,
     read_only_turn: bool = False,
     request_id: str = "",
+    max_turns_override: int | None = None,
+    max_budget_usd: float | None = None,
 ) -> str | None:
     """无租约回合执行（委托 :func:`xsgent.app.turns.run_agent_turn_unlocked`）。"""
+    limits: dict[str, Any] = {}
+    if max_turns_override is not None:
+        limits["max_turns_override"] = max_turns_override
+    if max_budget_usd is not None:
+        limits["max_budget_usd"] = max_budget_usd
     return await turns.run_agent_turn_unlocked(
         settings,
         question,
@@ -226,6 +233,7 @@ async def _run_agent_turn_unlocked(
         request_id=request_id,
         llm_cls=LLM,
         is_interactive=_stdin_is_interactive,
+        **limits,
     )
 
 

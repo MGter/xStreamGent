@@ -18,6 +18,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from xsgent import __version__
+from xsgent.agent.evaluation_identity import (
+    EvaluationIdentityError,
+    installed_evaluation_dir,
+    verify_installed_artifact,
+)
 from xsgent.agent.git_state import run_internal_git
 from xsgent.agent.process_environment import build_launcher_env
 from xsgent.agent.storage.locks import hold_io_lock
@@ -84,6 +90,26 @@ def _source_sha(repo: Path, *, clean: bool) -> str:
     return sha
 
 
+def _evaluation_assets() -> tuple[Path, Path | None]:
+    repo = _source_repo()
+    if repo is not None:
+        return repo / "evals", repo
+    bundled = installed_evaluation_dir()
+    if bundled is None:
+        raise EvaluationError("当前安装缺少可验证评测器，请更新完整安装包")
+    return bundled, None
+
+
+def _identity(*, clean: bool) -> dict[str, Any]:
+    _, repo = _evaluation_assets()
+    if repo is not None:
+        return {"sha": _source_sha(repo, clean=clean), "artifact_sha256": None}
+    try:
+        return {"sha": None, "artifact_sha256": verify_installed_artifact()}
+    except EvaluationIdentityError as exc:
+        raise EvaluationError("当前安装产物校验失败，请重新安装可信版本") from exc
+
+
 def _prices() -> list[dict[str, Any]]:
     # 与真实 paired runner 精确 model key 定价一致；不读取/展示认证信息。
     try:
@@ -117,6 +143,7 @@ class EvaluationControl:
         self._children: dict[str, subprocess.Popen] = {}
         self._children_lock = threading.Lock()
         self._closing = False
+        self._availability: tuple[bool, str, str] | None = None
 
     def _ensure(self) -> None:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -199,6 +226,7 @@ class EvaluationControl:
         return {
             "id": job["id"], "mode": job.get("mode"), "phase": job.get("phase"),
             "status": status, "created_at": job.get("created_at"), "sha": job.get("sha"),
+            "artifact_sha256": job.get("artifact_sha256"), "version": job.get("version"),
             "model": job.get("model"), "effort": job.get("effort"),
             "reason": job.get("reason") or guard.get("stop_reason"),
             "reviewed": bool(job.get("reviewed")),
@@ -237,7 +265,15 @@ class EvaluationControl:
         }
 
     def snapshot(self) -> dict[str, Any]:
-        available = _source_repo() is not None
+        if self._availability is None:
+            try:
+                _, repo = _evaluation_assets()
+                if repo is None:
+                    _identity(clean=False)
+                self._availability = (True, "source" if repo is not None else "wheel", "")
+            except EvaluationError as exc:
+                self._availability = (False, "unavailable", str(exc))
+        available, install_kind, unavailable_reason = self._availability
         busy = self.is_busy()
         try:
             prices = _prices() if available else []
@@ -245,6 +281,7 @@ class EvaluationControl:
             prices = []
         return {
             "available": available, "busy": busy, "prices": prices,
+            "install_kind": install_kind, "unavailable_reason": unavailable_reason,
             "jobs": [self._summary(job) for job in self._jobs()],
         }
 
@@ -252,9 +289,7 @@ class EvaluationControl:
         # 调用方持有准入锁；关闭与启动不能交错。
         if self._closing:
             raise EvaluationError("评测服务正在停止")
-        repo = _source_repo()
-        if repo is None:
-            raise EvaluationError("当前安装不含可验证的源码评测器")
+        assets, repo = _evaluation_assets()
         job.update(status="queued", reason=None, queued_at=time.time())
         (path / "pause").unlink(missing_ok=True)
         _write(path / "job.json", job)
@@ -263,6 +298,9 @@ class EvaluationControl:
         env["XSGENT_HOME"] = str(self.home)
         env.pop("XSGENT_EVAL_CMD", None)
         env.pop("XSGENT_PRICE_SNAPSHOT", None)
+        for key in ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSTARTUP"):
+            env.pop(key, None)
+        env["PYTHONNOUSERSITE"] = "1"
         flags: dict[str, Any] = (
             {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
             if sys.platform == "win32" else {}
@@ -270,7 +308,7 @@ class EvaluationControl:
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-m", "xsgent.app.evaluation", job["id"]],
-                cwd=repo, env=env, stdin=subprocess.PIPE,
+                cwd=repo if repo is not None else assets, env=env, stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags,
             )
         except OSError as exc:
@@ -336,9 +374,6 @@ class EvaluationControl:
             return fn(*args, **kwargs)
 
     def start(self, payload: dict[str, Any]) -> dict[str, Any]:
-        repo = _source_repo()
-        if repo is None:
-            raise EvaluationError("正式安装包暂不包含可验证源码，请使用源码安装运行评测")
         mode = payload.get("mode")
         if mode not in ("preflight", "fake", "live"):
             raise EvaluationError("未知评测模式")
@@ -347,7 +382,8 @@ class EvaluationControl:
             raise EvaluationError("缺少有效操作 ID")
         job: dict[str, Any] = {
             "id": job_id, "mode": mode, "phase": "pilot" if mode == "live" else "full",
-            "created_at": time.time(), "sha": _source_sha(repo, clean=mode == "live"),
+            "created_at": time.time(), "version": __version__,
+            **_identity(clean=mode == "live"),
             "planned": 60 if mode != "preflight" else 0,
         }
         if mode == "live":
@@ -427,6 +463,10 @@ class EvaluationControl:
             if not view["resumable"]:
                 raise EvaluationError("当前评测不能安全续跑，请核对检查点")
             if job["mode"] == "live":
+                if _identity(clean=True) != {
+                    "sha": job.get("sha"), "artifact_sha256": job.get("artifact_sha256"),
+                }:
+                    raise EvaluationError("安装产物或源码版本已变化，请新建评测")
                 if any(
                     other.get("mode") == "live" and other.get("status") == "interrupted"
                     and not other.get("reviewed") for other in self._jobs()
@@ -445,9 +485,9 @@ class EvaluationControl:
             return self._summary(job)
 
 
-def _load_paired(repo: Path) -> Any:
+def _load_paired(assets: Path) -> Any:
     name = "xsgent_web_paired_benchmark"
-    spec = importlib.util.spec_from_file_location(name, repo / "evals" / "paired_benchmark.py")
+    spec = importlib.util.spec_from_file_location(name, assets / "paired_benchmark.py")
     if spec is None or spec.loader is None:
         raise EvaluationError("评测器不可用")
     module = importlib.util.module_from_spec(spec)
@@ -457,14 +497,13 @@ def _load_paired(repo: Path) -> Any:
 
 
 def _execute(path: Path, job: dict[str, Any]) -> None:
-    repo = _source_repo()
-    if repo is None:
-        raise EvaluationError("评测器不可用")
-    if _source_sha(repo, clean=job["mode"] == "live") != job["sha"]:
-        raise EvaluationError("源码版本已变化")
+    assets, _ = _evaluation_assets()
+    identity = _identity(clean=job["mode"] == "live")
+    if identity != {"sha": job.get("sha"), "artifact_sha256": job.get("artifact_sha256")}:
+        raise EvaluationError("源码或安装产物身份已变化")
     if job["mode"] == "live" and job["price"] not in _prices():
         raise EvaluationError("模型定价已变化")
-    paired = _load_paired(repo)
+    paired = _load_paired(assets)
     runner = paired._load_eval_runner()
     pause = (path / "pause").exists
     if job["mode"] == "preflight":

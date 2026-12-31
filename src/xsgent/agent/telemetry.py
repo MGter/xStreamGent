@@ -131,15 +131,37 @@ def _cached_harness_fingerprint() -> tuple[str, str | None, bool, str | None]:
     return (__version__, sha, dirty, src_hash)
 
 
+@functools.lru_cache(maxsize=1)
+def _cached_wheel_identity() -> str | None:
+    from xsgent.agent.evaluation_identity import (
+        EvaluationIdentityError,
+        installed_evaluation_dir,
+        verify_installed_artifact,
+    )
+
+    if installed_evaluation_dir() is None:
+        return None
+    try:
+        return verify_installed_artifact()
+    except EvaluationIdentityError:
+        return None
+
+
 def harness_fingerprint() -> dict[str, Any]:
     """进程级缓存的 Harness 版本指纹（含 dirty 与源码 diff 哈希，返回副本防原地修改）。"""
     version, sha, dirty, src_hash = _cached_harness_fingerprint()
-    return {
+    fp = {
         "xsgent_version": version,
         "harness_git_sha": sha,
         "harness_dirty": dirty,
         "harness_source_hash": src_hash,
     }
+    # Installed wheel identity is a content digest, never a fabricated commit.
+    if sha is None:
+        artifact = _cached_wheel_identity()
+        if artifact is not None:
+            fp["harness_artifact_sha256"] = artifact
+    return fp
 
 
 class TurnStatus(StrEnum):

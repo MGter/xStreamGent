@@ -5,7 +5,7 @@
 
 ## 快速开始
 
-源码 Web 工作台支持 Project 列表下方的独立[评测 Session](../docs/usage.md#web-评测-session)：免费预检、模拟配对和需明确预算确认的真实 E1 试点。与下方 CLI 共用运行器。
+源码及 v0.39.1 起经校验的 wheel Web 工作台支持 Project 列表下方的独立[评测 Session](../docs/usage.md#web-评测-session)：免费预检、模拟配对和需明确预算确认的真实 E1 试点。与下方 CLI 共用运行器。
 
 ```bash
 # 不调用模型：校验任务文件；检查脚本必须对参考解通过、对初始文件失败

@@ -934,3 +934,19 @@ def test_operator_pause_at_settled_boundary(tmp_path: Path) -> None:
     assert report["budget_guard"]["completed_attempts"] == 1
     assert report["budget_guard"]["in_flight"] is None
     assert report["budget_guard"]["stop_reason"] == "operator_paused"
+
+
+def test_installed_identity_not_confused_with_git_sha():
+    paired = _load_paired_benchmark()
+    artifact = "a" * 64
+    fp = {"harness_git_sha": None, "harness_artifact_sha256": artifact}
+    assert paired._observed_identity_matches(
+        fp, {"observed_harness_sha": None, "observed_harness_artifact_sha256": artifact}
+    )
+    assert not paired._observed_identity_matches(
+        fp, {"observed_harness_sha": artifact, "observed_harness_artifact_sha256": None}
+    )
+    assert not paired._observed_identity_matches(
+        fp, {"observed_harness_sha": None, "observed_harness_artifact_sha256": "b" * 64}
+    )
+    assert paired.check_comparability(fp, {"harness_git_sha": "a" * 40})

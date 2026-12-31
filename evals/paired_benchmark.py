@@ -46,7 +46,12 @@ from urllib.parse import urlsplit
 
 EVALS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVALS_DIR.parent
-RESULTS_DIR = EVALS_DIR / "results"
+if (EVALS_DIR / "bundle-files.json").is_file():
+    from xsgent.paths import xsgent_home
+
+    RESULTS_DIR = xsgent_home() / "evaluations" / "cli-results"
+else:
+    RESULTS_DIR = EVALS_DIR / "results"
 MAX_CHECK_OUTPUT = 2000
 WILSON_Z_95 = 1.959963984540054
 
@@ -206,6 +211,7 @@ def _read_harness_git_info() -> dict[str, Any]:
             "harness_git_sha": fp.get("harness_git_sha"),
             "harness_dirty": bool(fp.get("harness_dirty", False)),
             "harness_source_hash": fp.get("harness_source_hash"),
+            "harness_artifact_sha256": fp.get("harness_artifact_sha256"),
         }
     except Exception:
         return {
@@ -233,7 +239,7 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
 
 
 def _probe_live_harness(command: Sequence[str]) -> dict[str, Any]:
-    """Verify the actual interpreter's editable checkout without a model call.
+    """Verify the actual interpreter's source checkout or installed artifact without a model call.
 
     Arbitrary wrapper commands cannot reliably identify the code they execute.
     Require a Python executable with the exact -m xsgent entry point.
@@ -249,16 +255,23 @@ from pathlib import Path
 from xsgent.agent import telemetry
 from xsgent.agent.git_state import run_internal_git
 root = Path(telemetry.__file__).resolve().parents[3]
-sha = run_internal_git(root, "rev-parse", "HEAD", timeout=5)
-status = run_internal_git(
-    root, "status", "--porcelain", "--untracked-files=all", "--", "src/",
-    timeout=5, disable_filters=True,
-)
-if sha.returncode != 0 or status.returncode != 0:
-    raise RuntimeError("unverified checkout")
 fp = telemetry.harness_fingerprint()
-fp["harness_git_sha"] = sha.stdout.strip()
-fp["harness_dirty"] = bool(status.stdout.strip())
+if (root / ".git").exists():
+    sha = run_internal_git(root, "rev-parse", "HEAD", timeout=5)
+    status = run_internal_git(
+        root, "status", "--porcelain", "--untracked-files=all", "--", "src/",
+        timeout=5, disable_filters=True,
+    )
+    if sha.returncode != 0 or status.returncode != 0:
+        raise RuntimeError("unverified checkout")
+    fp["harness_git_sha"] = sha.stdout.strip()
+    fp["harness_dirty"] = bool(status.stdout.strip())
+else:
+    from xsgent.agent.evaluation_identity import verify_installed_artifact
+    # Fresh verification per dispatch, not telemetry's process-local snapshot.
+    fp["harness_artifact_sha256"] = verify_installed_artifact()
+    fp["harness_git_sha"] = None
+    fp["harness_dirty"] = False
 from xsgent.agent.tools import build_default_registry
 with tempfile.TemporaryDirectory(prefix="xsgent-eval-tools-") as tmp:
     schemas = build_default_registry(Path(tmp)).schemas()
@@ -270,7 +283,7 @@ print(json.dumps(fp))
     try:
         with tempfile.TemporaryDirectory(prefix="xsgent-eval-probe-") as tmp:
             result = subprocess.run(
-                [str(executable), "-c", probe],
+                [str(executable), "-I", "-c", probe],
                 cwd=tmp,
                 capture_output=True,
                 text=True,
@@ -280,14 +293,20 @@ print(json.dumps(fp))
             )
         info = json.loads(result.stdout.strip().splitlines()[-1])
     except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
-        raise ValueError("真实评测无法验证被测 Harness 源码版本") from exc
+        raise ValueError("真实评测无法验证被测 Harness 源码或安装产物") from exc
+    sha = info.get("harness_git_sha") if isinstance(info, dict) else None
+    artifact = info.get("harness_artifact_sha256") if isinstance(info, dict) else None
+    git_ok = isinstance(sha, str) and len(sha) in (40, 64) and all(
+        ch in "0123456789abcdef" for ch in sha.lower()
+    )
+    wheel_ok = sha is None and isinstance(artifact, str) and len(artifact) == 64 and all(
+        ch in "0123456789abcdef" for ch in artifact
+    )
     if (
-        not isinstance(info, dict)
-        or not isinstance(info.get("harness_git_sha"), str)
-        or len(info["harness_git_sha"]) not in (40, 64)
-        or info.get("harness_dirty") is not False
+        not isinstance(info, dict) or info.get("harness_dirty") is not False
+        or not (git_ok or wheel_ok)
     ):
-        raise ValueError("真实评测被测 Harness 必须是可验证的干净 Git 签出")
+        raise ValueError("真实评测需要干净 Git 签出或已校验的安装产物")
     return info
 
 
@@ -301,6 +320,8 @@ def _finite_nonnegative(value: Any) -> TypeGuard[int | float]:
 
 
 def _read_evaluator_sha() -> str | None:
+    if (EVALS_DIR / "bundle-files.json").is_file():
+        return None
     try:
         from xsgent.agent.git_state import run_internal_git
 
@@ -655,6 +676,8 @@ def build_experiment_fingerprint(
         "prompt_hash": prompt_hash or compute_prompt_hash(tasks),
         "tools_hash": tools_hash or compute_tools_hash(),
     }
+    if hinfo.get("harness_artifact_sha256") is not None:
+        fp["harness_artifact_sha256"] = hinfo["harness_artifact_sha256"]
     if schedule_policy is not None:
         fp["schedule_policy"] = schedule_policy
     if order_hash is not None:
@@ -688,6 +711,15 @@ def _split_comparability(
             reasons.append(f"{key} 不一致：{va!r} vs {vb!r}")
     if fp_a.get("evaluator_source_hash") != fp_b.get("evaluator_source_hash"):
         reasons.append("evaluator_source_hash 不一致")
+    artifact_a = fp_a.get("harness_artifact_sha256")
+    artifact_b = fp_b.get("harness_artifact_sha256")
+    if bool(artifact_a) != bool(artifact_b):
+        reasons.append("源码与已安装产物是不同身份，不可直接混作对照")
+    elif artifact_a and artifact_a != artifact_b:
+        if allow_commit_diff:
+            independent_vars.append("harness_artifact_sha256（实验自变量）不同")
+        else:
+            reasons.append("harness_artifact_sha256 不一致")
     either_dirty = bool(fp_a.get("harness_dirty") or fp_b.get("harness_dirty"))
     if fp_a.get("harness_source_hash") != fp_b.get("harness_source_hash"):
         if either_dirty:
@@ -1397,6 +1429,7 @@ def _real_run_task(
         session_id = payload.get("session_id")
         sessions_dir = home / "sessions"
         record["observed_harness_sha"] = None
+        record["observed_harness_artifact_sha256"] = None
         record["observed_main_models"] = []
         if isinstance(session_id, str) and session_id:
             from xsgent.agent.session import SessionStore
@@ -1407,6 +1440,9 @@ def _real_run_task(
                 for event in store.read_events(session_id):
                     if event.get("type") == "meta":
                         record["observed_harness_sha"] = event.get("harness_git_sha")
+                        record["observed_harness_artifact_sha256"] = event.get(
+                            "harness_artifact_sha256"
+                        )
                     if event.get("type") == "llm/call" and event.get("purpose") == "main":
                         observed_model = event.get("model")
                         if isinstance(observed_model, str) and observed_model:
@@ -1460,6 +1496,17 @@ def _observed_matches(expected: Any, observed: Any) -> bool:
         and all(ch in "0123456789abcdefABCDEF" for ch in observed)
         and expected.casefold().startswith(observed.casefold())
     )
+
+
+def _observed_identity_matches(fingerprint: dict[str, Any], rec: dict[str, Any]) -> bool:
+    artifact = fingerprint.get("harness_artifact_sha256")
+    if artifact is not None:
+        return (
+            isinstance(artifact, str) and len(artifact) == 64
+            and rec.get("observed_harness_artifact_sha256") == artifact
+            and rec.get("observed_harness_sha") is None
+        )
+    return _observed_matches(fingerprint.get("harness_git_sha"), rec.get("observed_harness_sha"))
 
 
 def _record_total_tokens(rec: dict[str, Any]) -> int | None:
@@ -1770,9 +1817,7 @@ def run_benchmark(
                     or (not fake and rec.get("usage_verified") is not True)
                 ):
                     raise ValueError("断点续跑存在未核实用量，不允许继续")
-                if not fake and not _observed_matches(
-                    fingerprint["harness_git_sha"], rec.get("observed_harness_sha")
-                ):
+                if not fake and not _observed_identity_matches(fingerprint, rec):
                     raise ValueError("断点续跑样本的实际 Harness 版本无法验证")
                 if not fake and rec.get("observed_main_models") != [effective_model]:
                     raise ValueError("断点续跑模型观测不一致或缺失")
@@ -1965,9 +2010,7 @@ def run_benchmark(
             spent_tokens += tok_val
 
         # 价格/用量缺失时不按 0 继续，直接熔断暂停并保留已完成样本
-        if not fake and not _observed_matches(
-            fingerprint["harness_git_sha"], rec.get("observed_harness_sha")
-        ):
+        if not fake and not _observed_identity_matches(fingerprint, rec):
             stopped_early = True
             stop_reason = "unverified_observed_harness"
         elif not fake and rec.get("observed_main_models") != [effective_model]:

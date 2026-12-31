@@ -52,7 +52,12 @@ if TYPE_CHECKING:
 
 EVALS_DIR = Path(__file__).resolve().parent
 TASKS_DIR = EVALS_DIR / "tasks"
-RESULTS_DIR = EVALS_DIR / "results"
+if (EVALS_DIR / "bundle-files.json").is_file():
+    from xsgent.paths import xsgent_home
+
+    RESULTS_DIR = xsgent_home() / "evaluations" / "cli-results"
+else:
+    RESULTS_DIR = EVALS_DIR / "results"
 ANSWER_NAME = "ANSWER.txt"
 DEFAULT_PERMISSION = "workspace-write"  # xsgent run --permission 的预设名
 CHECK_TIMEOUT = 300
@@ -1050,6 +1055,8 @@ def _check_compare_warnings(
     old_fp: dict[str, Any] = raw_old_fp if isinstance(raw_old_fp, dict) else {}
     raw_new_fp = new.get("harness_fingerprint")
     new_fp: dict[str, Any] = raw_new_fp if isinstance(raw_new_fp, dict) else {}
+    if old_fp.get("harness_artifact_sha256") != new_fp.get("harness_artifact_sha256"):
+        warnings.append("安装产物身份不一致，或源码与 wheel 混用")
     if old_fp.get("harness_dirty") or new_fp.get("harness_dirty"):
         warnings.append(
             "存在未提交脏工作区："
@@ -1159,6 +1166,8 @@ def compare(old_path: Path, new_path: Path) -> str:
 
 
 def _git_commit() -> str | None:
+    if (EVALS_DIR / "bundle-files.json").is_file():
+        return None
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],

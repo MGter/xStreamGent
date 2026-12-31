@@ -49,6 +49,13 @@ jobs:
         run: uv run python evals/run.py --dry-run
       - name: Paired benchmark fake smoke
         run: uv run python evals/paired_benchmark.py --fake --repeat 2
+      - name: Managed installed evaluation smoke (loopback only)
+        run: |
+          if ! command -v cmake >/dev/null || ! command -v c++ >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y cmake g++
+          fi
+          bash scripts/package.sh
+          uv run python scripts/evaluation_managed_smoke.py "dist/xsgent-$(uv version --short).tar.gz"
 
   pytest:
     runs-on: ubuntu-latest

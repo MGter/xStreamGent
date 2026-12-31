@@ -3230,6 +3230,8 @@ class SessionStore:
             "xsgent_version": fp["xsgent_version"],
             "harness_git_sha": fp["harness_git_sha"],
         }
+        if fp.get("harness_artifact_sha256"):
+            meta_event["harness_artifact_sha256"] = fp["harness_artifact_sha256"]
         if remote is not None:
             meta_event["remote"] = remote
         if parent_id is not None:

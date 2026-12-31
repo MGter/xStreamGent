@@ -144,7 +144,7 @@ export function createEvaluationPanel() {
           job.mode === "live" ? h("span", {}, `Token ${row.tokens ?? "—"} · 费用 ${row.cost_usd == null ? "—" : "$" + row.cost_usd.toFixed(4)}`) : null))) : null;
       return h("article.eval-run", { "data-job-id": job.id, tabIndex: -1 },
         h("div.eval-run-heading", {}, h("b", {}, MODES[job.mode] || job.mode), h("span", {}, status)),
-        h("p.eval-note", {}, `${new Date(job.created_at * 1000).toLocaleString()} · ${job.sha?.slice(0, 7) || "—"}${job.model ? " · " + job.model : ""}`),
+        h("p.eval-note", {}, `${new Date(job.created_at * 1000).toLocaleString()} · ${job.sha?.slice(0, 7) || (job.artifact_sha256 ? "安装产物 " + job.artifact_sha256.slice(0, 12) : "—")}${job.model ? " · " + job.model : ""}`),
         progress, h("p", {}, `已结算 ${job.completed} / ${target || "待发现"}`),
         job.preflight_planned && job.preflight_completed < job.preflight_planned ? h("p.eval-note", {}, `前置校验：${job.preflight_completed} / ${job.preflight_planned}`) : null,
         job.current ? h("p.eval-note", {}, `正在执行：${job.current.task} / ${job.current.strategy}`) : null,
@@ -183,7 +183,7 @@ export function createEvaluationPanel() {
       }
       notice.textContent = next.available
         ? "评测 Session 由当前 Web 服务持有；切换标签和刷新不等于暂停，服务关闭时停止，不会自动续跑。右栏仍关联最近普通会话，评测计量以本页为准。"
-        : "当前安装缺少可验证的源码评测器。请使用 Git 源码安装；正式安装包暂不支持启动新评测。";
+        : (next.unavailable_reason || "当前安装缺少可验证评测器，请更新完整安装包。");
       const jobsKey = JSON.stringify([next.jobs, next.busy]);
       if (jobsKey !== lastJobs) { lastJobs = jobsKey; drawJobs(); }
       updateForm();

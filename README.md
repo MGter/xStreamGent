@@ -9,7 +9,7 @@
 | 版本 | 状态 |
 | --- | --- |
 | [v0.30.0 正式 Release](https://github.com/MGter/xStreamGent/releases/latest) | 已发布的稳定安装包 |
-| **v0.39.0** 开发主线 | Web 评测 Session，尚未发布；上一代码基线 [v0.38.0 CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52876213599) |
+| **v0.39.1** 开发主线 | 受管安装评测支持，尚未正式发布；上一代码基线 [v0.39.0 CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52886251210) |
 
 ## 快速开始
 
@@ -56,7 +56,7 @@ uv run xsgent tui
 | `xsgent web` | 浏览器内对话、文件、Git、工具、会话和审计面板 |
 | `xsgent-desktop` | Windows 桌面启动器、托盘与本地 Web 工作台 |
 
-Web 支持响应式布局、可导入导出的皮肤与头像预设、审批、工具统计及可恢复审计导出中心。源码安装可在 Project 列表下方进入独立[评测 Session](docs/usage.md#web-评测-session)，免费预检或显式批准有预算的真实 E1 试点；不会定时自动跑分。四端共用核心语义；生产 Web 不需要 Node 构建链。
+Web 支持响应式布局、可导入导出的皮肤与头像预设、审批、工具统计及可恢复审计导出中心。源码及 Python wheel 受管安装可在 Project 列表下方进入独立[评测 Session](docs/usage.md#web-评测-session)，免费预检或显式批准有预算的真实 E1 试点；不会定时自动跑分。四端共用核心语义；生产 Web 不需要 Node 构建链。
 
 一些常用入口：
 
