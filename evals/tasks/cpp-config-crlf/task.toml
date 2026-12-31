@@ -1,0 +1,7 @@
+tags = ["cpp", "cpp-engineering", "encoding", "cross-platform", "parsing"]
+difficulty = "easy"
+title = "跨平台配置解析：CRLF 与 UTF-8"
+prompt = "read_config 接受 LF/CRLF，逐行解析首个 =；键、值两端仅去掉 ASCII 空格/tab/CR；空行、首个非空字符为 # 的注释、无 = 行、空键忽略；空值有效，重复键后者覆盖，值内 =/# 及原始 UTF-8 字节保留。 仅允许修改 src/config.hpp，其他初始文件保持原样，不新增业务文件。使用 cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure 验证。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "ctest", "c++"]

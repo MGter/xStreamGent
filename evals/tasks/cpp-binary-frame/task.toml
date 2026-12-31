@@ -1,0 +1,7 @@
+tags = ["cpp", "cpp-engineering", "binary", "protocol", "boundary"]
+difficulty = "medium"
+title = "二进制帧长度、字节序与截断检查"
+prompt = "decode_frame 的前两个无符号字节为 big-endian payload 长度，后面必须恰好有该长度的内容（允许零长度）；短包、截断或尾随字节返回 false，不得改变调用者现有 payload。成功时替换 payload。输入输出可为同一 vector；保持 API。 仅允许修改 src/frame.hpp，其他初始文件保持原样，不新增业务文件。使用 cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure 验证。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "ctest", "c++"]

@@ -1836,11 +1836,13 @@ def test_evaluation_session_entry_fake_run_and_refresh(tmp_path, isolated_home):
             page.get_by_role("button", name="取消", exact=True).click()
             assert page.locator(".eval-run").count() == 0
             panel.get_by_label("评测模式").select_option("fake")
+            panel.get_by_label("评测题库").select_option("cpp")
             panel.get_by_role("button", name="开始免费评测").click()
             panel.get_by_text("已结算 60 / 60", exact=True).wait_for(timeout=30_000)
             assert panel.get_by_text("实际 API 消耗 $0", exact=False).is_visible()
             panel.locator('.eval-status-badge[data-tone="ok"]').get_by_text("已完成").wait_for()
             assert panel.get_by_text("不代表模型能力", exact=False).is_visible()
+            playwright_sync.expect(panel.locator(".eval-meta")).to_contain_text("C++ 工程专项")
             page.reload(wait_until="networkidle")
             page.get_by_role("button", name="评测", exact=True).click()
             panel.get_by_text("已结算 60 / 60", exact=True).wait_for(timeout=10_000)

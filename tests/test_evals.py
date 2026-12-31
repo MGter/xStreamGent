@@ -621,3 +621,35 @@ def test_checker_does_not_inherit_model_credentials(tmp_path, monkeypatch):
     import dataclasses
     task = dataclasses.replace(task, check="{python} check_env.py")
     assert runner.run_check(task, tmp_path, "").passed
+
+
+def test_cpp_engineering_suite_frozen_ids_and_pilot() -> None:
+    from xsgent.app.evaluation import CPP_PILOT_TASKS, CPP_TASKS, E1_TASKS
+
+    tasks = runner.discover_tasks()
+    cpp = {task.id for task in tasks if "cpp-engineering" in task.tags}
+    assert cpp == set(CPP_TASKS) and len(cpp) == 10
+    assert set(CPP_PILOT_TASKS) < cpp and len(CPP_PILOT_TASKS) == 2
+    assert cpp.isdisjoint(E1_TASKS)
+
+
+def test_cpp_hidden_contract_rejects_visible_only_fix_and_protected_test_edit(
+    tmp_path: Path,
+) -> None:
+    task = runner.load_task(EVALS_DIR / "tasks" / "cpp-binary-frame")
+    if task.missing_requirements():
+        pytest.skip("C++ toolchain unavailable")
+    workspace = tmp_path / "candidate"
+    runner.prepare_workspace(task, workspace, solution=True, git=False)
+    assert runner.run_check(task, workspace, "").passed
+    source = workspace / "src/frame.hpp"
+    fixed = source.read_text(encoding="utf-8")
+    # A patch that accepts trailing bytes (but passes visible truncated-frame tests) must fail.
+    source.write_text(fixed.replace("input.size()-2!=n", "input.size()-2<n"), encoding="utf-8")
+    result = runner.run_check(task, workspace, "")
+    assert not result.passed and "隐藏契约失败" in result.output
+    source.write_text(fixed, encoding="utf-8")
+    smoke = workspace / "tests/smoke.cpp"
+    smoke.write_text("int main(){return 0;}\n", encoding="utf-8")
+    result = runner.run_check(task, workspace, "")
+    assert not result.passed and "受保护文件" in result.output

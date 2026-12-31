@@ -1,0 +1,7 @@
+tags = ["cpp", "cpp-engineering", "multifile", "media", "audit"]
+difficulty = "hard"
+title = "多文件流量日志去重与聚合"
+prompt = "Record 的 stream 非空且 bytes>=0 才有效，sequence=0 合法。按 (stream, sequence) 去重，首个有效记录生效；所有无效记录分别计 invalid，不占去重键；聚合有效唯一数量及 bytes 总和（保证不溢出 int64）。两个实现文件分别负责校验与聚合，保持头文件类型和签名。 仅允许修改 src/validate.cpp、src/aggregate.cpp，其他初始文件保持原样，不新增业务文件。使用 cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure 验证。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "ctest", "c++"]

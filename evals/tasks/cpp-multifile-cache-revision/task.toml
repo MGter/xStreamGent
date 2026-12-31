@@ -1,0 +1,7 @@
+tags = ["cpp", "cpp-engineering", "multifile", "cache", "state"]
+difficulty = "hard"
+title = "跨组件读缓存与版本失效"
+prompt = "Store 新增键、变更值或删除存在键时 revision 精确 +1；相同值 set、删除不存在键不改变版本。Cache 缓存命中和不存在值，Store 版本变化后必须统一失效；多个 Cache 独立追踪同一 Store。保留原有 API，无需考虑并发。 仅允许修改 src/store.cpp、src/cache.cpp，其他初始文件保持原样，不新增业务文件。使用 cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure 验证。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "ctest", "c++"]

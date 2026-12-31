@@ -1,0 +1,7 @@
+tags = ["cpp", "cpp-engineering", "concurrency", "condition-variable", "lifecycle"]
+difficulty = "hard"
+title = "并发阻塞队列关闭与唤醒"
+prompt = "ClosingQueue 必须线程安全：空且未关闭时 pop 阻塞；push 成功唤醒等待者；close 幂等，禁止之后 push（false），唤醒所有等待者，已入队元素仍按 FIFO 排空，关闭且空时 pop 返回 nullopt。不要用轮询或 sleep 实现。 仅允许修改 src/queue.hpp，其他初始文件保持原样，不新增业务文件。使用 cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure 验证。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "ctest", "c++"]

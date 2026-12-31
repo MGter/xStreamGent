@@ -1,0 +1,7 @@
+tags = ["cpp", "cpp-engineering", "filesystem", "cross-platform", "path"]
+difficulty = "medium"
+title = "跨平台相对路径规范化"
+prompt = "portable_path 是纯字符串转换，不访问真实文件系统。输入可用 / 或反斜杠分隔，输出用 /，跳过空段与 .；任何完整 .. 段一律拒绝而非消解；拒绝绝对路径、UNC、包含冒号或 NUL 的输入，以及归一化后空路径。保留其他字符（包括 Unicode、空格、file..txt），失败返回 nullopt。 仅允许修改 src/path.hpp，其他初始文件保持原样，不新增业务文件。使用 cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure 验证。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "ctest", "c++"]

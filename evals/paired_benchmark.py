@@ -2750,6 +2750,8 @@ def main(argv: list[str] | None = None) -> int:
         help=f"要评测的策略列表，逗号分隔（可选：{', '.join(STRATEGIES)}）",
     )
     parser.add_argument("--filter", help="只跑 id 含这些子串的任务（逗号分隔）")
+    parser.add_argument("--tag", help="只跑含任一指定标签的任务（逗号分隔）")
+    parser.add_argument("--difficulty", help="只跑指定难度（逗号分隔）")
     parser.add_argument("--repeat", type=int, default=1, help="每个任务重复次数")
     parser.add_argument("--model", help="模型名（通过 XSGENT_MODEL 传入）")
     parser.add_argument("--reasoning-effort", help="思考强度（如 low/medium/high）")
@@ -2839,7 +2841,7 @@ def main(argv: list[str] | None = None) -> int:
 
     runner = _load_eval_runner()
     try:
-        tasks = runner.discover_tasks(args.filter)
+        tasks = runner.discover_tasks(args.filter, tags=args.tag, difficulty=args.difficulty)
     except Exception as exc:
         print(f"任务加载失败：{exc}", file=sys.stderr)
         return 2

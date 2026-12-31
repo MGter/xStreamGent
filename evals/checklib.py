@@ -176,3 +176,50 @@ def cmake_build_and_run(binary: str) -> str:
     if code != 0:
         fail(f"{binary} 运行失败（退出码 {code}）：\n{out[-1500:]}")
     return out
+
+
+def cpp_engineering_check(*, allowed_modify: set[str], sources: tuple[str, ...] = ()) -> None:
+    """Build visible CTest and separately compile the private C++17 contract driver."""
+    import tempfile
+
+    # Agent-owned run records may be created during a real branch attempt.
+    # They cannot be compiled as implementation sources or replace protected files.
+    runtime_files = {".xsgent/task-leases.json", ".xsgent/task-leases.json.lock"}
+    handoffs = WORKSPACE / ".xsgent" / "handoffs"
+    if handoffs.is_dir() and not handoffs.is_symlink():
+        runtime_files.update(
+            p.relative_to(WORKSPACE).as_posix()
+            for p in handoffs.rglob("*") if p.is_file() and not p.is_symlink()
+        )
+    check_allowed_changes(
+        allowed_modify=allowed_modify,
+        allowed_create=runtime_files,
+        ignore_dirs=_IGNORE_DIRS | {"build"},
+    )
+    for rel in allowed_modify:
+        path = WORKSPACE / rel
+        if path.is_symlink() or not path.is_file():
+            fail(f"实现文件必须为普通文件：{rel}")
+    with tempfile.TemporaryDirectory(prefix="xsgent-cpp-contract-") as tmp:
+        build = Path(tmp) / "build"
+        for cmd in (
+            ["cmake", "-S", str(WORKSPACE), "-B", str(build), "-DCMAKE_BUILD_TYPE=Debug"],
+            ["cmake", "--build", str(build), "--config", "Debug", "--parallel", "2"],
+            ["ctest", "--test-dir", str(build), "-C", "Debug", "--output-on-failure"],
+        ):
+            code, output = run(cmd, timeout=90)
+            if code:
+                fail(f"可见构建或测试失败：\n{output[-2000:]}")
+        executable = Path(tmp) / ("hidden.exe" if os.name == "nt" else "hidden")
+        cmd = [
+            "c++", "-std=c++17", "-pthread", "-I", str(WORKSPACE / "src"),
+            str(task_dir() / "hidden.cpp"), *(str(WORKSPACE / s) for s in sources),
+            "-o", str(executable),
+        ]
+        code, output = run(cmd, timeout=90)
+        if code:
+            fail(f"隐藏契约编译失败：\n{output[-1500:]}")
+        code, output = run([str(executable)], cwd=Path(tmp), timeout=15)
+        if code:
+            fail(f"隐藏契约失败：\n{output[-1500:]}")
+    passed()

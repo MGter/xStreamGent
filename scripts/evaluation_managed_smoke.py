@@ -134,7 +134,7 @@ def _isolated_env(root: Path):
     return env
 
 
-def smoke(root: Path, bundle: Path | None):
+def smoke(root: Path, bundle: Path | None, *, live_suite: str = "e1"):
     env = _isolated_env(root)
     home = Path(env["HOME"])
     data = Path(env["XSGENT_HOME"])
@@ -204,9 +204,18 @@ def smoke(root: Path, bundle: Path | None):
 
             preflight = start("preflight")
             check = wait_for(lambda: finished(preflight))
-            assert check["status"] == "complete" and check["completed"] == 26, check
+            source_tasks = Path(__file__).resolve().parents[1] / "evals" / "tasks"
+            expected_tasks = {p.parent.name for p in source_tasks.glob("*/task.toml")}
+            assert (
+                check["status"] == "complete" and check["completed"] == len(expected_tasks)
+            ), check
+            assert {row["task"] for row in check["checks"]} == expected_tasks, check
+            assert check["suite"] == "all"
             assert MockProvider.calls == 0
-            print("installed strict preflight: 26/26, zero provider calls", flush=True)
+            print(
+                f"installed strict preflight: {len(expected_tasks)}/{len(expected_tasks)}, "
+                "zero provider calls", flush=True,
+            )
             fake = start("fake")
             simulated = wait_for(lambda: finished(fake))
             assert simulated["status"] == "complete" and simulated["completed"] == 60, simulated
@@ -218,8 +227,23 @@ def smoke(root: Path, bundle: Path | None):
                 "id": fake, "acknowledge_delete": True,
             })["deleted"] == fake
             print("installed fake paired run: 60/60, export/delete, zero calls", flush=True)
+            cpp_fake = start("fake", suite="cpp")
+            cpp = wait_for(lambda: finished(cpp_fake))
+            assert cpp["status"] == "complete" and cpp["completed"] == 60, cpp
+            assert cpp["suite"] == "cpp" and MockProvider.calls == 0
+            cpp_report = _request(port, f"/api/evaluation/{cpp_fake}/export")
+            assert cpp_report["job"]["suite"] == "cpp"
+            cpp_ids = {
+                p.parent.name for p in source_tasks.glob("cpp-*/task.toml")
+                if "cpp-engineering" in p.read_text(encoding="utf-8")
+            }
+            assert len(cpp_ids) == 10
+            assert {row["task"] for row in cpp["attempts"]} == cpp_ids
+            assert {row["task_id"] for row in cpp_report["evidence"]["attempts"]} == cpp_ids
+            print("installed C++ fake paired run: 60/60, zero calls", flush=True)
             live = start(
-                "live", model=MODEL, price=PRICE, effort="medium", acknowledge_cost=True,
+                "live", suite=live_suite, model=MODEL, price=PRICE, effort="medium",
+                acknowledge_cost=True,
                 attempt_usd=.5, pilot_usd=6, total_usd=30,
                 pilot_tokens=12000000, total_tokens=60000000,
             )
@@ -236,7 +260,7 @@ def smoke(root: Path, bundle: Path | None):
                     "id": live, "acknowledge_cost": True, "continue_full": False,
                 })
             final = wait_for(lambda: finished(live))
-            assert final["completed"] == 12, final
+            assert final["completed"] == 12 and final["suite"] == live_suite, final
             ledger = json.loads((data / "evaluations" / live / "ledger.json").read_text())
             assert ledger["price_snapshot"]["source"] == "magpie", ledger["price_snapshot"]
             assert MockProvider.calls > 0 and final["completed"] >= 1, final
@@ -258,6 +282,10 @@ def smoke(root: Path, bundle: Path | None):
             ), "installed runtime admission telemetry is missing"
             evidence = _request(port, f"/api/evaluation/{live}/export")["evidence"]
             assert len(evidence["attempts"]) == 12
+            if live_suite == "cpp":
+                assert {row["task_id"] for row in evidence["attempts"]} == {
+                    "cpp-config-crlf", "cpp-multifile-log-aggregate",
+                }
             assert all(a["event_topology"] for a in evidence["attempts"])
             assert "provider_snapshot" not in evidence
             print(
@@ -280,14 +308,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path, nargs="?")
     parser.add_argument("--installed-dir", type=Path)
+    parser.add_argument("--live-suite", choices=("e1", "cpp"), default="e1")
     args = parser.parse_args()
     if bool(args.bundle) == bool(args.installed_dir):
         parser.error("provide exactly one built bundle or --installed-dir")
     if args.installed_dir:
-        smoke(args.installed_dir.resolve(), None)
+        smoke(args.installed_dir.resolve(), None, live_suite=args.live_suite)
     else:
         with tempfile.TemporaryDirectory(prefix="xsgent-managed-eval-smoke-") as tmp:
-            smoke(Path(tmp), args.bundle.resolve())
+            smoke(Path(tmp), args.bundle.resolve(), live_suite=args.live_suite)
 
 
 if __name__ == "__main__":

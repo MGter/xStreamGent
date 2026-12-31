@@ -25,8 +25,10 @@ async function request(action = "", payload = null) {
 const MODES = {
   preflight: "免费严格预检（全部内置题目）",
   fake: "免费模拟配对（60 次）",
-  live: "真实 E1 试点（12 次）",
+  live: "真实模型试点（12 次）",
 };
+
+const SUITES = { e1: "通用 E1", cpp: "C++ 工程专项", all: "全部内置题目" };
 
 const MODE_HINTS = {
   preflight: "不调用模型。逐题校验本机依赖与判题夹具，修改题目或环境后建议先跑一次。",
@@ -41,6 +43,10 @@ export function createEvaluationPanel() {
   const root = h("section.panel.evaluation-panel", { tabIndex: -1, ariaLabel: "评测工作区" });
   const mode = h("select", { ariaLabel: "评测模式" }, ...Object.entries(MODES).map(([value, label]) => h("option", { value }, label)));
   const modeHint = h("p.eval-mode-hint");
+  const suite = h("select", { ariaLabel: "评测题库" },
+    ...["e1", "cpp"].map(value => h("option", { value }, SUITES[value])));
+  const suiteField = h("label.eval-field", {}, "评测题库", suite);
+
   const model = h("select", { ariaLabel: "评测模型" });
   const effort = h("select", { ariaLabel: "推理档位" }, ...["low", "medium", "high"].map(value => h("option", { value, selected: value === "high" }, value)));
 
@@ -102,6 +108,7 @@ export function createEvaluationPanel() {
     notice,
     h("section.eval-card", {}, h("h3", {}, "新建评测"),
       h("label.eval-field", {}, "评测模式", mode),
+      suiteField,
       modeHint,
       liveFields,
       error,
@@ -114,7 +121,9 @@ export function createEvaluationPanel() {
   }
   function updateForm() {
     const live = mode.value === "live";
-    modeHint.textContent = MODE_HINTS[mode.value] || "";
+    suiteField.hidden = mode.value === "preflight";
+    suite.disabled = mode.value === "preflight" || pending;
+    modeHint.textContent = (mode.value !== "preflight" ? SUITES[suite.value] + " · 10 题。 " : "") + (MODE_HINTS[mode.value] || "");
     liveFields.hidden = !live;
     for (const key of ["pilot_tokens", "total_tokens"]) {
       const f = fields[key];
@@ -149,6 +158,7 @@ export function createEvaluationPanel() {
   }
 
   mode.addEventListener("change", () => { retryPayload = null; updateForm(); });
+  suite.addEventListener("change", () => { retryPayload = null; updateForm(); });
   model.addEventListener("change", () => { retryPayload = null; updateForm(); });
   effort.addEventListener("change", () => { retryPayload = null; updateForm(); });
   for (const { input } of Object.values(fields)) input.addEventListener("input", () => { retryPayload = null; updateForm(); });
@@ -173,12 +183,13 @@ export function createEvaluationPanel() {
     if (start.disabled) return;
     const data = retryPayload || {
       id: Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join(""), mode: mode.value,
+      suite: mode.value === "preflight" ? "all" : suite.value,
       ...(mode.value === "live" ? { model: model.value, effort: effort.value, price: selectedPrice(), ...budget() } : {}),
     };
     if (data.mode === "live") {
       pending = true; updateForm();
       const ok = await confirmBox(
-        `模型：${data.model}\n12 次试点 · 单次 $${data.attempt_usd} · 累计 $${data.pilot_usd} / ${data.pilot_tokens.toLocaleString()} Token。\n消耗 Coding Plan / API 额度，预算不是账单硬上限。完整计划不会自动开始。`,
+        `题库：${SUITES[data.suite]} · 模型：${data.model}\n12 次试点 · 单次 $${data.attempt_usd} · 累计 $${data.pilot_usd} / ${data.pilot_tokens.toLocaleString()} Token。\n消耗 Coding Plan / API 额度，预算不是账单硬上限。完整计划不会自动开始。`,
         "确认消耗额度并开始", { danger: false, title: "确认真实模型评测" });
       pending = false; updateForm();
       if (!ok || disposed) return;
@@ -281,7 +292,7 @@ export function createEvaluationPanel() {
           h("span.eval-status-badge", { "data-tone": tone },
             h("span.eval-status-dot", { ariaHidden: "true" }),
             status)),
-        h("p.eval-meta", {}, `${artifactRef}${job.model ? " · " + job.model : ""}`),
+        h("p.eval-meta", {}, `${SUITES[job.suite || (job.mode === "preflight" ? "all" : "e1")] || "未知题库"} · ${artifactRef}${job.model ? " · " + job.model : ""}`),
         h("div.eval-progress-row", {},
           h("span", {}, `已结算 ${job.completed} / ${target || "待发现"}`),
           job.current ? h("span.eval-note", {}, `${activeEvaluation(job.status) ? "正在执行" : "待核对"}：${job.current.task} / ${job.current.strategy}`) : null),

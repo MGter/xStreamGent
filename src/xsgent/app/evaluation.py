@@ -41,6 +41,14 @@ E1_TASKS = (
     "hard-permission-readonly-boundary",
 )
 PILOT_TASKS = ("py-fix-failing-test", "hard-subagent-parallel-audit")
+CPP_TASKS = (
+    "cpp-link-target", "cpp-raii-move-handle", "cpp-ring-wrap", "cpp-binary-frame",
+    "cpp-config-crlf", "cpp-queue-close", "cpp-timestamp-wrap", "cpp-portable-path",
+    "cpp-multifile-log-aggregate", "cpp-multifile-cache-revision",
+)
+CPP_PILOT_TASKS = ("cpp-config-crlf", "cpp-multifile-log-aggregate")
+EVALUATION_SUITES = {"e1": (E1_TASKS, PILOT_TASKS), "cpp": (CPP_TASKS, CPP_PILOT_TASKS)}
+
 ACTIVE = {"queued", "running", "pausing"}
 RESUMABLE = {"operator_paused", "stop_after_settled_reached"}
 ID_PATTERN = re.compile(r"[a-f0-9]{32}")
@@ -48,6 +56,13 @@ ID_PATTERN = re.compile(r"[a-f0-9]{32}")
 
 class EvaluationError(ValueError):
     """可安全展示的业务错误。"""
+
+
+def _suite_name(job: dict[str, Any]) -> str:
+    if job.get("mode") == "preflight":
+        return "all"
+    value = job.get("suite", "e1")
+    return value if isinstance(value, str) and value in EVALUATION_SUITES else "unknown"
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -240,6 +255,7 @@ class EvaluationControl:
         # 运行中/不明结算不可把已知部分误写成最终账单。
         return {
             "id": job["id"], "mode": job.get("mode"), "phase": job.get("phase"),
+            "suite": _suite_name(job),
             "status": status, "created_at": job.get("created_at"),
             "version": job.get("version") or ledger.get("xsgent_version"),
             "sha": job.get("sha"),
@@ -418,11 +434,18 @@ class EvaluationControl:
         mode = payload.get("mode")
         if mode not in ("preflight", "fake", "live"):
             raise EvaluationError("未知评测模式")
+        requested_suite = payload.get("suite", "all" if mode == "preflight" else "e1")
+        if not isinstance(requested_suite, str) or (
+            requested_suite != "all" if mode == "preflight"
+            else requested_suite not in EVALUATION_SUITES
+        ):
+            raise EvaluationError("未知评测题库")
         job_id = str(payload.get("id") or "")
         if not ID_PATTERN.fullmatch(job_id):
             raise EvaluationError("缺少有效操作 ID")
         job: dict[str, Any] = {
-            "id": job_id, "mode": mode, "phase": "pilot" if mode == "live" else "full",
+            "id": job_id, "mode": mode, "suite": requested_suite,
+            "phase": "pilot" if mode == "live" else "full",
             "created_at": time.time(), "version": __version__,
             **_identity(clean=mode == "live"),
             "planned": 60 if mode != "preflight" else 0,
@@ -457,6 +480,8 @@ class EvaluationControl:
                 raise EvaluationError("评测记录已删除，请新建评测")
             if path.exists():
                 prior = _read(self._job_dir(job_id) / "job.json")
+                if prior.get("mode") != mode or _suite_name(prior) != requested_suite:
+                    raise EvaluationError("操作 ID 与原评测题库或模式不一致")
                 return self._summary(prior)
             if self._reconcile_locked():
                 raise EvaluationError("已有评测 Session 正在运行")
@@ -600,7 +625,8 @@ class EvaluationControl:
                 find_evidence_pack_leaks,
             )
 
-            evidence = build_sanitized_evidence_pack(ledger, allowed_task_ids=E1_TASKS)
+            allowed_tasks = EVALUATION_SUITES.get(_suite_name(job), ((), ()))[0]
+            evidence = build_sanitized_evidence_pack(ledger, allowed_task_ids=allowed_tasks)
             if find_evidence_pack_leaks(evidence):
                 raise EvaluationError("评测证据包脱敏校验失败，已拒绝导出")
             payload["evidence"] = evidence
@@ -703,9 +729,13 @@ def _execute(path: Path, job: dict[str, Any]) -> None:
             reason="preflight_finished",
         )
         return
-    tasks = runner.discover_tasks(",".join(E1_TASKS))
-    if {task.id for task in tasks} != set(E1_TASKS):
-        raise EvaluationError("E1 任务集不完整")
+    suite = EVALUATION_SUITES.get(_suite_name(job))
+    if suite is None:
+        raise EvaluationError("未知评测题库")
+    task_ids, pilot_ids = suite
+    tasks = [task for task in runner.discover_tasks() if task.id in task_ids]
+    if {task.id for task in tasks} != set(task_ids):
+        raise EvaluationError("评测任务集不完整")
     options: dict[str, Any] = {}
     live = job["mode"] == "live"
     if live:
@@ -742,7 +772,7 @@ def _execute(path: Path, job: dict[str, Any]) -> None:
     ledger = path / "ledger.json"
     report = paired.run_benchmark(
         tasks, strategies=["single", "swarm_verified"], baseline="single", repeat=3,
-        seed=42, pilot_tasks=PILOT_TASKS, fake=not live, checkpoint_path=ledger,
+        seed=42, pilot_tasks=pilot_ids, fake=not live, checkpoint_path=ledger,
         resume_path=ledger if job.get("resume") else None, stop_requested=pause, **options,
     )
     guard = report["budget_guard"]

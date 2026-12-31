@@ -94,7 +94,7 @@ evals/tasks/<id>/
 
 `evals/checklib.py` 提供常用工具：`same_as_original`、`check_workspace_unchanged`（全文件 SHA-256 + 禁止新增）、`check_allowed_changes`（严格白名单修改/创建）、`no_match`、`cmake_build_and_run`、`answer_line` 等。
 
-## 现有任务（共 26 个）
+## 现有任务（共 36 个）
 
 ### 基础与回归任务（21 个）
 
@@ -131,3 +131,44 @@ evals/tasks/<id>/
 | `hard-compaction-long-context` | hard | 多份长规格文档 + 负向约束与禁区文件保留 |
 | `hard-subagent-parallel-audit` | hard | 3 个独立子系统（auth/quota/audit_log）并行排查与网关集成 |
 | `hard-permission-readonly-boundary` | hard | 严格只读/白名单修改边界与 Schema 诊断 JSON 输出 |
+
+
+### C++ 工程专项 v1（新增 10 个）
+
+与原 E1 十题严格分离，Web 的「评测题库」可选「通用 E1」或「C++ 工程专项」。两套各自十题、两策略、三重复（60 次）；C++ 试点固定为配置解析和多文件日志聚合，每策略每题三次，12 次后自动暂停。旧记录没有 suite 时仍按 E1 读取；不能把跨题库报告拼接或续跑。免费预检仍检查全部 36 题，CLI 可单独筛选：
+
+```bash
+# 只验证新增 C++ 题的初始失败和参考解通过，不调用模型
+uv run python evals/run.py --tag cpp-engineering --strict-dry-run
+# 新增 C++ 十题、四种策略各重复两次，80 次合成账本（非模型评分）
+uv run python evals/paired_benchmark.py --tag cpp-engineering --fake --repeat 2
+# 所有 C++ 题（含原有两题）的夹具预检
+uv run python evals/run.py --tag cpp --strict-dry-run
+```
+
+| 任务 | 难度 | 可执行验收 |
+| --- | --- | --- |
+| `cpp-link-target` | medium | CMake 静态库链接、目标源清单、对外调用契约 |
+| `cpp-raii-move-handle` | medium | 独占资源、移动构造/赋值、源失效、恰一次释放 |
+| `cpp-ring-wrap` | medium | 固定容量 FIFO、多轮回绕、空满边界 |
+| `cpp-binary-frame` | medium | 大端长度、截断、尾部多余字节、失败不改输出 |
+| `cpp-config-crlf` | easy | CRLF/LF、空白、UTF-8 原样、重复键规则 |
+| `cpp-queue-close` | hard | 阻塞队列、close 唤醒、拒绝新写、排空 |
+| `cpp-timestamp-wrap` | hard | 32 位媒体时间戳回绕、乱序、水位保持 |
+| `cpp-portable-path` | medium | Windows/POSIX 分隔符、相对路径与越界拒绝 |
+| `cpp-multifile-log-aggregate` | hard | 两个实现子域、去重、负值输入、跨流聚合 |
+| `cpp-multifile-cache-revision` | hard | 多文件版本单源、缓存失效、多个读者 |
+
+每题有独立 problem contract、可见 `ctest`、隐藏 C++17 驱动和参考解；仅允许修改指定文件，保护测试文件并在新的临时构建目录执行。需要 CMake、CTest、支持 C++17 的 GCC/Clang 风格 `c++` 和线程支持；不下载库、不读私人仓库。现阶段在 Linux 验证，Windows/MSVC 原生矩阵并未完成，不能宣称平台均已验证。隐藏文件只是不复制到代理工作区，仍须使用可信隔离环境，不是对恶意 agent 的保密保证。
+
+#### 公开基准来源与后续接入
+
+以下项目用于题型设计及后续真实仓库对照。本套十题是全新合成 fixture，不是这些公开基准的搬运、缩写或官方评分：
+
+- [BugsC++（ASE 2023）](https://github.com/Suresoft-GLaDOS/bugscpp/)：论文报告 22 个 C/C++ 开源项目的 209 个真实缺陷，Docker 可复现；[论文出版信息](https://pure.kaist.ac.kr/en/publications/bugsc-a-highly-usable-real-world-defect-benchmark-for-cc/)。优先选解析器、构建、资源管理场景。
+- [SWE-bench Multilingual](https://www.swebench.com/multilingual.html)：300 个任务、42 仓库、9 种语言，含 fmt、nlohmann/json 等 C++ 仓库；适合独立外部锚点。
+- [Multi-SWE-bench](https://github.com/multi-swe-bench/multi-swe-bench)：含 C/C++ 的多语言真实 issue 集，提供容器与判题；项目 Apache-2.0。具体目标代码及数据仍须逐项核许可。
+- [Terminal-Bench](https://github.com/harbor-framework/terminal-bench)：端到端终端任务，适合编译、安装、排障与真实工具路径验证；运行依赖环境与版本有别。
+- [Exercism C++](https://github.com/exercism/cpp)：MIT 的 C++ 练习及 CMake 测试结构，适合思想参考与基础能力补齐，不宜作为全部 Harness ROI 证据。
+
+外部真实仓库暂不默认打入安装包或自动下载；先挑小批量确定性任务，固定仓库 commit、判题版本、镜像 digest 与许可证，校验原始失败/参考修复通过；分开记录官方和改编任务、禁参考答案泄露与未来提交访问，另做成本门禁。当前 C++ 扩展采用原生题库和既有执行器，没有引入新的编排器或云端付费服务。

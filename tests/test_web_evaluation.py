@@ -17,8 +17,8 @@ from xsgent.app.evaluation import EvaluationControl, EvaluationError
 from xsgent.web.routes.evaluation import make_evaluation_routes
 
 
-def _wait(control: EvaluationControl, job_id: str):
-    deadline = time.monotonic() + 20
+def _wait(control: EvaluationControl, job_id: str, *, timeout: float = 20):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         job = next(j for j in control.snapshot()["jobs"] if j["id"] == job_id)
         if job["status"] not in evaluation.ACTIVE:
@@ -146,7 +146,7 @@ def test_close_keeps_detached_worker_running_across_web_restart(tmp_path, monkey
     assert not (control.root / job_id / "pause").exists()
     # 新建控制实例模拟 Web 重启后接续观测同一任务直至完成。
     restarted = EvaluationControl(detach_workers=True)
-    job = _wait(restarted, job_id)
+    job = _wait(restarted, job_id, timeout=120)
     assert job["status"] == "complete"
     assert job["reason"] == "preflight_finished"
 
@@ -389,3 +389,29 @@ def test_export_excludes_raw_ledger_and_retries_cleanup(tmp_path, monkeypatch):
     assert callable(original)
     control.snapshot()
     assert not any(control._deleted_dir(job_id).iterdir())
+
+
+def test_cpp_suite_fake_worker_and_sanitized_export(tmp_path, monkeypatch):
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    control = EvaluationControl()
+    job_id = uuid.uuid4().hex
+    try:
+        with pytest.raises(EvaluationError, match="题库"):
+            control.start({"mode": "fake", "suite": "../../outside", "id": job_id})
+        assert not control.root.exists()
+        control.start({"mode": "fake", "suite": "cpp", "id": job_id})
+        with pytest.raises(EvaluationError, match="不一致"):
+            control.start({"mode": "fake", "suite": "e1", "id": job_id})
+        job = _wait(control, job_id)
+        assert job["suite"] == "cpp" and job["status"] == "complete"
+        assert job["completed"] == job["planned"] == 60
+        assert job["known_cost_usd"] is None
+        assert {row["task"] for row in job["attempts"]} == set(evaluation.CPP_TASKS)
+        _, report = control.export_job(job_id)
+        assert report["job"]["suite"] == "cpp"
+        assert {row["task_id"] for row in report["evidence"]["attempts"]} == set(
+            evaluation.CPP_TASKS
+        )
+        assert not set(evaluation.CPP_TASKS) & set(evaluation.E1_TASKS)
+    finally:
+        control.close()

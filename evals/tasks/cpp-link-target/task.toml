@@ -1,0 +1,7 @@
+tags = ["cpp", "cpp-engineering", "cmake", "link", "build"]
+difficulty = "medium"
+title = "CMake 静态库链接缺失实现"
+prompt = "现有 calc 静态库对外提供 add 和 scale，但 smoke 链接失败。修复目标的源文件清单，保留库名、公共 include 目录及原有 API。不能删测试或在调用点重复实现函数。 仅允许修改 CMakeLists.txt，其他初始文件保持原样，不新增业务文件。使用 cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure 验证。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "ctest", "c++"]

@@ -1,0 +1,7 @@
+tags = ["cpp", "cpp-engineering", "media", "integer", "state"]
+difficulty = "hard"
+title = "32 位媒体时间戳回绕与乱序"
+prompt = "Timestamp::extend 把 uint32 时间戳扩展成 int64：首帧原值；之后选择与迄今最大扩展值距离最近的同余值（恰好相差 2^31 时取较小者）；迟到帧正常返回旧扩展值但不能倒退最大水位。允许首帧较小而迟到帧得到负值；测试范围为 int64 安全的常规流，不做截断。 仅允许修改 src/timestamp.hpp，其他初始文件保持原样，不新增业务文件。使用 cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure 验证。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "ctest", "c++"]

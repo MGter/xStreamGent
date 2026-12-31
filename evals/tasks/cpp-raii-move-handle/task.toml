@@ -1,0 +1,7 @@
+tags = ["cpp", "cpp-engineering", "memory", "raii"]
+difficulty = "medium"
+title = "RAII 移动语义与资源所有权"
+prompt = "Handle 独占 Tracker 中编号 0–7 的资源，析构恰好 release 一次。移动构造/赋值转移所有权，源 id() 返回 -1；移动赋值先释放目标原资源，自移动不丢失资源。保持不可复制、noexcept 与现有 API。 仅允许修改 src/handle.hpp，其他初始文件保持原样，不新增业务文件。使用 cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure 验证。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "ctest", "c++"]

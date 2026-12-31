@@ -1,0 +1,7 @@
+tags = ["cpp", "cpp-engineering", "data-structure", "regression"]
+difficulty = "medium"
+title = "有界环形队列回绕"
+prompt = "Ring(capacity) 是固定容量 FIFO；0 必须抛 invalid_argument。push 满时返回 false 且状态不变；pop 空时返回 nullopt，其余保持插入顺序。多轮绕回仍保持 size 正确，不能通过无界增长规避容量。 仅允许修改 src/ring.hpp，其他初始文件保持原样，不新增业务文件。使用 cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure 验证。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "ctest", "c++"]
