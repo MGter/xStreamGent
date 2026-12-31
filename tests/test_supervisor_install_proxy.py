@@ -708,3 +708,91 @@ os._exit(0)
     else:
         pytest.fail("installer lease never released")
     assert not scratch.exists()
+
+
+def test_source_stage_supports_custom_branch_and_rejects_bad_branch(
+    supervisor, monkeypatch, tmp_path: Path
+) -> None:
+    import json
+
+    branch = "feat/windows-desktop-packaging"
+    sha = "a" * 40
+
+    # 拒绝非法分支名与分支不匹配
+    for bad_branch in ("-upload-pack=evil", "foo..bar", "refs/heads/master"):
+        with pytest.raises(supervisor.upd.UpdaterError) as bad_exc:
+            supervisor.stage_dev_commit(
+                tmp_path,
+                {
+                    "target_sha": sha,
+                    "target_branch": bad_branch,
+                    "allow_unverified_dev": True,
+                    "target_commit": sha,
+                    "dev_candidate": {"branch": bad_branch, "sha": sha},
+                },
+            )
+        assert bad_exc.value.code == "candidate_mismatch"
+
+    with pytest.raises(supervisor.upd.UpdaterError) as mis_exc:
+        supervisor.stage_dev_commit(
+            tmp_path,
+            {
+                "target_sha": sha,
+                "target_branch": branch,
+                "allow_unverified_dev": True,
+                "target_commit": sha,
+                "dev_candidate": {"branch": "master", "sha": sha},
+            },
+        )
+    assert mis_exc.value.code == "candidate_mismatch"
+
+    # 合法自定义分支应传入 --branch <branch> --，且遇到 SHA 变化仍拒绝切换
+    root = tmp_path / "managed"
+    old = root / "versions/0.30.0-fixture"
+    (old / ".venv/bin").mkdir(parents=True)
+    (old / ".venv/bin/python").touch()
+    (root / "current").symlink_to("versions/0.30.0-fixture")
+    (root / "update").mkdir()
+    (old / "install-receipt.json").write_text(
+        json.dumps(
+            {
+                "install_mode": "managed",
+                "version": "0.30.0",
+                "channel": "stable",
+                "uv_path": sys.executable,
+                "extras": [],
+            }
+        )
+    )
+    monkeypatch.setattr(
+        supervisor.shutil, "disk_usage", lambda _: type("Disk", (), {"free": 10**10})()
+    )
+    commands: list[list[str]] = []
+
+    def run(args, **kwargs):
+        commands.append(list(args))
+        return subprocess.CompletedProcess(args, 0, stdout="b" * 40 + "\n")
+
+    monkeypatch.setattr(supervisor, "run_stage_command", run)
+    with pytest.raises(supervisor.upd.UpdaterError) as adv:
+        supervisor.stage_dev_commit(
+            root,
+            {
+                "target_sha": sha,
+                "target_branch": branch,
+                "allow_unverified_dev": True,
+                "target_commit": sha,
+                "dev_candidate": {"branch": branch, "sha": sha},
+                "from_version_dir": old.name,
+                "from_version": "0.30.0",
+                "state_revision": 1,
+                "operation_id": "branch-advance",
+            },
+        )
+    assert adv.value.code == "candidate_mismatch"
+    assert branch in str(adv.value)
+    assert len(commands) == 2
+    clone_cmd = commands[0]
+    b_idx = clone_cmd.index("--branch")
+    assert clone_cmd[b_idx + 1] == branch
+    assert clone_cmd[b_idx + 2] == "--"

@@ -56,7 +56,7 @@ def test_hub_has_no_naked_op_methods() -> None:
     naked = sorted(name for name in dir(Hub) if name.startswith("op_"))
     assert naked == [], f"发现未走 OpRouter 的裸操作方法：{naked}"
     router = build_router()
-    assert len(router) == 83  # Four update-center operations; legacy git_sync fails closed.
+    assert len(router) == 84  # Update-center ops (incl. dev_branches); git_sync fails closed.
     assert router.get("session.delete") is not None
     from pydantic import ValidationError
 

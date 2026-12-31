@@ -14,6 +14,10 @@ const {
   formatUpdatePhaseLabel,
   formatInstallModeSummary,
   formatProxySummary,
+  normalizeDevBranch,
+  buildDevBranchOptions,
+  normalizeDevCheckSource,
+  formatDevCheckSourceLabel,
   deriveUpdateButtons,
   buildInstallOperationId,
 } = await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
@@ -157,4 +161,62 @@ test("cancel only with supported current operation before switching", () => {
   assert.equal(deriveUpdateButtons({ ...active, state: "draining" }).canCancel, true);
   assert.equal(deriveUpdateButtons({ ...active, state: "switching" }).canCancel, false);
   assert.equal(deriveUpdateButtons({ ...active, operationId: "" }).canCancel, false);
+});
+
+test("normalizeDevCheckSource and formatDevCheckSourceLabel handle supported and unknown values", () => {
+  assert.equal(normalizeDevCheckSource(""), "github_api");
+  assert.equal(normalizeDevCheckSource("unknown"), "github_api");
+  assert.equal(normalizeDevCheckSource("git_ls_remote"), "git_ls_remote");
+  assert.equal(formatDevCheckSourceLabel("github_api"), "GitHub API");
+  assert.equal(formatDevCheckSourceLabel("git_ls_remote"), "git ls-remote");
+});
+
+test("dev branch normalization, option building, and branch-aware install gating", () => {
+  assert.equal(normalizeDevBranch(""), "master");
+  assert.equal(normalizeDevBranch("feat/windows-desktop-packaging"), "feat/windows-desktop-packaging");
+  assert.equal(normalizeDevBranch("-evil"), "master");
+  assert.equal(normalizeDevBranch("foo..bar"), "master");
+  assert.equal(normalizeDevBranch("refs/heads/master"), "master");
+
+  const listed = reduceUpdateAction(createInitialUpdateState(), {
+    type: "dev_branches",
+    payload: {
+      source: "git_ls_remote",
+      checkedAt: "2026-12-31T06:40:00Z",
+      branches: [
+        { name: "master", sha: "1".repeat(40), shortSha: "1111111" },
+        { name: "feat/windows-desktop-packaging", sha: "2".repeat(40), shortSha: "2222222" },
+      ],
+    },
+  });
+  assert.equal(listed.devBranches.length, 2);
+  assert.equal(listed.devBranchesSource, "git_ls_remote");
+
+  const opts = buildDevBranchOptions(listed.devBranches, "fix/extra", "master");
+  assert.deepEqual(
+    opts.map((o) => o.name),
+    ["master", "feat/windows-desktop-packaging", "fix/extra"],
+  );
+
+  const customCand = applyUpdateStatusPayload(listed, {
+    install: { version: "0.42.0", installMode: "managed", updateSupported: true },
+    state: "idle",
+    stateRevision: 2,
+    canMutate: true,
+    supportsChannels: true,
+    supportsDevBranches: false,
+    devCandidate: { branch: "feat/windows-desktop-packaging", sha: "2".repeat(40) },
+  });
+  // 未支持非 master 分支的旧 bootstrap -> 禁止部署非 master
+  assert.equal(deriveUpdateButtons(customCand, "feat/windows-desktop-packaging").canDevInstall, false);
+  // 切换下拉到别的分支但尚未检查 -> 禁止部署
+  const customEnabled = applyUpdateStatusPayload(customCand, {
+    ...customCand,
+    install: { version: "0.42.0", installMode: "managed", updateSupported: true },
+    stateRevision: 3,
+    supportsDevBranches: true,
+    devCandidate: { branch: "feat/windows-desktop-packaging", sha: "2".repeat(40) },
+  });
+  assert.equal(deriveUpdateButtons(customEnabled, "master").canDevInstall, false);
+  assert.equal(deriveUpdateButtons(customEnabled, "feat/windows-desktop-packaging").canDevInstall, true);
 });

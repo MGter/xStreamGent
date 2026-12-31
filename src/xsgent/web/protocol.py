@@ -514,15 +514,22 @@ class UpdateSwitchRequest(SessionOpRequest):
     allow_incompatible: StrictBool = Field(default=False, alias="allowIncompatible")
 
 
+class UpdateDevBranchesRequest(SessionOpRequest):
+    proxy_url: str = Field(default="", alias="proxyUrl")
+    source: str = "github_api"
+
+
 class UpdateDevCheckRequest(SessionOpRequest):
     branch: str = "master"
     proxy_url: str = Field(default="", alias="proxyUrl")
+    source: str = "github_api"
 
 
 class UpdateDevInstallRequest(SessionOpRequest):
     target_sha: str = Field(alias="targetSha")
     expected_revision: StrictInt = Field(alias="expectedRevision")
     operation_id: str = Field(alias="operationId")
+    branch: str = ""
     allow_unverified_dev: StrictBool = Field(default=False, alias="allowUnverifiedDev")
     proxy_url: str = Field(default="", alias="proxyUrl")
 

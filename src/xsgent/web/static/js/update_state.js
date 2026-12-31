@@ -41,12 +41,17 @@ export function createInitialUpdateState(hello = null) {
     previewReleaseFound: null,
     previewUpdateAvailable: false,
     supportsChannels: false,
+    supportsDevBranches: false,
     currentCommit: "",
+    currentBranch: "",
     currentChannel: "stable",
     hasPrevious: false,
     rollbackSafe: true,
     installedVersions: [],
     devCandidate: null,
+    devBranches: [],
+    devBranchesSource: "",
+    devBranchesCheckedAt: "",
     gitDev: null,
     gitSyncResult: null,
     proxyUrl: "",
@@ -102,7 +107,9 @@ export function applyUpdateStatusPayload(prev, payload) {
     previewReleaseFound: payload.previewReleaseFound ?? base.previewReleaseFound ?? null,
     previewUpdateAvailable,
     supportsChannels: Boolean(payload.supportsChannels),
+    supportsDevBranches: Boolean(payload.supportsDevBranches),
     currentCommit: String(payload.currentCommit || ""),
+    currentBranch: String(payload.currentBranch || ""),
     currentChannel: String(payload.currentChannel || install.channel || "stable"),
     hasPrevious: Boolean(payload.hasPrevious),
     rollbackSafe: payload.rollbackSafe !== false,
@@ -135,6 +142,28 @@ export function reduceUpdateAction(prev, action) {
       return { ...base, busy: true, error: "" };
     case "status":
       return applyUpdateStatusPayload(base, action.payload);
+    case "dev_branches": {
+      const payload = action.payload && typeof action.payload === "object" ? action.payload : {};
+      const list = Array.isArray(payload.branches)
+        ? payload.branches
+            .filter((item) => item && typeof item === "object" && typeof item.name === "string")
+            .map((item) => ({
+              name: String(item.name),
+              sha: String(item.sha || ""),
+              shortSha: String(item.shortSha || String(item.sha || "").slice(0, 7)),
+              protected: Boolean(item.protected),
+            }))
+        : [];
+      return {
+        ...base,
+        loading: false,
+        busy: false,
+        error: "",
+        devBranches: list,
+        devBranchesSource: String(payload.source || ""),
+        devBranchesCheckedAt: String(payload.checkedAt || ""),
+      };
+    }
     case "error":
       return {
         ...base,
@@ -151,7 +180,7 @@ export function formatUpdatePhaseLabel(state) {
   return UPDATE_PHASE_LABELS[state] || state || "未知状态";
 }
 
-export function deriveUpdateButtons(viewState) {
+export function deriveUpdateButtons(viewState, selectedDevBranch = "") {
   const s = viewState || createInitialUpdateState();
   const inFlight = [
     "checking",
@@ -193,15 +222,24 @@ export function deriveUpdateButtons(viewState) {
   const canRollback =
     Boolean(s.canMutate) && !s.loading && !s.busy && !inFlight && Boolean(s.hasPrevious) && Boolean(s.rollbackSafe);
   const canSwitch = Boolean(s.supportsChannels && s.canMutate) && !s.loading && !s.busy && !inFlight && !s.pendingAction;
+  const canDevBranches = !s.loading && !s.busy && !inFlight;
   const canDevCheck = !s.loading && !s.busy && !inFlight;
+  const candBranch = String(s.devCandidate?.branch || "master");
+  const normalizedTarget = selectedDevBranch ? normalizeDevBranch(selectedDevBranch) : "";
+  const branchMatches = !normalizedTarget || candBranch === normalizedTarget;
+  const branchSupported = candBranch === "master" || Boolean(s.supportsDevBranches);
   const canDevInstall =
     Boolean(s.canMutate) &&
     !s.loading &&
     !s.busy &&
     !inFlight &&
     s.installMode === "managed" &&
-    Boolean(s.supportsChannels) && Boolean(s.devCandidate?.sha) &&
-    s.devCandidate.sha !== s.currentCommit && !s.pendingAction;
+    Boolean(s.supportsChannels) &&
+    Boolean(s.devCandidate?.sha) &&
+    branchMatches &&
+    branchSupported &&
+    s.devCandidate.sha !== s.currentCommit &&
+    !s.pendingAction;
   const canGitSync = false; // Live editable checkouts have no transactional supervisor.
   return {
     inFlight,
@@ -211,6 +249,7 @@ export function deriveUpdateButtons(viewState) {
     canCancel,
     canRollback,
     canSwitch,
+    canDevBranches,
     canDevCheck,
     canDevInstall,
     canGitSync,
@@ -236,6 +275,67 @@ export function formatInstallModeSummary(installMode, gitDev = null) {
     return { title: "包管理安装", sub: "仅查看状态" };
   }
   return { title: "标准环境", sub: "非受管运行" };
+}
+
+export const DEV_CHECK_SOURCE_OPTIONS = Object.freeze([
+  { value: "github_api", label: "GitHub API（含提交说明，受限流影响）" },
+  { value: "git_ls_remote", label: "git ls-remote（仅查 SHA，不占 API 限额）" },
+]);
+
+export function normalizeDevCheckSource(value) {
+  const raw = String(value || "").trim().toLowerCase();
+  return raw === "git_ls_remote" ? "git_ls_remote" : "github_api";
+}
+
+export function formatDevCheckSourceLabel(source) {
+  return normalizeDevCheckSource(source) === "git_ls_remote" ? "git ls-remote" : "GitHub API";
+}
+
+export function normalizeDevBranch(value) {
+  const raw = String(value || "").trim();
+  if (
+    !raw ||
+    raw.length > 128 ||
+    raw.startsWith("refs/") ||
+    !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(raw) ||
+    raw.includes("..") ||
+    raw.includes("//") ||
+    raw.endsWith("/") ||
+    raw.endsWith(".") ||
+    raw.endsWith(".lock")
+  ) {
+    return "master";
+  }
+  for (const seg of raw.split("/")) {
+    if (!seg || seg.startsWith(".") || seg.endsWith(".lock")) return "master";
+  }
+  return raw;
+}
+
+export function buildDevBranchOptions(devBranches = [], selectedBranch = "master", checkedBranch = "") {
+  const seen = new Set();
+  const options = [];
+  if (Array.isArray(devBranches)) {
+    for (const item of devBranches) {
+      if (!item || typeof item !== "object" || typeof item.name !== "string") continue;
+      const name = normalizeDevBranch(item.name);
+      if (name !== item.name || seen.has(name)) continue;
+      seen.add(name);
+      options.push({
+        name,
+        shortSha: String(item.shortSha || String(item.sha || "").slice(0, 7)),
+      });
+    }
+  }
+  for (const extra of [selectedBranch, checkedBranch, "master"]) {
+    if (!extra) continue;
+    const name = normalizeDevBranch(extra);
+    if (!seen.has(name)) {
+      seen.add(name);
+      options.push({ name, shortSha: "" });
+    }
+  }
+  return options;
 }
 
 export function formatProxySummary(proxyUrl) {

@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from packaging.version import InvalidVersion, Version
 
@@ -44,9 +44,14 @@ EXIT_RECOVERY_REQUIRED = 24
 UPDATER_PROTOCOL_VERSION = 1
 LATEST_RELEASE_API = "https://api.github.com/repos/MGter/xStreamGent/releases/latest"
 RELEASES_LIST_API = "https://api.github.com/repos/MGter/xStreamGent/releases?per_page=20"
+BRANCHES_LIST_API = "https://api.github.com/repos/MGter/xStreamGent/branches?per_page=100"
+OFFICIAL_HTTPS_REMOTE = "https://github.com/MGter/xStreamGent.git"
+DEV_CHECK_SOURCES = ("github_api", "git_ls_remote")
 _STABLE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 _PREVIEW_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9A-Za-z.-]+$")
+_DEV_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _SUPERVISOR_FEATURES = "channels-v2"
+_SUPERVISOR_DEV_BRANCHES_PROTOCOL = "branch-v1"
 _CANCEL_PROTOCOL = "intent-v1"
 _CANCEL_STATES = frozenset(
     {"checking", "downloading", "verifying", "preparing", "staged", "waiting_idle", "draining"}
@@ -360,6 +365,62 @@ def _proxy_handler(proxy_url: str = "") -> urllib.request.ProxyHandler:
     return urllib.request.ProxyHandler()
 
 
+def _sanitize_error_snippet(text: str, *, limit: int = 160) -> str:
+    cleaned = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in str(text or ""))
+    collapsed = " ".join(cleaned.split()).strip()
+    if len(collapsed) > limit:
+        return collapsed[: limit - 1] + "…"
+    return collapsed
+
+
+def _format_github_http_error(
+    action: str,
+    exc: urllib.error.HTTPError,
+    *,
+    suggest_git_ls_remote: bool = False,
+) -> str:
+    headers = exc.headers
+    remaining = ""
+    reset_raw = ""
+    if headers is not None:
+        remaining = str(headers.get("X-RateLimit-Remaining") or "").strip()
+        reset_raw = str(headers.get("X-RateLimit-Reset") or "").strip()
+
+    body_message = ""
+    try:
+        raw_body = exc.read(8192)
+    except OSError:
+        raw_body = b""
+    if raw_body:
+        text = raw_body.decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("message"), str):
+                body_message = _sanitize_error_snippet(parsed["message"])
+        except ValueError:
+            body_message = _sanitize_error_snippet(text)
+
+    is_rate_limited = exc.code in (403, 429) and (
+        remaining == "0" or "rate limit" in body_message.lower()
+    )
+    if is_rate_limited:
+        reset_note = ""
+        if reset_raw.isdigit():
+            try:
+                reset_dt = datetime.fromtimestamp(int(reset_raw), tz=UTC).astimezone()
+                now_local = datetime.now(UTC).astimezone()
+                fmt = "%H:%M" if reset_dt.date() == now_local.date() else "%m-%d %H:%M"
+                reset_note = f"，将于 {reset_dt.strftime(fmt)} 重置"
+            except (OSError, OverflowError, ValueError):
+                reset_note = ""
+        hint = "；可切换非 API 途径 git ls-remote" if suggest_git_ls_remote else ""
+        return f"{action}（HTTP {exc.code}：GitHub API 限流，未认证配额已用尽{reset_note}{hint}）"
+
+    if body_message:
+        return f"{action}（HTTP {exc.code}：{body_message}）"
+    return f"{action}（HTTP {exc.code}）"
+
+
 def _latest_release_metadata(*, proxy_url: str = "") -> dict[str, Any] | None:
     """只读官方 API；支持可选代理 URL 或宿主配置代理、不跟随重定向、不上传模型凭据。"""
     opener = urllib.request.build_opener(_proxy_handler(proxy_url), _NoRedirect())
@@ -373,7 +434,9 @@ def _latest_release_metadata(*, proxy_url: str = "") -> dict[str, Any] | None:
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
-        raise UpdateError(f"发布查询失败（HTTP {exc.code}）", code="network_error") from exc
+        raise UpdateError(
+            _format_github_http_error("发布查询失败", exc), code="network_error"
+        ) from exc
     except (OSError, ValueError) as exc:
         raise UpdateError("无法查询 GitHub 正式发布", code="network_error") from exc
     if (
@@ -398,7 +461,9 @@ def _latest_preview_release_metadata(*, proxy_url: str = "") -> dict[str, Any] |
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
-        raise UpdateError(f"预览版查询失败（HTTP {exc.code}）", code="network_error") from exc
+        raise UpdateError(
+            _format_github_http_error("预览版查询失败", exc), code="network_error"
+        ) from exc
     except (OSError, ValueError) as exc:
         raise UpdateError("无法查询 GitHub 预览版发布", code="network_error") from exc
     if not isinstance(data, list):
@@ -588,6 +653,7 @@ def _list_installed_versions(root: Path) -> list[dict[str, Any]]:
                 "version": ver,
                 "tag": tag,
                 "channel": str(receipt.get("channel") or "stable"),
+                "branch": str(receipt.get("branch") or ""),
                 "commit": str(receipt.get("commit") or "")[:8],
                 "installedAt": str(receipt.get("installed_at") or ""),
                 "isCurrent": is_current,
@@ -630,8 +696,237 @@ def _run_git(
         return subprocess.CompletedProcess(args, 1, stdout="", stderr="Git query unavailable")
 
 
+def normalize_dev_branch(branch: str | None) -> str:
+    """校验并规范化远端 Git 分支名（允许 feat/xxx 等合法分支，阻断选项注入与路径穿越）。"""
+    raw = str(branch or "").strip()
+    if not raw:
+        return "master"
+    if (
+        len(raw) > 128
+        or raw.startswith("refs/")
+        or not _DEV_BRANCH_RE.fullmatch(raw)
+        or ".." in raw
+        or "//" in raw
+        or raw.endswith("/")
+        or raw.endswith(".")
+        or raw.endswith(".lock")
+    ):
+        raise UpdateError("非法的 Git 分支名", code="invalid_argument", exit_code=1)
+    for seg in raw.split("/"):
+        if not seg or seg.startswith(".") or seg.endswith(".lock"):
+            raise UpdateError("非法的 Git 分支名", code="invalid_argument", exit_code=1)
+    return raw
+
+
+def _run_public_git_ls_remote(
+    *args: str, proxy_url: str = "", action_label: str = "查询远端提交"
+) -> str:
+    """以隔离环境运行官方 HTTPS git ls-remote，不读取本地配置或凭据。"""
+    from xsgent.winconsole import hidden_window_kwargs
+
+    normalized_proxy = normalize_update_proxy_url(proxy_url)
+    git_exe = shutil.which("git")
+    if not git_exe:
+        raise UpdateError(
+            "未找到 git 命令，无法通过 git ls-remote 查询", code="dev_check_failed"
+        )
+
+    env: dict[str, str] = {}
+    for key in (
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+
+    proxy_flags: list[str] = []
+    if normalized_proxy:
+        proxy_flags.extend(
+            ["-c", f"http.proxy={normalized_proxy}", "-c", f"https.proxy={normalized_proxy}"]
+        )
+    else:
+        for key in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+
+    cmd = [
+        git_exe,
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "http.followRedirects=false",
+        *proxy_flags,
+        "ls-remote",
+        *args,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+            **hidden_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UpdateError(
+            f"git ls-remote {action_label}失败：{exc}", code="dev_check_failed"
+        ) from exc
+
+    if proc.returncode != 0:
+        detail = _sanitize_error_snippet(proc.stderr or proc.stdout or "")
+        msg = (
+            f"git ls-remote {action_label}失败：{detail}"
+            if detail
+            else f"git ls-remote {action_label}失败（退出码 {proc.returncode}）"
+        )
+        raise UpdateError(msg, code="dev_check_failed")
+    return proc.stdout or ""
+
+
+def _sort_dev_branches(branches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(branches, key=lambda b: (0 if b["name"] == "master" else 1, b["name"]))
+
+
+def _list_dev_branches_via_api(*, proxy_url: str = "") -> list[dict[str, Any]]:
+    req = urllib.request.Request(
+        BRANCHES_LIST_API,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "xStreamGent-update-check",
+        },
+    )
+    opener = urllib.request.build_opener(_proxy_handler(proxy_url), _NoRedirect())
+    try:
+        with opener.open(req, timeout=15) as resp:
+            data = _read_bounded_json(resp)
+    except urllib.error.HTTPError as exc:
+        raise UpdateError(
+            _format_github_http_error(
+                "查询远端分支列表失败", exc, suggest_git_ls_remote=True
+            ),
+            code="dev_check_failed",
+        ) from exc
+    except (OSError, ValueError) as exc:
+        raise UpdateError(f"查询远端分支列表失败：{exc}", code="dev_check_failed") from exc
+
+    if not isinstance(data, list):
+        raise UpdateError("远端分支列表响应格式无效", code="dev_check_failed")
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        raw_name = entry.get("name")
+        if not isinstance(raw_name, str):
+            continue
+        try:
+            name = normalize_dev_branch(raw_name)
+        except UpdateError:
+            continue
+        if name in seen:
+            continue
+        commit_obj = entry.get("commit")
+        sha = (
+            str(commit_obj.get("sha") or "").strip().lower()
+            if isinstance(commit_obj, dict)
+            else ""
+        )
+        if not _FULL_SHA_RE.fullmatch(sha):
+            continue
+        seen.add(name)
+        items.append(
+            {
+                "name": name,
+                "sha": sha,
+                "shortSha": sha[:7],
+                "protected": bool(entry.get("protected")),
+            }
+        )
+    return _sort_dev_branches(items)
+
+
+def _list_dev_branches_via_git(*, proxy_url: str = "") -> list[dict[str, Any]]:
+    stdout = _run_public_git_ls_remote(
+        "--heads",
+        "--",
+        OFFICIAL_HTTPS_REMOTE,
+        proxy_url=proxy_url,
+        action_label="查询远端分支列表",
+    )
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    prefix = "refs/heads/"
+    for line in stdout.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        sha = parts[0].strip().lower()
+        ref = parts[1].strip()
+        if not ref.startswith(prefix) or not _FULL_SHA_RE.fullmatch(sha):
+            continue
+        raw_name = ref[len(prefix) :]
+        try:
+            name = normalize_dev_branch(raw_name)
+        except UpdateError:
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        items.append(
+            {
+                "name": name,
+                "sha": sha,
+                "shortSha": sha[:7],
+                "protected": False,
+            }
+        )
+    return _sort_dev_branches(items)
+
+
+def _fetch_dev_branches(
+    *, proxy_url: str = "", source: str = "github_api"
+) -> list[dict[str, Any]]:
+    src = _normalize_dev_check_source(source)
+    if src == "git_ls_remote":
+        return _list_dev_branches_via_git(proxy_url=proxy_url)
+    return _list_dev_branches_via_api(proxy_url=proxy_url)
+
+
 def _latest_master_commit(branch: str = "master", *, proxy_url: str = "") -> dict[str, Any]:
-    url = f"https://api.github.com/repos/MGter/xStreamGent/commits/{branch}"
+    br = normalize_dev_branch(branch)
+    url = f"https://api.github.com/repos/MGter/xStreamGent/commits/{quote(br, safe='')}"
     req = urllib.request.Request(
         url,
         headers={
@@ -645,10 +940,13 @@ def _latest_master_commit(branch: str = "master", *, proxy_url: str = "") -> dic
             data = _read_bounded_json(resp)
     except urllib.error.HTTPError as exc:
         raise UpdateError(
-            f"查询 master 最新提交失败（HTTP {exc.code}）", code="dev_check_failed"
+            _format_github_http_error(
+                f"查询 {br} 最新提交失败", exc, suggest_git_ls_remote=True
+            ),
+            code="dev_check_failed",
         ) from exc
     except (OSError, ValueError) as exc:
-        raise UpdateError(f"查询 master 最新提交失败：{exc}", code="dev_check_failed") from exc
+        raise UpdateError(f"查询 {br} 最新提交失败：{exc}", code="dev_check_failed") from exc
 
     if not isinstance(data, dict):
         raise UpdateError("远端提交响应格式无效", code="dev_check_failed")
@@ -666,13 +964,73 @@ def _latest_master_commit(branch: str = "master", *, proxy_url: str = "") -> dic
     committer = raw_committer if isinstance(raw_committer, dict) else {}
     committed_at = str(committer.get("date") or "")
     return {
-        "branch": branch,
+        "branch": br,
         "sha": sha,
         "shortSha": sha[:7],
         "message": msg[:200],
         "committedAt": committed_at,
         "verified": False,
+        "source": "github_api",
     }
+
+
+def _latest_master_commit_via_git(
+    branch: str = "master", *, proxy_url: str = ""
+) -> dict[str, Any]:
+    """通过非 API 的官方 HTTPS git ls-remote 获取指定分支 HEAD SHA（不占 REST API 限额）。"""
+    br = normalize_dev_branch(branch)
+    target_ref = f"refs/heads/{br}"
+    stdout = _run_public_git_ls_remote(
+        "--refs",
+        "--",
+        OFFICIAL_HTTPS_REMOTE,
+        target_ref,
+        proxy_url=proxy_url,
+        action_label=f"查询 {br} 最新提交",
+    )
+
+    sha = ""
+    for line in stdout.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) == 2 and parts[1].strip() == target_ref:
+            candidate = parts[0].strip().lower()
+            if _FULL_SHA_RE.fullmatch(candidate):
+                sha = candidate
+                break
+    if not sha:
+        raise UpdateError(
+            f"git ls-remote 未返回有效的 {br} 提交 SHA", code="dev_check_failed"
+        )
+
+    return {
+        "branch": br,
+        "sha": sha,
+        "shortSha": sha[:7],
+        "message": "",
+        "committedAt": "",
+        "verified": False,
+        "source": "git_ls_remote",
+    }
+
+
+def _normalize_dev_check_source(source: str | None) -> str:
+    raw = str(source or "github_api").strip().lower()
+    if raw not in DEV_CHECK_SOURCES:
+        raise UpdateError(
+            "不支持的分支检查途径（仅支持 github_api / git_ls_remote）",
+            code="invalid_argument",
+            exit_code=1,
+        )
+    return raw
+
+
+def _fetch_latest_master_commit(
+    branch: str = "master", *, proxy_url: str = "", source: str = "github_api"
+) -> dict[str, Any]:
+    src = _normalize_dev_check_source(source)
+    if src == "git_ls_remote":
+        return _latest_master_commit_via_git(branch, proxy_url=proxy_url)
+    return _latest_master_commit(branch, proxy_url=proxy_url)
 
 
 def _inspect_git_dev(
@@ -685,6 +1043,7 @@ def _inspect_git_dev(
     remote: str = "origin",
     branch: str = "master",
     proxy_url: str = "",
+    source: str = "github_api",
 ) -> dict[str, Any]:
     if install_mode == "managed":
         return {
@@ -736,7 +1095,7 @@ def _inspect_git_dev(
             "https://github.com/MGter/xStreamGent",
         ):
             raise UpdateError("Web 源码检查仅支持官方 HTTPS origin", code="untrusted_origin")
-        latest = _latest_master_commit(branch, proxy_url=proxy_url)
+        latest = _fetch_latest_master_commit(branch, proxy_url=proxy_url, source=source)
 
     br_res = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
     sha_res = _run_git(repo_root, ["rev-parse", "HEAD"])
@@ -845,6 +1204,13 @@ class UpdateService:
         return self.verified_lifecycle or (
             self.install_info().update_supported
             and os.environ.get("XSGENT_UPDATE_FEATURES") == _SUPERVISOR_FEATURES
+        )
+
+    def _supports_dev_branches(self) -> bool:
+        return self.verified_lifecycle or (
+            self._supports_channels()
+            and os.environ.get("XSGENT_UPDATE_DEV_BRANCHES")
+            == _SUPERVISOR_DEV_BRANCHES_PROTOCOL
         )
 
     def _require_channels(self) -> None:
@@ -966,7 +1332,9 @@ class UpdateService:
             "hasPrevious": (self.root / "previous").is_symlink(),
             "rollbackSafe": rollback_safe or self.verified_lifecycle,
             "supportsChannels": self._supports_channels(),
+            "supportsDevBranches": self._supports_dev_branches(),
             "currentChannel": info.channel,
+            "currentBranch": str(current_receipt.get("branch") or ""),
             "currentCommit": str(current_receipt.get("commit") or ""),
             "installedVersions": _list_installed_versions(self.root),
             "previewCandidate": tx.get("preview_candidate"),
@@ -1703,25 +2071,53 @@ class UpdateService:
         out["trigger"] = trigger_info
         return out
 
+    def dev_branches(
+        self,
+        *,
+        proxy_url: str = "",
+        source: str = "github_api",
+        client_ip: str = "127.0.0.1",
+    ) -> dict[str, Any]:
+        """查询官方仓库远端分支列表（支持 GitHub API 与非 API 的 git ls-remote）。"""
+        normalized_proxy = normalize_update_proxy_url(proxy_url)
+        normalized_source = _normalize_dev_check_source(source)
+        can_mutate, _auth_reason = authorize_update_mutation(client_ip, managed_root=self.root)
+        if normalized_proxy and not can_mutate:
+            raise UpdateError("远端只读客户端不可指定代理", code="forbidden_remote")
+        branches = _fetch_dev_branches(proxy_url=normalized_proxy, source=normalized_source)
+        default_branch = (
+            "master"
+            if any(b["name"] == "master" for b in branches)
+            else (branches[0]["name"] if branches else "master")
+        )
+        return {
+            "branches": branches,
+            "source": normalized_source,
+            "defaultBranch": default_branch,
+            "checkedAt": _utc_now_iso(),
+        }
+
     @_serialize_mutation
     def dev_check(
         self,
         *,
         branch: str = "master",
         proxy_url: str = "",
+        source: str = "github_api",
         client_ip: str = "127.0.0.1",
     ) -> dict[str, Any]:
-        """开发版检查：源码模式执行 git fetch 并返回落后摘要；受管模式查询 master 最新 commit。"""
+        """开发版检查：支持 GitHub REST API 或非 API 的 git ls-remote 查询指定分支最新提交。"""
         normalized_proxy = normalize_update_proxy_url(proxy_url)
-        br = str(branch or "master").strip()
-        if br != "master":
-            raise UpdateError("非法的 Git 分支名", code="invalid_argument", exit_code=1)
+        normalized_source = _normalize_dev_check_source(source)
+        br = normalize_dev_branch(branch)
         info = self.install_info()
         can_mutate, auth_reason = authorize_update_mutation(client_ip, managed_root=self.root)
         if normalized_proxy and not can_mutate:
             raise UpdateError("远端只读客户端不可指定代理", code="forbidden_remote")
         if info.install_mode == "managed":
-            commit_info = _latest_master_commit(br, proxy_url=normalized_proxy)
+            commit_info = _fetch_latest_master_commit(
+                br, proxy_url=normalized_proxy, source=normalized_source
+            )
             tx = self._load_tx()
             if (
                 self._supports_channels()
@@ -1743,6 +2139,7 @@ class UpdateService:
             fetch=True,
             branch=br,
             proxy_url=normalized_proxy,
+            source=normalized_source,
         )
         if not git_info["available"]:
             raise UpdateError(
@@ -1761,6 +2158,7 @@ class UpdateService:
         target_sha: str,
         expected_revision: int,
         operation_id: str,
+        branch: str = "",
         allow_unverified_dev: bool = False,
         proxy_url: str = "",
         client_ip: str = "127.0.0.1",
@@ -1768,6 +2166,7 @@ class UpdateService:
     ) -> dict[str, Any]:
         """受管安装版切换到开发版（独立版本目录部署，复用监督器原子切换与失败自动回滚）。"""
         normalized_proxy = normalize_update_proxy_url(proxy_url)
+        explicit_branch = normalize_dev_branch(branch) if str(branch or "").strip() else ""
         info = self.install_info()
         if not info.update_supported:
             raise UpdateError(
@@ -1799,6 +2198,10 @@ class UpdateService:
             tx.get("operation_id") == op_id
             and tx.get("pending_action") == "install_dev"
             and tx.get("target_sha") == sha
+            and (
+                not explicit_branch
+                or (str(tx.get("target_branch") or "master") == explicit_branch)
+            )
         ):
             out = self.status(client_ip=client_ip)
             out["idempotentReplay"] = True
@@ -1815,17 +2218,33 @@ class UpdateService:
             raise UpdateError("已有升级事务", code="busy", exit_code=EXIT_BUSY)
 
         candidate = tx.get("dev_candidate")
+        if explicit_branch:
+            target_branch = explicit_branch
+        elif isinstance(candidate, dict) and str(candidate.get("branch") or "").strip():
+            target_branch = normalize_dev_branch(str(candidate["branch"]))
+        else:
+            target_branch = "master"
+
         if (
             not isinstance(candidate, dict)
             or candidate.get("sha") != sha
-            or candidate.get("branch") != "master"
+            or candidate.get("branch") != target_branch
         ):
-            raise UpdateError("提交与已检查的 master 快照不匹配", code="candidate_mismatch")
+            raise UpdateError(
+                f"提交与已检查的 {target_branch} 快照不匹配", code="candidate_mismatch"
+            )
+        if target_branch != "master" and not self._supports_dev_branches():
+            raise UpdateError(
+                f"当前固定 supervisor 仅支持部署 master 分支，暂不支持部署 {target_branch}；"
+                "请先按正式签名版本说明刷新 bootstrap",
+                code="supervisor_upgrade_required",
+            )
         if self._current_receipt().get("commit") == sha:
             raise UpdateError("当前已运行该提交", code="already_current")
         tx["from_version_dir"] = Path(info.current_dir).name
         tx["from_version"] = info.version
         tx["target_channel"] = "dev"
+        tx["target_branch"] = target_branch
         tx["target_commit"] = sha
         tx["target_sequence"] = 0
         tx["allow_unverified_dev"] = True

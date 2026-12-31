@@ -554,3 +554,303 @@ def test_old_bootstrap_blocks_new_channel_transactions(tmp_path: Path, monkeypat
         )
     assert exc.value.code == "supervisor_upgrade_required"
     assert not svc.status()["supportsChannels"]
+
+
+def test_github_http_error_formats_rate_limit_and_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+    from datetime import UTC, datetime
+    from email.message import Message
+
+    from xsgent.app import update
+
+    reset_ts = int(datetime.now(UTC).timestamp()) + 1800
+    expected_hhmm = datetime.fromtimestamp(reset_ts, tz=UTC).astimezone().strftime("%H:%M")
+
+    class _RaisingOpener:
+        def __init__(self, code: int, headers_dict: dict[str, str], body: bytes) -> None:
+            self._code = code
+            self._headers_dict = headers_dict
+            self._body = body
+
+        def open(self, *_args: object, **_kwargs: object) -> object:
+            hdrs = Message()
+            for k, v in self._headers_dict.items():
+                hdrs[k] = v
+            raise urllib.error.HTTPError(
+                "https://api.github.com/repos/MGter/xStreamGent/commits/master",
+                self._code,
+                "Forbidden",
+                hdrs,
+                io.BytesIO(self._body),
+            )
+
+    rate_limit_body = (
+        b'{"message":"API rate limit exceeded for 203.0.113.10. '
+        b'(But here\'s the good news...)"}'
+    )
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *_a, **_kw: _RaisingOpener(
+            403,
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(reset_ts)},
+            rate_limit_body,
+        ),
+    )
+    with pytest.raises(UpdateError) as exc:
+        update._latest_master_commit("master")
+    assert exc.value.code == "dev_check_failed"
+    assert "GitHub API 限流" in str(exc.value)
+    assert expected_hhmm in str(exc.value)
+    assert "git ls-remote" in str(exc.value)
+
+    with pytest.raises(UpdateError) as rel_exc:
+        update._latest_release_metadata()
+    assert rel_exc.value.code == "network_error"
+    assert "GitHub API 限流" in str(rel_exc.value)
+    assert "git ls-remote" not in str(rel_exc.value)
+
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *_a, **_kw: _RaisingOpener(403, {}, b'{"message":"Resource not accessible"}'),
+    )
+    with pytest.raises(UpdateError) as msg_exc:
+        update._latest_master_commit("master")
+    assert "HTTP 403：Resource not accessible" in str(msg_exc.value)
+
+
+def test_latest_master_commit_via_git_parses_sha_and_isolates_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    import subprocess
+
+    from xsgent.app import update
+
+    captured: dict[str, object] = {}
+    sha = "c" * 40
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=f"{sha}\trefs/heads/master\n",
+            stderr="",
+        )
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:30809")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:30809")
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/git")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    result = update._latest_master_commit_via_git("master", proxy_url="http://127.0.0.1:7890/")
+    assert result["sha"] == sha
+    assert result["shortSha"] == sha[:7]
+    assert result["source"] == "git_ls_remote"
+    assert result["message"] == ""
+    cmd = captured["cmd"]
+    env = captured["env"]
+    assert isinstance(cmd, list)
+    assert isinstance(env, dict)
+    assert "http.proxy=http://127.0.0.1:7890" in cmd
+    assert "https.proxy=http://127.0.0.1:7890" in cmd
+    assert "protocol.allow=never" in cmd
+    assert "protocol.https.allow=always" in cmd
+    assert "HTTP_PROXY" not in env
+    assert "HTTPS_PROXY" not in env
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 128, stdout="", stderr="fatal: unable to access repo\n"
+        ),
+    )
+    with pytest.raises(UpdateError) as err:
+        update._latest_master_commit_via_git("master")
+    assert err.value.code == "dev_check_failed"
+    assert "unable to access repo" in str(err.value)
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="not-a-sha\n", stderr=""),
+    )
+    with pytest.raises(UpdateError) as bad_sha:
+        update._latest_master_commit_via_git("master")
+    assert bad_sha.value.code == "dev_check_failed"
+
+
+def test_managed_dev_check_supports_optional_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xsgent.app import update
+
+    svc, _, _, _root = _make_managed_service(tmp_path)
+    sha = "d" * 40
+    called: list[tuple[str, str]] = []
+
+    def fake_git(branch: str = "master", *, proxy_url: str = "") -> dict[str, object]:
+        called.append((branch, proxy_url))
+        return {
+            "branch": branch,
+            "sha": sha,
+            "shortSha": sha[:7],
+            "message": "",
+            "committedAt": "",
+            "verified": False,
+            "source": "git_ls_remote",
+        }
+
+    monkeypatch.setattr(update, "_latest_master_commit_via_git", fake_git)
+    checked = svc.dev_check(
+        branch="master", proxy_url="http://127.0.0.1:7890", source="git_ls_remote"
+    )
+    assert called == [("master", "http://127.0.0.1:7890")]
+    assert checked["devCandidate"]["sha"] == sha
+    assert checked["devCandidate"]["source"] == "git_ls_remote"
+
+    with pytest.raises(UpdateError) as bad_src:
+        svc.dev_check(branch="master", source="unknown")
+    assert bad_src.value.code == "invalid_argument"
+
+
+def test_normalize_dev_branch_and_list_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import subprocess
+
+    from xsgent.app import update
+
+    assert update.normalize_dev_branch("") == "master"
+    assert update.normalize_dev_branch("feat/windows-desktop-packaging") == (
+        "feat/windows-desktop-packaging"
+    )
+    assert update.normalize_dev_branch("release/v0.42.0") == "release/v0.42.0"
+    for bad in (
+        "-upload-pack=evil",
+        "foo..bar",
+        "refs/heads/master",
+        "feat/.hidden",
+        "feat/bar.lock",
+        "a//b",
+        "a/b/",
+        "bad name",
+    ):
+        with pytest.raises(UpdateError) as err:
+            update.normalize_dev_branch(bad)
+        assert err.value.code == "invalid_argument"
+
+    sha_m = "1" * 40
+    sha_f = "2" * 40
+    sha_x = "3" * 40
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/git")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(
+                f"{sha_x}\trefs/heads/fix/dot-harness-review\n"
+                f"{sha_f}\trefs/heads/feat/windows-desktop-packaging\n"
+                f"{sha_m}\trefs/heads/master\n"
+                f"{sha_m}\trefs/heads/invalid..name\n"
+            ),
+            stderr="",
+        ),
+    )
+
+    svc, _, _, _root = _make_managed_service(tmp_path)
+    out = svc.dev_branches(source="git_ls_remote")
+    assert out["source"] == "git_ls_remote"
+    assert out["defaultBranch"] == "master"
+    assert [b["name"] for b in out["branches"]] == [
+        "master",
+        "feat/windows-desktop-packaging",
+        "fix/dot-harness-review",
+    ]
+    assert out["branches"][0]["sha"] == sha_m
+    assert out["branches"][1]["shortSha"] == sha_f[:7]
+
+    with pytest.raises(UpdateError) as remote_err:
+        svc.dev_branches(
+            source="git_ls_remote",
+            proxy_url="http://127.0.0.1:7890",
+            client_ip="198.51.100.20",
+        )
+    assert remote_err.value.code == "forbidden_remote"
+
+
+def test_managed_dev_custom_branch_check_install_and_bootstrap_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xsgent.app import update
+
+    svc, _, _, root = _make_managed_service(tmp_path)
+    branch = "feat/windows-desktop-packaging"
+    sha = "f" * 40
+
+    monkeypatch.setattr(
+        update,
+        "_latest_master_commit_via_git",
+        lambda br="master", *, proxy_url="": {
+            "branch": br,
+            "sha": sha,
+            "shortSha": sha[:7],
+            "message": "",
+            "committedAt": "",
+            "verified": False,
+            "source": "git_ls_remote",
+        },
+    )
+    checked = svc.dev_check(branch=branch, source="git_ls_remote")
+    assert checked["devCandidate"]["branch"] == branch
+    assert checked["devCandidate"]["sha"] == sha
+    assert checked["supportsDevBranches"] is True
+
+    # 分支不匹配拒绝
+    with pytest.raises(UpdateError) as mismatch:
+        svc.request_dev_install(
+            target_sha=sha,
+            branch="master",
+            expected_revision=checked["stateRevision"],
+            operation_id="op-branch-mismatch",
+            allow_unverified_dev=True,
+        )
+    assert mismatch.value.code == "candidate_mismatch"
+
+    # 旧固定 bootstrap 不支持非 master 分支部署
+    monkeypatch.setattr(svc, "_supports_dev_branches", lambda: False)
+    with pytest.raises(UpdateError) as old_sup:
+        svc.request_dev_install(
+            target_sha=sha,
+            branch=branch,
+            expected_revision=checked["stateRevision"],
+            operation_id="op-branch-old-sup",
+            allow_unverified_dev=True,
+        )
+    assert old_sup.value.code == "supervisor_upgrade_required"
+
+    # 新 bootstrap 允许部署指定分支并写入 target_branch
+    monkeypatch.setattr(svc, "_supports_dev_branches", lambda: True)
+    out = svc.request_dev_install(
+        target_sha=sha,
+        branch=branch,
+        expected_revision=checked["stateRevision"],
+        operation_id="op-branch-ok",
+        allow_unverified_dev=True,
+    )
+    assert out["pendingAction"] == "install_dev"
+    tx = json.loads((root / "update" / "transaction.json").read_text(encoding="utf-8"))
+    assert tx["target_branch"] == branch
+    assert tx["target_sha"] == sha

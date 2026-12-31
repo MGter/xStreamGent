@@ -2,16 +2,23 @@
 
 import { h, icon } from "./util.js";
 import {
+  DEV_CHECK_SOURCE_OPTIONS,
+  buildDevBranchOptions,
   buildInstallOperationId,
   createInitialUpdateState,
   deriveUpdateButtons,
+  formatDevCheckSourceLabel,
   formatInstallModeSummary,
   formatProxySummary,
   formatUpdatePhaseLabel,
+  normalizeDevBranch,
+  normalizeDevCheckSource,
   reduceUpdateAction,
 } from "./update_state.js";
 
 const PROXY_STORAGE_KEY = "xsgent.update.proxyUrl";
+const DEV_CHECK_SOURCE_STORAGE_KEY = "xsgent.update.devCheckSource";
+const DEV_BRANCH_STORAGE_KEY = "xsgent.update.devBranch";
 
 const CHANNEL_DEFS = Object.freeze([
   {
@@ -57,6 +64,44 @@ function saveProxyUrl(value) {
   }
 }
 
+function readSavedDevCheckSource() {
+  try {
+    return typeof localStorage !== "undefined"
+      ? normalizeDevCheckSource(localStorage.getItem(DEV_CHECK_SOURCE_STORAGE_KEY))
+      : "github_api";
+  } catch {
+    return "github_api";
+  }
+}
+
+function saveDevCheckSource(value) {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(DEV_CHECK_SOURCE_STORAGE_KEY, normalizeDevCheckSource(value));
+  } catch {
+    // 忽略私密模式存储限制
+  }
+}
+
+function readSavedDevBranch() {
+  try {
+    return typeof localStorage !== "undefined"
+      ? normalizeDevBranch(localStorage.getItem(DEV_BRANCH_STORAGE_KEY))
+      : "master";
+  } catch {
+    return "master";
+  }
+}
+
+function saveDevBranch(value) {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(DEV_BRANCH_STORAGE_KEY, normalizeDevBranch(value));
+  } catch {
+    // 忽略私密模式存储限制
+  }
+}
+
 function channelLabel(channel) {
   if (channel === "preview") return "预览版";
   if (channel === "dev" || channel === "source") return "源码版";
@@ -90,6 +135,8 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
   let devOptIn = false; // 源码渠道默认关闭
   let proxyInput = readSavedProxyUrl();
   let proxyExpanded = Boolean(proxyInput);
+  let devCheckSource = readSavedDevCheckSource();
+  let selectedDevBranch = readSavedDevBranch();
   let pendingSwitch = null; // { dir, version, tag, switchSafe, allowIncompatible }
   let pollTimer = null;
   let polling = false;
@@ -105,6 +152,7 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
     const verPrimary = state.currentVersion ? `v${state.currentVersion}` : "未知";
     const verSub = [
       channelLabel(state.currentChannel),
+      state.currentBranch || "",
       state.currentCommit ? `@${state.currentCommit.slice(0, 7)}` : "",
     ]
       .filter(Boolean)
@@ -369,7 +417,7 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
         h(
           "span.upd-switch-desc",
           {},
-          "部署官方 master 提交，未经签名验证，启动后数据可能无法回滚。",
+          "部署所选官方分支提交，未经签名验证，启动后数据可能无法回滚。",
         ),
       ),
       h("input.upd-switch-input", {
@@ -386,31 +434,133 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
 
     const blocks = [optInRow];
 
+    const sourceSelectRow = h(
+      "div.upd-kv-row.upd-kv-control-row",
+      {},
+      h("label.upd-kv-key", { for: "upd-dev-check-source" }, "检查途径"),
+      h(
+        "select#upd-dev-check-source.upd-select",
+        {
+          "aria-label": "源码分支检查途径",
+          disabled: Boolean(state.loading || state.busy || buttons.inFlight),
+          value: devCheckSource,
+          onchange: (ev) => {
+            devCheckSource = normalizeDevCheckSource(ev.target.value);
+            saveDevCheckSource(devCheckSource);
+          },
+        },
+        ...DEV_CHECK_SOURCE_OPTIONS.map((opt) =>
+          h(
+            "option",
+            { value: opt.value, selected: devCheckSource === opt.value },
+            opt.label,
+          ),
+        ),
+      ),
+    );
+
+    const branchOptions = buildDevBranchOptions(
+      state.devBranches,
+      selectedDevBranch,
+      devCand?.branch || gitDev?.targetBranch || "",
+    );
+    const branchSelectRow = h(
+      "div.upd-kv-row.upd-kv-control-row",
+      {},
+      h("label.upd-kv-key", { for: "upd-dev-branch" }, "目标分支"),
+      h(
+        "div.upd-branch-controls",
+        {},
+        h(
+          "select#upd-dev-branch.upd-select.upd-branch-select",
+          {
+            "aria-label": "目标分支",
+            disabled: Boolean(state.loading || state.busy || buttons.inFlight),
+            value: selectedDevBranch,
+            onchange: (ev) => {
+              selectedDevBranch = normalizeDevBranch(ev.target.value);
+              saveDevBranch(selectedDevBranch);
+              render();
+            },
+          },
+          ...branchOptions.map((opt) =>
+            h(
+              "option",
+              { value: opt.name, selected: selectedDevBranch === opt.name },
+              opt.shortSha ? `${opt.name} (${opt.shortSha})` : opt.name,
+            ),
+          ),
+        ),
+        h(
+          "button.upd-btn.is-compact",
+          {
+            type: "button",
+            disabled: !buttons.canDevBranches,
+            onclick: () => void runDevBranches(),
+          },
+          state.loading ? "查询中…" : "查询分支",
+        ),
+      ),
+    );
+
     if (isManaged) {
+      const candBranch = devCand?.branch || "master";
+      const latestText = devCand?.sha
+        ? devCand.message
+          ? `[${candBranch}] ${devCand.shortSha || devCand.sha.slice(0, 7)} — ${devCand.message}`
+          : devCand.source === "git_ls_remote"
+            ? `[${candBranch}] ${devCand.shortSha || devCand.sha.slice(0, 7)}（via git ls-remote，无提交说明）`
+            : `[${candBranch}] ${devCand.shortSha || devCand.sha.slice(0, 7)} — (无提交信息)`
+        : "尚未检查";
+      const supervisorSupportText = state.supportsDevBranches
+        ? "支持多分支独立目录部署"
+        : state.supportsChannels
+          ? "支持三渠道部署（其他分支需刷新 bootstrap）"
+          : "需先按正式签名发行说明刷新固定 bootstrap";
       const rows = [
-        kvRow(
-          "监督器支持",
-          state.supportsChannels ? "支持三渠道独立目录部署" : "需先按正式签名发行说明刷新固定 bootstrap",
-        ),
+        kvRow("监督器支持", supervisorSupportText),
         kvRow("部署目录", "versions/dev-<sha>（锁定依赖，启动失败恢复原程序）", { mono: false }),
-        kvRow("目标分支", devCand?.branch || "master", { mono: true }),
-        kvRow(
-          "最新提交",
-          devCand?.sha
-            ? `${devCand.shortSha || devCand.sha.slice(0, 7)} — ${devCand.message || "(无提交信息)"}`
-            : "尚未检查",
-          { mono: Boolean(devCand?.sha) },
-        ),
+        sourceSelectRow,
+        branchSelectRow,
+        kvRow("已检快照", latestText, { mono: Boolean(devCand?.sha) }),
       ];
+      if (devCand?.source) {
+        rows.push(kvRow("查询来源", formatDevCheckSourceLabel(devCand.source), { mono: true }));
+      }
       if (devCand?.committedAt) {
         rows.push(kvRow("提交时间", formatTimestamp(devCand.committedAt), { mono: true }));
       }
       blocks.push(h("div.upd-kv-list", {}, ...rows));
+      if (devCand?.sha && candBranch !== selectedDevBranch) {
+        blocks.push(
+          h(
+            "div.upd-inline-note",
+            {},
+            `当前已检快照来自 ${candBranch}；请先点击下方「检查提交」获取 ${selectedDevBranch} 最新 SHA 后再部署。`,
+          ),
+        );
+      }
+      if (selectedDevBranch !== "master" && !state.supportsDevBranches) {
+        blocks.push(
+          h(
+            "div.upd-inline-note.is-warn",
+            {},
+            `当前固定 supervisor 仅支持部署 master 分支，暂不支持部署 ${selectedDevBranch}；请先按正式签名版本说明刷新 bootstrap。`,
+          ),
+        );
+      }
     } else if (gitDev?.available) {
+      const targetBranch = gitDev.targetBranch || selectedDevBranch;
       const rows = [
         kvRow("同步方式", "源码工作树仅检查；停止服务后手动 git pull --ff-only 与 uv sync --locked"),
+        sourceSelectRow,
+        branchSelectRow,
         kvRow("当前提交", `${gitDev.branch || "HEAD"} @ ${gitDev.commit || "未知"}`, { mono: true }),
-        kvRow("官方 master", gitDev.remoteCommit ? gitDev.remoteCommit.slice(0, 12) : "尚未检查", { mono: true }),
+        kvRow(
+          `远端 ${targetBranch}`,
+          gitDev.remoteCommit ? gitDev.remoteCommit.slice(0, 12) : "尚未检查",
+          { mono: true },
+        ),
         kvRow("工作区状态", gitDev.dirty ? "存在未提交改动（禁止覆盖）" : "干净（可快进同步）", {
           tone: gitDev.dirty ? "warn" : "ok",
         }),
@@ -469,7 +619,7 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
           onclick: () => void runDevCheck(),
         },
         icon("refresh"),
-        h("span", {}, state.loading ? "检查中…" : "检查 master 提交"),
+        h("span", {}, state.loading ? "检查中…" : `检查 ${selectedDevBranch} 提交`),
       ),
     ];
 
@@ -548,6 +698,7 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
           });
 
           const subParts = [item.dir];
+          if (item.branch) subParts.push(item.branch);
           if (item.commit) subParts.push(item.commit);
           if (item.installedAt) subParts.push(formatTimestamp(item.installedAt));
 
@@ -790,7 +941,7 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
   }
 
   function render() {
-    const buttons = deriveUpdateButtons(state);
+    const buttons = deriveUpdateButtons(state, selectedDevBranch);
     const busyOrLocked = Boolean(state.loading || state.busy || buttons.inFlight);
 
     const scrollBody = h(
@@ -938,22 +1089,53 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
     render();
   }
 
+  async function runDevBranches() {
+    state = reduceUpdateAction(state, { type: "begin_loading" });
+    render();
+    try {
+      const data = await rpc("update.dev_branches", {
+        proxyUrl: currentProxyUrl(),
+        source: devCheckSource,
+      });
+      state = reduceUpdateAction(state, { type: "dev_branches", payload: data });
+      const names = state.devBranches.map((item) => item.name);
+      if (names.length && !names.includes(selectedDevBranch)) {
+        selectedDevBranch = normalizeDevBranch(data?.defaultBranch || names[0]);
+        saveDevBranch(selectedDevBranch);
+      }
+      toast?.(
+        names.length
+          ? `已查询到 ${names.length} 个远端分支（${formatDevCheckSourceLabel(data?.source || devCheckSource)}）`
+          : "未查询到可用远端分支",
+        "info",
+      );
+    } catch (err) {
+      state = reduceUpdateAction(state, { type: "error", message: err?.message || String(err) });
+    }
+    render();
+  }
+
   async function runDevCheck() {
+    const targetBranch = normalizeDevBranch(selectedDevBranch);
     state = reduceUpdateAction(state, { type: "begin_loading" });
     render();
     try {
       const data = await rpc("update.dev_check", {
-        branch: "master",
+        branch: targetBranch,
         proxyUrl: currentProxyUrl(),
+        source: devCheckSource,
       });
       state = reduceUpdateAction(state, { type: "status", payload: data });
       if (state.installMode === "managed" && state.devCandidate?.shortSha) {
-        toast?.(`master 最新提交：${state.devCandidate.shortSha}`, "info");
+        toast?.(
+          `${state.devCandidate.branch || targetBranch} 最新提交：${state.devCandidate.shortSha}`,
+          "info",
+        );
       } else if (typeof state.gitDev?.behindCount === "number") {
         toast?.(
           state.gitDev.behindCount > 0
             ? `发现 ${state.gitDev.behindCount} 个新提交`
-            : "当前 master 已是最新",
+            : `当前 ${targetBranch} 已是最新`,
           "info",
         );
       }
@@ -965,18 +1147,23 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
 
   async function runDevInstall() {
     if (!devOptIn || !state.devCandidate?.sha) return;
+    const targetBranch = normalizeDevBranch(state.devCandidate.branch || selectedDevBranch);
     state = reduceUpdateAction(state, { type: "begin_busy" });
     render();
     try {
       const data = await rpc("update.dev_install", {
         targetSha: state.devCandidate.sha,
+        branch: targetBranch,
         expectedRevision: state.stateRevision,
         operationId: buildInstallOperationId(),
         allowUnverifiedDev: true,
         proxyUrl: currentProxyUrl(),
       });
       state = reduceUpdateAction(state, { type: "status", payload: data });
-      toast?.(`已提交源码版 ${state.devCandidate.shortSha || ""} 独立目录部署，排空后将重启`, "info");
+      toast?.(
+        `已提交源码版 ${targetBranch} @ ${state.devCandidate.shortSha || ""} 独立目录部署，排空后将重启`,
+        "info",
+      );
     } catch (err) {
       state = reduceUpdateAction(state, { type: "error", message: err?.message || String(err) });
     }

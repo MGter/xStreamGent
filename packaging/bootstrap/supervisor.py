@@ -686,22 +686,52 @@ def stage(
     return save(root, tx, "staged", staged_version_dir=name), target
 
 
+_DEV_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def _normalize_dev_branch(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return "master"
+    if (
+        len(raw) > 128
+        or raw.startswith("refs/")
+        or not _DEV_BRANCH_RE.fullmatch(raw)
+        or ".." in raw
+        or "//" in raw
+        or raw.endswith("/")
+        or raw.endswith(".")
+        or raw.endswith(".lock")
+    ):
+        raise upd.UpdaterError("开发版分支名非法", code="candidate_mismatch")
+    for seg in raw.split("/"):
+        if not seg or seg.startswith(".") or seg.endswith(".lock"):
+            raise upd.UpdaterError("开发版分支名非法", code="candidate_mismatch")
+    return raw
+
+
 def stage_dev_commit(
     root: Path, tx: dict[str, Any], *, checkpoint=lambda: None
 ) -> tuple[dict, Path]:
-    """在独立版本目录部署 master 指定 commit（绝不修改当前运行目录，复用原子切换与回滚）。"""
+    """在独立版本目录部署指定分支 commit（绝不修改当前运行目录，复用原子切换与回滚）。"""
     checkpoint()
     sha = str(tx.get("target_sha") or "").strip().lower()
     candidate = tx.get("dev_candidate")
+    raw_branch = tx.get("target_branch") or (
+        candidate.get("branch") if isinstance(candidate, dict) else "master"
+    )
+    branch = _normalize_dev_branch(raw_branch)
     if (
         not re.fullmatch(r"[0-9a-f]{40}", sha)
         or tx.get("allow_unverified_dev") is not True
         or not isinstance(candidate, dict)
-        or candidate.get("branch") != "master"
+        or candidate.get("branch") != branch
         or candidate.get("sha") != sha
         or tx.get("target_commit") != sha
     ):
-        raise upd.UpdaterError("开发版必须绑定已确认的 master SHA", code="candidate_mismatch")
+        raise upd.UpdaterError(
+            f"开发版必须绑定已确认的 {branch} SHA", code="candidate_mismatch"
+        )
     old = get_version_dir(root)
     receipt = install_receipt(old)
     if tx.get("from_version_dir") != old.name or tx.get("from_version") != receipt["version"]:
@@ -745,7 +775,8 @@ def stage_dev_commit(
                     "1",
                     "--single-branch",
                     "--branch",
-                    "master",
+                    branch,
+                    "--",
                     f"https://github.com/{REPOSITORY}.git",
                     str(source),
                 ],
@@ -769,7 +800,9 @@ def stage_dev_commit(
                 text=True,
             ).stdout.strip()
             if fetched != sha:
-                raise upd.UpdaterError("master 已更新，请重新检查并确认", code="candidate_mismatch")
+                raise upd.UpdaterError(
+                    f"{branch} 已更新，请重新检查并确认", code="candidate_mismatch"
+                )
             import tomllib
 
             project = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8")).get(
@@ -834,6 +867,7 @@ def stage_dev_commit(
                     **receipt,
                     "cli_update_protocol": cli_proto,
                     "channel": "dev",
+                    "branch": branch,
                     "version": version,
                     "tag": f"dev-{sha[:12]}",
                     "version_dir": name,
@@ -933,6 +967,7 @@ class Supervisor:
             "XSGENT_UPDATE_SUPERVISOR": self.nonce,
             "XSGENT_UPDATE_FEATURES": "channels-v2",
             "XSGENT_UPDATE_CANCEL_PROTOCOL": "intent-v1",
+            "XSGENT_UPDATE_DEV_BRANCHES": "branch-v1",
         }
         if not first:
             environment["XSGENT_WEB_NO_OPEN"] = "1"

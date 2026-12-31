@@ -439,3 +439,94 @@ def test_interactive_tty_menu_renders_and_exits(monkeypatch: pytest.MonkeyPatch)
     assert "xsgent 更新中心" in res.output
     assert "1. Stable 检查并安装" in res.output
     assert "7. 退出" in res.output
+
+
+def test_update_branches_and_custom_branch_source_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    branch = "feat/windows-desktop-packaging"
+    sha_ok = "d" * 40
+    fake = _patch_client(
+        monkeypatch,
+        {
+            "update.status": _base_status(),
+            "update.dev_branches": {
+                "branches": [
+                    {"name": "master", "sha": "a" * 40, "shortSha": "aaaaaaa", "protected": True},
+                    {"name": branch, "sha": sha_ok, "shortSha": "ddddddd", "protected": False},
+                ],
+                "source": "git_ls_remote",
+                "defaultBranch": "master",
+            },
+            "update.dev_check": {
+                "stateRevision": 9,
+                "currentCommit": "c" * 40,
+                "devCandidate": {
+                    "branch": branch,
+                    "sha": sha_ok,
+                    "shortSha": "ddddddd",
+                    "verified": False,
+                    "source": "git_ls_remote",
+                },
+            },
+            "update.dev_install": lambda args: {
+                "operationId": args["operationId"],
+                "state": "preparing",
+            },
+        },
+    )
+    runner = CliRunner()
+
+    r_br = runner.invoke(
+        cli_main, ["update", "branches", "--source", "git_ls_remote", "--json"]
+    )
+    assert r_br.exit_code == 0
+    br_out = json.loads(r_br.output)
+    assert [b["name"] for b in br_out["branches"]] == ["master", branch]
+
+    r_chk = runner.invoke(
+        cli_main,
+        [
+            "update",
+            "check",
+            "--channel",
+            "source",
+            "--branch",
+            branch,
+            "--source",
+            "git_ls_remote",
+            "--json",
+        ],
+    )
+    assert r_chk.exit_code == 10
+    chk_calls = [c for c in fake.calls if c[0] == "update.dev_check"]
+    assert chk_calls[-1][1]["branch"] == branch
+    assert chk_calls[-1][1]["source"] == "git_ls_remote"
+
+    r_bad = runner.invoke(
+        cli_main, ["update", "check", "--channel", "stable", "--branch", branch, "--json"]
+    )
+    assert r_bad.exit_code == 2
+    assert json.loads(r_bad.output)["code"] == "invalid_argument"
+
+    r_inst = runner.invoke(
+        cli_main,
+        [
+            "update",
+            "install",
+            "--channel",
+            "source",
+            "--branch",
+            branch,
+            "--source",
+            "git_ls_remote",
+            "--operation-id",
+            "op-branch-1234",
+            "--yes",
+            "--allow-unverified-dev",
+            "--json",
+        ],
+    )
+    assert r_inst.exit_code == 0
+    inst_calls = [c for c in fake.calls if c[0] == "update.dev_install"]
+    assert len(inst_calls) == 1
+    assert inst_calls[0][1]["branch"] == branch
+    assert inst_calls[0][1]["targetSha"] == sha_ok

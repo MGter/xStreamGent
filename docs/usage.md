@@ -646,7 +646,7 @@ uv run pytest --testmon
 
 
 ### 更新中心（三渠道）
-点击 Web 版本号，可手动检查 Stable（默认）、签名 Preview 或官方 master Source。Preview 仅在人工生成并发布后出现。Source 需明确确认未经签名的风险，不提供使用后数据无损回滚保证。旧受管 Supervisor 必须先依照 [0046](designs/0046-release-distribution-and-self-update-PLAN.md) 使用正式签名发行刷新，不能用未验签的源码覆盖。源码工作树只查状态，停止服务后手动同步；受管模式才支持独立目录一键部署并重启。
+点击 Web 版本号，可手动检查 Stable（默认）、签名 Preview 或官方 Source 分支。Source 渠道支持先查询远端分支列表并选择目标分支，且可在 `GitHub API` 与不占 REST API 限额的 `git ls-remote` 之间切换检查途径；遇到 GitHub API 限流（HTTP 403/429）时会提示配额重置时间。Preview 仅在人工生成并发布后出现。Source 需明确确认未经签名的风险，不提供使用后数据无损回滚保证。旧受管 Supervisor 必须先依照 [0046](designs/0046-release-distribution-and-self-update-PLAN.md) 使用正式签名发行刷新，不能用未验签的源码覆盖；部署非 `master` 分支需监督器声明 `XSGENT_UPDATE_DEV_BRANCHES=branch-v1`。源码工作树只查状态，停止服务后手动同步；受管模式才支持独立目录一键部署并重启。
 
 #### CLI / Web 同一更新中心（受管 Linux，0049）
 
@@ -656,8 +656,11 @@ uv run pytest --testmon
 ```bash
 xsgent update                          # TTY 交互菜单；非 TTY 查询状态
 xsgent update status --json            # 服务离线则本地只读快照
+xsgent update branches --source git_ls_remote  # 查询远端可用源码分支（不占 API 限额）
 xsgent update check --channel stable   # 退出 10：有新版本；0：无更新
+xsgent update check --channel source --branch master --source git_ls_remote
 xsgent update install --channel stable --yes --wait
+xsgent update install --channel source --branch <branch> --source git_ls_remote --yes --allow-unverified-dev --wait
 xsgent update wait --operation-id <ID>
 xsgent update cancel --operation-id <ID> --yes
 xsgent update rollback --yes --wait

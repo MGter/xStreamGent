@@ -632,6 +632,61 @@ def update_status_cmd(ctx: click.Context, web_url: str, as_json: bool) -> None:
         _print_status_human(data, service_url=service_url)
 
 
+@update_group.command("branches")
+@click.option(
+    "--source",
+    type=click.Choice(["github_api", "git_ls_remote"], case_sensitive=False),
+    default="github_api",
+    show_default=True,
+    help="查询远端分支的途径（git_ls_remote 不占用 GitHub REST API 限额）。",
+)
+@click.option("--proxy", "proxy_url", default="", help="本次查询使用的无凭据回环代理地址。")
+@click.option("--url", "web_url", default="", help="指定本机 Web 回环地址。")
+@click.option("--json", "as_json", is_flag=True, help="以单个 JSON 对象输出分支列表。")
+@click.pass_context
+def update_branches_cmd(
+    ctx: click.Context,
+    source: str,
+    proxy_url: str,
+    web_url: str,
+    as_json: bool,
+) -> None:
+    """查询官方仓库可用于源码渠道更新的远端分支列表。"""
+    resolved_url = _resolve_url(ctx, web_url)
+    src = source.lower()
+    try:
+        norm_proxy = validate_download_proxy(proxy_url)
+
+        async def _list() -> dict[str, Any]:
+            client, _ = await discover_and_connect(explicit_url=resolved_url or None)
+            try:
+                return await client.call(
+                    "update.dev_branches", {"proxyUrl": norm_proxy, "source": src}
+                )
+            finally:
+                await client.close()
+
+        data = _run_async(_list())
+    except UpdateClientError as exc:
+        _emit_error(exc, as_json=as_json)
+        sys.exit(exc.exit_code)
+
+    if as_json:
+        _emit_json(data)
+        return
+    branches = data.get("branches")
+    if not isinstance(branches, list) or not branches:
+        click.echo("未查询到可用远端分支。")
+        return
+    click.echo(f"远端分支（共 {len(branches)} 个，来源：{data.get('source', src)}）：")
+    for item in branches:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "")
+        short_sha = str(item.get("shortSha") or str(item.get("sha") or "")[:7])
+        click.echo(f"  - {name} @ {short_sha}")
+
+
 @update_group.command("check")
 @click.option(
     "--channel",
@@ -640,6 +695,17 @@ def update_status_cmd(ctx: click.Context, web_url: str, as_json: bool) -> None:
     show_default=True,
     help="检查的发布渠道。",
 )
+@click.option(
+    "--branch", "branch", default="master", show_default=True, help="目标分支（仅 source）。"
+)
+@click.option(
+    "--source",
+    "check_source",
+    type=click.Choice(["github_api", "git_ls_remote"], case_sensitive=False),
+    default="github_api",
+    show_default=True,
+    help="源码分支检查途径（仅 source；git_ls_remote 不占 API 限额）。",
+)
 @click.option("--proxy", "proxy_url", default="", help="本次检查使用的无凭据回环代理地址。")
 @click.option("--url", "web_url", default="", help="指定本机 Web 回环地址。")
 @click.option("--json", "as_json", is_flag=True, help="以单个 JSON 对象输出检查结果。")
@@ -647,6 +713,8 @@ def update_status_cmd(ctx: click.Context, web_url: str, as_json: bool) -> None:
 def update_check_cmd(
     ctx: click.Context,
     channel: str,
+    branch: str,
+    check_source: str,
     proxy_url: str,
     web_url: str,
     as_json: bool,
@@ -654,6 +722,16 @@ def update_check_cmd(
     """检查目标渠道的最新候选（有更新返回 10，无更新返回 0）。"""
     resolved_url = _resolve_url(ctx, web_url)
     ch = channel.lower()
+    br = branch.strip() or "master"
+    src = check_source.lower()
+    if ch != "source" and (br != "master" or src != "github_api"):
+        exc = UpdateClientError(
+            f"--channel {ch} 不接受 --branch 或 --source（仅 --channel source 可用）",
+            code="invalid_argument",
+            exit_code=2,
+        )
+        _emit_error(exc, as_json=as_json)
+        sys.exit(2)
     try:
         norm_proxy = validate_download_proxy(proxy_url)
 
@@ -662,7 +740,8 @@ def update_check_cmd(
             try:
                 if ch == "source":
                     return await client.call(
-                        "update.dev_check", {"branch": "master", "proxyUrl": norm_proxy}
+                        "update.dev_check",
+                        {"branch": br, "proxyUrl": norm_proxy, "source": src},
                     )
                 return await client.call("update.check", {"channel": ch, "proxyUrl": norm_proxy})
             finally:
@@ -679,8 +758,9 @@ def update_check_cmd(
     else:
         if ch == "source":
             sha = str(cand.get("commit") or cand.get("sha") or "")
+            cand_branch = str(cand.get("branch") or br)
             if available and sha:
-                click.echo(f"发现新 Source 快照: master @ {sha[:12]}（未签名）")
+                click.echo(f"发现新 Source 快照: {cand_branch} @ {sha[:12]}（未签名）")
             elif isinstance(data.get("gitDev"), dict) and not sha:
                 behind = cand.get("behindCount")
                 click.echo(
@@ -688,7 +768,7 @@ def update_check_cmd(
                     "需要更新时请先停止 Web 服务，再手动同步；CLI 不会原地写入 Git。"
                 )
             else:
-                click.echo("当前已是最新 Source 快照（already current）")
+                click.echo(f"当前已是最新 Source 快照（{cand_branch}，already current）")
         elif available:
             click.echo(
                 f"发现 {_channel_label(ch)} 新版本: "
@@ -711,6 +791,17 @@ def update_check_cmd(
     help="更新渠道。",
 )
 @click.option("--tag", "target_tag", default="", help="目标发布 tag（仅 stable/preview）。")
+@click.option(
+    "--branch", "branch", default="master", show_default=True, help="目标分支（仅 source）。"
+)
+@click.option(
+    "--source",
+    "check_source",
+    type=click.Choice(["github_api", "git_ls_remote"], case_sensitive=False),
+    default="github_api",
+    show_default=True,
+    help="源码分支检查途径（仅 source；git_ls_remote 不占 API 限额）。",
+)
 @click.option("--sha", "target_sha", default="", help="目标 40 位完整提交 SHA（仅 source）。")
 @click.option("--proxy", "proxy_url", default="", help="本次下载使用的无凭据回环代理地址。")
 @click.option("--operation-id", "operation_id", default="", help="幂等操作 ID（8–128 字符）。")
@@ -734,6 +825,8 @@ def update_install_cmd(
     ctx: click.Context,
     channel: str,
     target_tag: str,
+    branch: str,
+    check_source: str,
     target_sha: str,
     proxy_url: str,
     operation_id: str,
@@ -753,7 +846,17 @@ def update_install_cmd(
 
     ch = channel.lower()
     tag = target_tag.strip()
+    br = branch.strip() or "master"
+    src = check_source.lower()
     sha = target_sha.strip().lower()
+    if ch != "source" and (br != "master" or src != "github_api"):
+        exc = UpdateClientError(
+            f"--channel {ch} 不接受 --branch 或 --source（仅 --channel source 可用）",
+            code="invalid_argument",
+            exit_code=2,
+        )
+        _emit_error(exc, as_json=as_json)
+        sys.exit(2)
     if tag and sha:
         exc = UpdateClientError("--tag 与 --sha 不能同时指定", code="invalid_argument", exit_code=2)
         _emit_error(exc, as_json=as_json)
@@ -811,10 +914,12 @@ def update_install_cmd(
                 endpoint_url = client.endpoint.base_url
                 if ch == "source":
                     check_data = await client.call(
-                        "update.dev_check", {"branch": "master", "proxyUrl": norm_proxy}
+                        "update.dev_check",
+                        {"branch": br, "proxyUrl": norm_proxy, "source": src},
                     )
                     available, cand = _extract_check_candidate("source", check_data)
                     cand_sha = str(cand.get("commit") or cand.get("sha") or "").lower()
+                    cand_branch = str(cand.get("branch") or br)
                     if not available or not cand_sha:
                         return (
                             {"alreadyCurrent": True, "channel": "source", "check": check_data},
@@ -831,7 +936,9 @@ def update_install_cmd(
                     if (
                         interactive
                         and not assume_yes
-                        and not click.confirm(f"确认部署 Source 快照 {cand_sha}？", default=False)
+                        and not click.confirm(
+                            f"确认部署 Source 快照 {cand_branch} @ {cand_sha}？", default=False
+                        )
                     ):
                         raise UpdateClientError("用户已取消", code="cancelled", exit_code=1)
                     if interactive and not allow_unverified_dev:
@@ -845,12 +952,14 @@ def update_install_cmd(
                     rev = int(check_data.get("stateRevision", init_status.get("stateRevision", 0)))
                     if not as_json:
                         click.echo(
-                            f"提交 operationId={op_id} (source @ {cand_sha[:12]})", err=as_json
+                            f"提交 operationId={op_id} (source {cand_branch} @ {cand_sha[:12]})",
+                            err=as_json,
                         )
                     resp = await client.call(
                         "update.dev_install",
                         {
                             "targetSha": cand_sha,
+                            "branch": cand_branch,
                             "expectedRevision": rev,
                             "operationId": op_id,
                             "allowUnverifiedDev": True,

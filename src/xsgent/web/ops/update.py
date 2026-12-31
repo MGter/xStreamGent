@@ -12,6 +12,7 @@ from xsgent.web.protocol import (
     OpRouter,
     UpdateCancelRequest,
     UpdateCheckRequest,
+    UpdateDevBranchesRequest,
     UpdateDevCheckRequest,
     UpdateDevInstallRequest,
     UpdateGitSyncRequest,
@@ -123,6 +124,21 @@ async def handle_update_switch(hub: Any, client: Client, req: UpdateSwitchReques
         raise HubError(str(exc), code=exc.code) from exc
 
 
+async def handle_update_dev_branches(
+    hub: Any, client: Client, req: UpdateDevBranchesRequest
+) -> Any:
+    svc = _service_for(hub)
+    try:
+        return await asyncio.to_thread(
+            svc.dev_branches,
+            proxy_url=req.proxy_url,
+            source=req.source,
+            client_ip=client.client_ip,
+        )
+    except UpdateError as exc:
+        raise HubError(str(exc), code=exc.code) from exc
+
+
 async def handle_update_dev_check(hub: Any, client: Client, req: UpdateDevCheckRequest) -> Any:
     svc = _service_for(hub)
     try:
@@ -132,6 +148,7 @@ async def handle_update_dev_check(hub: Any, client: Client, req: UpdateDevCheckR
             svc.dev_check,
             branch=req.branch,
             proxy_url=req.proxy_url,
+            source=req.source,
             client_ip=client.client_ip,
         )
     except UpdateError as exc:
@@ -148,6 +165,7 @@ async def handle_update_dev_install(hub: Any, client: Client, req: UpdateDevInst
             target_sha=req.target_sha,
             expected_revision=req.expected_revision,
             operation_id=req.operation_id,
+            branch=req.branch,
             allow_unverified_dev=req.allow_unverified_dev,
             proxy_url=req.proxy_url,
             client_ip=client.client_ip,
@@ -189,6 +207,9 @@ def register(router: OpRouter) -> None:
     router.register("update.cancel", UpdateCancelRequest, None, handle_update_cancel)
     router.register("update.rollback", UpdateRollbackRequest, None, handle_update_rollback)
     router.register("update.switch", UpdateSwitchRequest, None, handle_update_switch)
+    router.register(
+        "update.dev_branches", UpdateDevBranchesRequest, None, handle_update_dev_branches
+    )
     router.register("update.dev_check", UpdateDevCheckRequest, None, handle_update_dev_check)
     router.register("update.dev_install", UpdateDevInstallRequest, None, handle_update_dev_install)
     router.register("update.git_sync", UpdateGitSyncRequest, None, handle_update_git_sync)

@@ -69,6 +69,7 @@ ALLOWED_UPDATE_OPS = frozenset(
         "update.cancel",
         "update.rollback",
         "update.switch",
+        "update.dev_branches",
         "update.dev_check",
         "update.dev_install",
     }

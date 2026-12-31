@@ -429,10 +429,17 @@ export interface UpdateCheckRequest {
   proxyUrl?: string;
 }
 
+export interface UpdateDevBranchesRequest {
+  session?: string;
+  proxyUrl?: string;
+  source?: string;
+}
+
 export interface UpdateDevCheckRequest {
   session?: string;
   branch?: string;
   proxyUrl?: string;
+  source?: string;
 }
 
 export interface UpdateDevInstallRequest {
@@ -440,6 +447,7 @@ export interface UpdateDevInstallRequest {
   targetSha: string;
   expectedRevision: number;
   operationId: string;
+  branch?: string;
   allowUnverifiedDev?: boolean;
   proxyUrl?: string;
 }
@@ -940,6 +948,7 @@ export interface OpRequestMap {
   "subagent": SubagentRequest;
   "update.cancel": UpdateCancelRequest;
   "update.check": UpdateCheckRequest;
+  "update.dev_branches": UpdateDevBranchesRequest;
   "update.dev_check": UpdateDevCheckRequest;
   "update.dev_install": UpdateDevInstallRequest;
   "update.git_sync": UpdateGitSyncRequest;
@@ -1026,6 +1035,7 @@ export interface OpResponseMap {
   "subagent": unknown;
   "update.cancel": unknown;
   "update.check": unknown;
+  "update.dev_branches": unknown;
   "update.dev_check": unknown;
   "update.dev_install": unknown;
   "update.git_sync": unknown;
