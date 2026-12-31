@@ -4,7 +4,7 @@
 
 ## 最新验证基准
 
-### v0.38.0（下一阶段五补丁审定，未发行）
+### v0.38.0（下一阶段五补丁审定，原生 CI 5/5，未发行）
 
 基于已验收 master ed2e64c 移植原始 da7e197 的五项补丁；不覆盖后续 UI 和性能修复。重点是安全优先的观测、不是新增调度器。
 
@@ -16,7 +16,7 @@
 | C1/C2 | 已有分页留底补充明确写入失败提示与本地 handle；复用原编号读取预算；no_rolling_fold 和 min_chars_gated 仅保留独立实验接口，不在生产配置接线 | 真正 Epoch 版本 CAS/唯一提交及 rollback；按需分页、阈值收益真实 E1-B 后再决策；原伪原子提交辅助未合并 |
 | PR-3c 首批 | 将分支预算/限额、部分结果、会话恢复探针、子会话解析及说明组装迁出 loop；保持原调用边界与 direct 不激活引擎 | 不宣称状态所有权迁移全部结束，需完整断点/并发/真实任务验证 |
 
-本地验证：广泛回归 3578 passed / 18 skipped（另排除 9 个历史云环境限制用例，4 个既有 collection warnings）；最终请求/计价/隐私/协议专项 281 passed，SDK 与 Anthropic 本地 MockTransport（含实际重试）账本专项 6/6；Trace 与取消/诊断专项、真实 Chromium 导出 1/1、JS 111/111、改动范围 Pyright 0 errors、Ruff、协议、Web 类型、uv lock 检查通过。无真实模型费用或新 Release；原生 CI 待核验。
+本地验证：广泛回归 3578 passed / 18 skipped（另排除 9 个历史云环境限制用例，4 个既有 collection warnings）；最终请求/计价/隐私/协议专项 281 passed，SDK 与 Anthropic 本地 MockTransport（含实际重试）账本专项 6/6；Trace 与取消/诊断专项、真实 Chromium 导出 1/1、JS 111/111、改动范围 Pyright 0 errors、Ruff、协议、Web 类型、uv lock 检查通过。无真实模型费用或新 Release；[原生 CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52876213599) 已核验。
 
 ### v0.37.3（Web 等宽侧栏，原生 CI 5/5，未发行）
 
