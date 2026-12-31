@@ -482,19 +482,13 @@ function systemNode(item, { chat = null } = {}) {
   }
   // 思考过程与短的命令输出直接展开；系统提示词等长文折叠
   const open = item.open ?? (rest.length <= 14);
-  const foldHint = !open ? h("span.fold-hint", {}, "点击展开") : null;
-  const summary = h("summary", {}, thinking ? first : `${glyph} ${first}`, foldHint);
+  const summary = h("summary", {}, thinking ? first : `${glyph} ${first}`);
   const details = h(
     isAlert ? "details.system-card" : "details." + kind,
     { open },
     summary,
     h("pre", {}, rest.join("\n")),
     isAlert ? actionEl : null);
-  if (foldHint) {
-    details.addEventListener("toggle", () => {
-      foldHint.textContent = details.open ? "点击收起" : "点击展开";
-    });
-  }
   return isAlert ? h("div." + kind, {}, details) : details;
 }
 
@@ -765,7 +759,6 @@ function syncMessageFold(article, text, isUser) {
   if (!bar) {
     const startCollapsed = Boolean(isUser);
     body.classList.toggle("is-collapsed", startCollapsed);
-    const hint = h("span.msg-fold-hint", {}, startCollapsed ? "长消息，点击展开" : "");
     const btn = h("button.msg-fold-btn", {
       type: "button",
       ariaExpanded: String(!startCollapsed),
@@ -774,12 +767,9 @@ function syncMessageFold(article, text, isUser) {
         btn.setAttribute("aria-expanded", String(!collapsed));
         const curLines = Number(bar.dataset.lines) || lines;
         btn.textContent = collapsed ? `展开（约 ${curLines} 行）` : "收起";
-        hint.textContent = collapsed && isUser ? "长消息，点击展开" : "";
-        hint.hidden = !hint.textContent;
       },
     }, startCollapsed ? `展开（约 ${lines} 行）` : "收起");
-    hint.hidden = !hint.textContent;
-    bar = h("div.msg-fold-bar", {}, hint, btn);
+    bar = h("div.msg-fold-bar", {}, btn);
     bar.dataset.lines = String(lines);
     bubbleWrap.after(bar);
     // Links/buttons clipped by a collapsed bubble remain keyboard accessible.

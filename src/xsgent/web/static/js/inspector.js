@@ -941,7 +941,7 @@ export class Inspector {
               else this.collapsedTaskGroups.add(group.id);
               render();
             },
-          }, `${collapsed ? "▸" : "▾"} ${group.children.length} 子代理`)
+          }, h("span.fold-chevron", { ariaHidden: "true" }), h("span", {}, `${group.children.length} 子代理`))
           : null;
 
         const mainProps = {

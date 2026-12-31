@@ -1272,6 +1272,9 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
 }
 .ov-task-child-toggle {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   min-height: 18px;
   padding: 0 6px;
   border-radius: 999px;
@@ -2919,7 +2922,38 @@ button.subagent-event-card:active { transform: none; }
 .process-body > .system:first-child,
 .process-body > .usage:first-child { margin-top: 0; }
 details.system pre, details.system-card pre { padding: 4px 0 4px 16px; }
+/* 全局统一折叠指示器：隐藏浏览器原生三角，统一使用 CSS 细线旋转 chevron */
 summary { cursor: pointer; }
+details > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+}
+details > summary::-webkit-details-marker,
+details > summary::marker {
+  display: none;
+  content: "";
+}
+details > summary::before,
+.fold-chevron {
+  content: "";
+  display: inline-block;
+  flex: none;
+  width: 5.5px;
+  height: 5.5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  opacity: .72;
+  transform: translateX(-1px) rotate(-45deg);
+  transition: transform .14s ease, opacity .14s ease;
+}
+details[open] > summary::before,
+[aria-expanded="true"] > .fold-chevron {
+  transform: translateY(-1px) rotate(45deg);
+  opacity: .92;
+}
+details > summary:hover::before { opacity: 1; }
 .goal, .activity { padding: 4px 28px; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; font-variant-numeric: tabular-nums; }
 .goal b, .activity b { color: var(--accent); }
 
@@ -4384,7 +4418,7 @@ a, .blue, .perm.read { color: var(--blue-text); }
   #left-sidebar, #right-sidebar, #shell-backdrop { transition: none !important; }
   button:active { transform: none; }
   .led.connecting, .session-ring, .breadcrumb .bc-dot, .process-dot, .attach-chip.uploading, .row.just-located, .ov-sub-dot { animation: none; }
-  .process-chevron, .git-tree-chevron, .side-section-chevron, .group-chevron, .ov-heading-chevron { transition: none; }
+  .process-chevron, .git-tree-chevron, .side-section-chevron, .group-chevron, .ov-heading-chevron, .fold-chevron, details > summary::before { transition: none; }
   .activity .act, .activity .act *, .activity b.status-label.shimmer { animation: none !important; }
   .activity b.status-label.shimmer { color: var(--accent); -webkit-text-fill-color: currentColor; background: none; }
   .pane-body-card.pane-body-enter > * { animation: none !important; }
@@ -4438,12 +4472,6 @@ a, .blue, .perm.read { color: var(--blue-text); }
 .body.plain .at-ref.is-resolved { cursor: pointer; }
 .body.plain .at-ref.is-resolved:hover {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
-}
-.fold-hint {
-  margin-left: 8px;
-  font-size: 11px;
-  color: var(--dim);
-  font-weight: 400;
 }
 
 /* 会话内嵌审批与选项选择小卡片（替代全屏遮罩弹窗） */
@@ -5059,10 +5087,6 @@ article.assistant .bubble-wrap > .body.is-collapsed::after {
   margin-top: 4px;
   font-size: 11.5px;
   color: var(--dim);
-}
-.msg-fold-hint {
-  color: color-mix(in srgb, var(--dim) 82%, transparent);
-  font-size: 11.5px;
 }
 .msg-fold-btn {
   appearance: none;

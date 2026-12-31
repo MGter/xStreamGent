@@ -86,14 +86,18 @@ def test_web_static_0018_ui_cleanup_and_at_ref_markers() -> None:
         in welcome_js
     )
 
-    # chat.js 折叠提示与 @ 引用渲染 + CSS
-    assert 'h("span.fold-hint", {}, "点击展开")' in chat_js
-    assert 'details.open ? "点击收起" : "点击展开"' in chat_js
+    # chat.js 移除重复折叠提示（统一由 CSS 旋转 chevron 指示）并保留 @ 引用渲染 + CSS
+    assert 'span.fold-hint' not in chat_js
+    assert 'span.msg-fold-hint' not in chat_js
+    assert 'details.open ? "点击收起" : "点击展开"' not in chat_js
     assert 'first.includes("点击展开")' not in chat_js
     assert "insertAtCursor(text)" in chat_js
     assert ".body.plain .at-ref" in chat_js
     assert ".prompt-mirror" in app_css
-    assert ".fold-hint" in app_css
+    assert ".fold-hint" not in app_css
+    assert ".msg-fold-hint" not in app_css
+    assert "details > summary::before" in app_css
+    assert "list-style: none;" in app_css
 
 
 def test_parse_at_refs_behavior_with_node() -> None:
