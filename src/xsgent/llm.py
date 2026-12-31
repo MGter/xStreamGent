@@ -66,6 +66,8 @@ from xsgent.request_budget import (
     tool_arguments_complete,
 )
 from xsgent.request_budget import classify_error as classify_request_error
+from xsgent.wire_observation import RequestObservation
+from xsgent.wire_observation import compute_wire_prefix_proof as compute_wire_prefix_proof
 
 # openai SDK 导入约 0.45 s，占冷启动的大头：模块加载时只导入类型，
 # 真正的 SDK 在第一次发请求时才导入（TUI 启动后还会在后台线程预热，见 preload_sdk）。
@@ -634,6 +636,7 @@ class _HttpRetryTracker:
     requests: int = 0
     last_response_mono: float | None = None
     backoff_ms: int = 0
+    on_request: Callable[[Any], None] | None = None
     on_response: Callable[[bool], None] | None = None
     responses: int = 0
 
@@ -652,6 +655,8 @@ async def _on_http_request(_request: Any) -> None:
     if tracker.requests > 0 and tracker.last_response_mono is not None:
         tracker.backoff_ms += max(0, round((now - tracker.last_response_mono) * 1000))
     tracker.requests += 1
+    if tracker.on_request is not None:
+        tracker.on_request(_request)
 
 
 async def _on_http_response(_response: Any) -> None:
@@ -943,6 +948,7 @@ class _RequestOptions:
     sdk_retries_disabled: bool = False
     request_id: str = field(default_factory=lambda: "req_" + uuid.uuid4().hex)
     preserve_model_text: bool = False  # local schema validation; not a wire parameter
+    observation: RequestObservation = field(default_factory=RequestObservation, compare=False)
 
 
 class BudgetLimitError(LLMError):
@@ -1143,6 +1149,30 @@ ACTIVE_SPEND_BUDGET: contextvars.ContextVar[SpendBudget | None] = contextvars.Co
 )
 
 
+
+def _observed_usage(u: TokenUsage | None) -> dict[str, int] | None:
+    if u is None:
+        return None
+    usage_payload: dict[str, int] = {
+        "prompt_tokens": u.prompt_tokens,
+        "completion_tokens": u.completion_tokens,
+        "total_tokens": u.total_tokens,
+        "cached_tokens": u.cached_tokens,
+        "reasoning_tokens": u.reasoning_tokens,
+        "cache_observed_prompt_tokens": u.observed_cache_prompt_tokens,
+    }
+    if u.cache_write_tokens is not None:
+        usage_payload["cache_write_tokens"] = u.cache_write_tokens
+        usage_payload["cache_write_observed_prompt_tokens"] = (
+            u.observed_cache_write_prompt_tokens
+        )
+    if u.cache_write_5m_tokens is not None:
+        usage_payload["cache_write_5m_tokens"] = u.cache_write_5m_tokens
+    if u.cache_write_1h_tokens is not None:
+        usage_payload["cache_write_1h_tokens"] = u.cache_write_1h_tokens
+    return usage_payload
+
+
 class LLM:
     def __init__(self, settings: Settings, client: AsyncOpenAI | None = None) -> None:
         """保存配置并创建 SDK 客户端；client 参数用于测试时注入假客户端。"""
@@ -1172,6 +1202,8 @@ class LLM:
         # 设计 0030：最近一次逻辑请求的尝试明细、请求 ID 与可注入时钟
         self._last_attempts: list[dict[str, Any]] = []
         self._last_request_id: str = ""
+        self._last_wire_prefix_proof: dict[str, Any] | None = None
+        self._last_physical_attempts: list[dict[str, Any]] = []
         self._provider_clients: dict[tuple[Any, ...], AsyncOpenAI] = {}
         self._clock: Callable[[], float] = time.monotonic
         # 设计 0047：运行时 LLM 隐私代理作用域与最近一次请求脱敏视图（默认关闭，零开销）
@@ -1294,6 +1326,15 @@ class LLM:
     def last_request_id(self) -> str:
         """最近一次逻辑请求 ID（与 llm/attempt 一一对应）。"""
         return self._last_request_id
+
+    @property
+    def last_physical_attempts(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._last_physical_attempts]
+
+    @property
+    def last_wire_prefix_proof(self) -> dict[str, Any] | None:
+        """最近一次真实 outbound wire 请求的有效前缀指纹（不含明文与秘密）。"""
+        return dict(self._last_wire_prefix_proof) if self._last_wire_prefix_proof else None
 
     @property
     def model_name(self) -> str:
@@ -1524,6 +1565,8 @@ class LLM:
                         guard.note_progress(attempt, visible=True, chars=len(event.text), now=now)
                     elif isinstance(event, ToolCallDelta | TurnComplete):
                         guard.note_progress(attempt, visible=False, now=now)
+                        if isinstance(event, TurnComplete) and event.usage is not None:
+                            attempt.note_usage(_observed_usage(event.usage))
                     yield event
                 else:
                     guard.note_heartbeat(attempt, now=self._clock())
@@ -1767,6 +1810,10 @@ class LLM:
         )
         if preserve_model_text:
             options = replace(options, preserve_model_text=True)
+        self._last_wire_prefix_proof = None
+        self._last_physical_attempts = []
+        self._last_attempts = []
+        self._last_request_id = options.request_id
         budget = ACTIVE_SPEND_BUDGET.get()
         if budget is not None:
             async with budget.serial_admission():
@@ -1793,31 +1840,54 @@ class LLM:
                     ) as stream:
                         async for event in stream:
                             if isinstance(event, TurnComplete):
+                                options.observation.usage(_observed_usage(event.usage))
                                 budget.charge(event.usage, price)
+                                if (options.observation.uncertain_extra_cost()
+                                    or event.retry_count or event.param_fallback_count):
+                                    budget.charge(None, price)
                                 completed = True
                             yield event
                 finally:
                     if not completed:
                         # 失败或取消可能已产生服务端费用但没有 usage，不继续假装余额精确。
                         budget.charge(None, price)
+                    self._publish_observation(options)
             return
-        async with contextlib.aclosing(
-            self._stream_turn_with_guard(
-                messages,
-                tools,
-                response_format=response_format,
-                request_mode=request_mode,
-                remaining_seconds=remaining_seconds,
-                attempt_budget=attempt_budget,
-                cancel_event=cancel_event,
-                no_progress_seconds=no_progress_seconds,
-                absolute_cap_seconds=absolute_cap_seconds,
-                alternate_route=alternate_route,
-                options=options,
-            )
-        ) as stream:
-            async for event in stream:
-                yield event
+        try:
+            async with contextlib.aclosing(
+                self._stream_turn_with_guard(
+                    messages,
+                    tools,
+                    response_format=response_format,
+                    request_mode=request_mode,
+                    remaining_seconds=remaining_seconds,
+                    attempt_budget=attempt_budget,
+                    cancel_event=cancel_event,
+                    no_progress_seconds=no_progress_seconds,
+                    absolute_cap_seconds=absolute_cap_seconds,
+                    alternate_route=alternate_route,
+                    options=options,
+                )
+            ) as stream:
+                async for event in stream:
+                    if isinstance(event, TurnComplete):
+                        options.observation.usage(_observed_usage(event.usage))
+                    yield event
+
+        finally:
+            self._publish_observation(options)
+
+    def _publish_observation(self, options: _RequestOptions) -> None:
+        request_id = options.observation.logical_request_id or options.request_id
+        self._last_physical_attempts = options.observation.payloads(
+            request_id, options.route.name
+        )
+        self._last_request_id = request_id
+        self._last_wire_prefix_proof = (
+            options.observation.proof
+            if options.observation.attempts and options.observation.attempts[-1]["sent"] is True
+            else None
+        )
 
     async def _stream_turn_with_guard(
         self,
@@ -1835,6 +1905,8 @@ class LLM:
         options: _RequestOptions,
     ) -> AsyncGenerator[StreamEvent, None]:
         if request_mode not in ("observe", "enforce"):
+            options.observation.logical_request_id = options.request_id
+            self._last_attempts = []
             self._last_request_id = options.request_id
             try:
                 async with contextlib.aclosing(
@@ -1857,6 +1929,7 @@ class LLM:
         )
         max_attempts = guard.attempt_budget if request_mode == "enforce" else STREAM_RETRIES + 1
         self._last_request_id = guard.request_id
+        options.observation.logical_request_id = guard.request_id
         try:
             async with contextlib.aclosing(
                 self._guarded_stream(
@@ -2064,6 +2137,7 @@ class LLM:
         )
 
         def emit_blocked(code: str, attempt_id: str | None = None) -> None:
+            options.observation.blocked(request_id, options.route.name)
             if blocked_sink is not None and configured_policy.keep_safe_stats:
                 blocked_sink(
                     {
@@ -2081,6 +2155,8 @@ class LLM:
         except PrivacyProxyError as exc:
             emit_blocked(exc.code)
             raise LLMError(str(exc), kind=exc.code, retryable=False, recoverable=False) from None
+        options.observation.proof = None
+
         if privacy_runtime is None:
             async with contextlib.aclosing(
                 self._stream_once_wire(
@@ -2401,8 +2477,19 @@ class LLM:
         # 首次 + 最多分别剥离 stream_options / parallel_tool_calls / reasoning_content 各重试一次
         for _ in range(4):
             tracker = _HttpRetryTracker()
-            if on_sent is not None:
-                tracker.on_response = lambda accepted: on_sent(create_kwargs, accepted)
+            tracker.on_request = lambda request: options.observation.start_request(
+                request, request_id=options.request_id, model=options.route.name,
+                protocol=options.route.provider.api, provider=options.route.provider.id,
+                wire_model=options.route.model, privacy_enabled=privacy_scope is not None,
+                privacy_generation=privacy_scope.generation if privacy_scope is not None else None,
+            )
+
+            def observe_response(accepted: bool) -> None:
+                options.observation.response(accepted)
+                if on_sent is not None:
+                    on_sent(create_kwargs, accepted)
+
+            tracker.on_response = observe_response
             token = _HTTP_RETRY_TRACKER.set(tracker)
             try:
                 stream = await client.chat.completions.create(**create_kwargs)
@@ -2636,6 +2723,12 @@ class LLM:
         from xsgent.config import resolve_provider_proxy
 
         proxy_url, trust_env = resolve_provider_proxy(settings, provider)
+
+        def observe_response(body: dict[str, Any], accepted: bool) -> None:
+            options.observation.response(accepted)
+            if on_sent is not None:
+                on_sent(body, accepted)
+
         for attempt in range(2):
             endpoint = protocols.Endpoint(
                 api=provider.api,
@@ -2666,7 +2759,13 @@ class LLM:
                         )
                     ),
                     retry_stats=retry_stats,
-                    on_sent=on_sent,
+                    on_started=lambda request: options.observation.start_request(
+                        request, request_id=options.request_id, model=options.route.name,
+                        protocol=provider.api, provider=provider.id,
+                        wire_model=options.route.model, privacy_enabled=privacy_scope is not None,
+                        privacy_generation=privacy_scope.generation if privacy_scope else None,
+                    ),
+                    on_sent=observe_response,
                     guard_body=(
                         partial(guard_protocol_body, policy=privacy_policy, scope=privacy_scope)
                         if privacy_policy is not None and privacy_scope is not None

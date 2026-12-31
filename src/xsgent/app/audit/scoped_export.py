@@ -960,6 +960,43 @@ def build_scoped_artifacts(
     RedactReport,
     list[str],
 ]:
+    """确保 trace 临时文件从创建到失败、取消或完成均有明确所有权。"""
+    if "execution_trace" in _normalized_sections(selection):
+        from xsgent.app.audit.trace_export import StreamingChromeTraceWriter
+
+        with StreamingChromeTraceWriter(include_cost=selection.include_cost) as writer:
+            return _build_scoped_artifacts(
+                store, selection, rules_config=rules_config, expected_sources=expected_sources,
+                prices=prices, progress=progress, write_artifact=write_artifact,
+                write_artifact_chunks=write_artifact_chunks, cancelled=cancelled,
+                trace_writer=writer,
+            )
+    return _build_scoped_artifacts(
+        store, selection, rules_config=rules_config, expected_sources=expected_sources,
+        prices=prices, progress=progress, write_artifact=write_artifact,
+        write_artifact_chunks=write_artifact_chunks, cancelled=cancelled,
+    )
+
+
+def _build_scoped_artifacts(
+    store: SessionStore,
+    selection: ExportSelection,
+    *,
+    rules_config: RedactRulesConfig | None = None,
+    expected_sources: dict[str, str] | None = None,
+    prices: Mapping[str, ModelPrice] | None = None,
+    progress: ExportProgress | None = None,
+    write_artifact: Callable[[str, bytes], None] | None = None,
+    write_artifact_chunks: Callable[[str, Iterable[bytes]], tuple[int, str]] | None = None,
+    cancelled: ExportCancelled | None = None,
+    trace_writer: Any | None = None,
+) -> tuple[
+    ExportPreviewResult,
+    dict[str, bytes],
+    dict[str, Any],
+    RedactReport,
+    list[str],
+]:
     """核心单次快照构建管线：供 dry-run 与 bundle 共同复用，保证口径完全一致。"""
     t0 = time.monotonic()
     deadline = (
@@ -1076,7 +1113,6 @@ def build_scoped_artifacts(
         else {}
     )
     allowed_session_ids: set[str] = {cand.session_id for cand in preview.sessions}
-    trace_parts: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for index, cand in enumerate(preview.sessions):
         _check_cancelled(cancelled)
         if progress is not None:
@@ -1137,19 +1173,15 @@ def build_scoped_artifacts(
         )
         ws_dir = red_session.alias("WS", cand.workspace or "unknown")
         sess_dir = red_session.alias("SESSION", cand.session_id)
-        if "execution_trace" in sections:
-            from xsgent.app.audit.trace_export import project_execution_trace
-
-            # Project immediately, never retain raw event lists from every session.
-            trace_parts.append(
-                project_execution_trace(
-                    [(sess_dir, selected_events)],
-                    alias_fn=red_session.alias,
-                    include_cost=selection.include_cost,
-                    prices=price_snapshot,
-                    check_cancelled=lambda: _check_cancelled(cancelled),
-                    pid_offset=index,
-                )
+        if trace_writer is not None:
+            # Stream trace events session-by-session to disk without accumulating RAM.
+            trace_writer.write_session(
+                sess_dir,
+                selected_events,
+                alias_fn=red_session.alias,
+                prices=price_snapshot,
+                check_cancelled=lambda: _check_cancelled(cancelled),
+                pid_offset=index,
             )
         base_dir = f"hierarchy/{day_dir}/{ws_dir}/{sess_dir}"
         sess_files: list[str] = []
@@ -1332,14 +1364,9 @@ def build_scoped_artifacts(
         projections["choices"] = "summary/choices.json"
     if "harness" in sections:
         projections["traces"] = "summary/traces.json"
-    if "execution_trace" in sections:
-        from xsgent.app.audit.trace_export import merge_trace_projections
-
-        chrome_trace_doc, trace_summary_doc = merge_trace_projections(
-            trace_parts,
-            include_cost=selection.include_cost,
-        )
-        put("traces/execution_trace.chrome.json", dump(chrome_trace_doc))
+    if trace_writer is not None:
+        trace_summary_doc = trace_writer.finish()
+        put_chunks("traces/execution_trace.chrome.json", trace_writer.iter_bytes())
         put("traces/trace_summary.json", dump(trace_summary_doc))
         projections["execution_trace"] = "traces/execution_trace.chrome.json"
         projections["trace_summary"] = "traces/trace_summary.json"

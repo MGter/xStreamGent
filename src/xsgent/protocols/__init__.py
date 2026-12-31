@@ -176,6 +176,7 @@ def stream_turn(
     retry_stats: dict[str, int] | None = None,
     on_sent: Callable[[dict[str, Any], bool], None] | None = None,
     guard_body: Callable[[dict[str, Any]], None] | None = None,
+    on_started: Callable[[Any], None] | None = None,
 ) -> AsyncGenerator[StreamEvent, None]:
     """请求一轮回复，返回异步生成器：增量事件边到边产出，最后是一个 TurnComplete。
 
@@ -205,6 +206,7 @@ def stream_turn(
         retry_stats,
         on_sent,
         guard_body,
+        on_started,
     )
 
 
@@ -219,6 +221,7 @@ async def _stream(
     retry_stats: dict[str, int] | None = None,
     on_sent: Callable[[dict[str, Any], bool], None] | None = None,
     guard_body: Callable[[dict[str, Any]], None] | None = None,
+    on_started: Callable[[Any], None] | None = None,
 ) -> AsyncGenerator[StreamEvent, None]:
     import httpx2
 
@@ -242,6 +245,7 @@ async def _stream(
                 body=body,
                 retry_stats=retry_stats,
                 on_sent=on_sent,
+                on_started=on_started,
             )
         except ProtocolError as exc:
             if not adapter.recover(state, body, exc):
@@ -264,6 +268,7 @@ async def _stream(
                 body=body,
                 retry_stats=retry_stats,
                 on_sent=on_sent,
+                on_started=on_started,
             )
         try:
             async with aclosing(response.aiter_bytes()) as chunks:

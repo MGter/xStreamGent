@@ -186,6 +186,7 @@ async def send(
     body: Any = None,
     retry_stats: dict[str, int] | None = None,
     on_sent: Callable[[dict[str, Any], bool], None] | None = None,
+    on_started: Callable[[Any], None] | None = None,
 ) -> httpx2.Response:
     """发出请求，返回 2xx 响应；正文还没有读，调用方负责 ``aclose()``。
 
@@ -214,6 +215,8 @@ async def send(
             request = client.build_request(
                 method, url, headers=headers, params=params, content=content
             )
+            if on_started is not None:
+                on_started(request)
             response = await client.send(request, stream=True)
         except (
             httpx2.InvalidURL,

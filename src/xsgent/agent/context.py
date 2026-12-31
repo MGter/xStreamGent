@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json  # 把工具调用参数序列化后参与 Token 估算
 from dataclasses import dataclass  # 裁剪结果的数据类
-from typing import TYPE_CHECKING, Any, cast  # Any=任意类型；cast=类型检查器断言
+from typing import TYPE_CHECKING, Any, Literal, cast  # Any=任意类型；cast=类型检查器断言
 
 from xsgent.agent.recovery import ensure_messages_paired
 
@@ -295,6 +295,9 @@ def _rolling_compact_old_tool_messages(
     return out_turns, compacted_count, tuple(compacted_ids)
 
 
+RollingToolFoldMode = Literal["legacy", "no_rolling_fold"]
+
+
 def build_request_messages(
     system_prompt: str,
     history: list[ChatCompletionMessageParam],
@@ -302,6 +305,7 @@ def build_request_messages(
     *,
     rolling_keep_recent_tools: int | None = None,
     rolling_min_chars: int = ROLLING_COMPACT_MIN_CHARS,
+    rolling_tool_fold_mode: RollingToolFoldMode = "legacy",
 ) -> TrimResult:
     """构造发给模型的消息：system + 预算内的历史（必要时裁剪，O(n)）。"""
     system_message = cast(
@@ -316,7 +320,7 @@ def build_request_messages(
 
     # 先减少旧工具正文，再取连续的最近轮次；否则可压缩的旧轮会提前被丢弃。
     compacted_ids: tuple[str, ...] = ()
-    if rolling_keep_recent_tools is not None:
+    if rolling_keep_recent_tools is not None and rolling_tool_fold_mode == "legacy":
         turns, _, compacted_ids = _rolling_compact_old_tool_messages(
             turns, keep_recent_tools=rolling_keep_recent_tools, min_chars=rolling_min_chars
         )

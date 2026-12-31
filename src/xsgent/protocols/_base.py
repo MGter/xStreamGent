@@ -81,6 +81,9 @@ class Endpoint:
     reasoning_effort: str | None = None
     # off 档位发送的 API 参数值；None 沿用各协议默认值，"omit" 表示省略思考字段
     reasoning_off_value: str | None = None
+    # 实验性 Anthropic Cache Write 门禁；always 保持默认，min_chars_gated 仅按字符阈值。
+    cache_write_gate: str = "always"
+    cache_write_min_chars: int = 4096
 
 
 def reasoning_effort(endpoint: Endpoint) -> str | None:

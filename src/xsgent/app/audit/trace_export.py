@@ -11,9 +11,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 import math
+import tempfile
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from xsgent.agent.cost import calculate_cost
@@ -615,3 +619,294 @@ def merge_trace_projections(
             counts[reason] = counts.get(reason, 0) + count
     chrome["metadata"]["session_count"] = summary["session_count"]
     return chrome, summary
+
+
+def _empty_trace_summary(*, include_cost: bool) -> dict[str, Any]:
+    return {
+        "schema_version": "1.0",
+        "session_count": 0,
+        "span_count": 0,
+        "incomplete_span_count": 0,
+        "missing_timestamp_count": 0,
+        "llm_spans": 0,
+        "tool_spans": 0,
+        "harness_spans": 0,
+        "turn_spans": 0,
+        "total_llm_ms": 0,
+        "total_tool_ms": 0,
+        "cache_write_tokens": None,
+        "prefix_break_reasons": {},
+        **(
+            {
+                "known_cost_usd": None,
+                "cost_observed_calls": 0,
+            }
+            if include_cost
+            else {}
+        ),
+    }
+
+
+def _accumulate_trace_summary(target: dict[str, Any], row: Mapping[str, Any]) -> None:
+    for key in (
+        "session_count",
+        "span_count",
+        "incomplete_span_count",
+        "missing_timestamp_count",
+        "llm_spans",
+        "tool_spans",
+        "harness_spans",
+        "turn_spans",
+        "total_llm_ms",
+        "total_tool_ms",
+    ):
+        target[key] += int(row.get(key) or 0)
+    if row.get("cache_write_tokens") is not None:
+        prev_cw = target.get("cache_write_tokens")
+        target["cache_write_tokens"] = (prev_cw or 0) + int(row["cache_write_tokens"])
+    if "known_cost_usd" in target and row.get("known_cost_usd") is not None:
+        prev_cost = target.get("known_cost_usd")
+        target["known_cost_usd"] = round((prev_cost or 0.0) + float(row["known_cost_usd"]), 6)
+    if "cost_observed_calls" in target and row.get("cost_observed_calls") is not None:
+        target["cost_observed_calls"] = int(target.get("cost_observed_calls") or 0) + int(
+            row["cost_observed_calls"]
+        )
+    for reason, count in (row.get("prefix_break_reasons") or {}).items():
+        counts = target["prefix_break_reasons"]
+        counts[reason] = counts.get(reason, 0) + int(count)
+
+
+class StreamingChromeTraceWriter:
+    """Incremental Chrome/Perfetto JSON writer with bounded memory usage.
+
+    逐会话投影并写入临时文件；内存上限取决于单会话投影，不是整条管线 O(1)。
+    """
+
+    def __init__(
+        self,
+        *,
+        include_cost: bool = False,
+        target_path: Path | None = None,
+    ) -> None:
+        self._include_cost = include_cost
+        self._summary = _empty_trace_summary(include_cost=include_cost)
+        self._event_count = 0
+        self._finished = False
+        if target_path is not None:
+            self._fp = target_path.open("x+b")
+        else:
+            self._fp = tempfile.SpooledTemporaryFile(  # noqa: SIM115
+                max_size=2 * 1024 * 1024, mode="w+b"
+            )
+        self._fp.write(b'{"displayTimeUnit":"ms","traceEvents":[')
+
+    @property
+    def event_count(self) -> int:
+        return self._event_count
+
+    def write_session(
+        self,
+        sess_alias: str,
+        events: Sequence[Mapping[str, Any]],
+        *,
+        alias_fn: Callable[[str, str], str],
+        prices: Mapping[str, ModelPrice] | None = None,
+        check_cancelled: Callable[[], None] | None = None,
+        pid_offset: int = 0,
+    ) -> dict[str, Any]:
+        """Project one session and stream its trace events immediately to disk."""
+        if self._finished:
+            raise RuntimeError("StreamingChromeTraceWriter is already finished")
+        chrome_doc, row_summary = project_execution_trace(
+            [(sess_alias, events)],
+            alias_fn=alias_fn,
+            include_cost=self._include_cost,
+            prices=prices,
+            check_cancelled=check_cancelled,
+            pid_offset=pid_offset,
+        )
+        for ev in chrome_doc["traceEvents"]:
+            if check_cancelled is not None:
+                check_cancelled()
+            prefix = b"," if self._event_count > 0 else b""
+            chunk = json.dumps(ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self._fp.write(prefix + chunk)
+            self._event_count += 1
+        _accumulate_trace_summary(self._summary, row_summary)
+        return row_summary
+
+    def finish(self) -> dict[str, Any]:
+        """Finalize the Chrome Trace JSON envelope and return the merged summary."""
+        if not self._finished:
+            metadata = {
+                "schema_version": "1.0",
+                "relative_time_us": True,
+                "clock_basis": "per_session_wall_clock_derived",
+                "cross_session_clock_aligned": False,
+                "session_count": self._summary["session_count"],
+                "include_cost": self._include_cost,
+                "streamed": True,
+            }
+            meta_bytes = json.dumps(metadata, ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            )
+            self._fp.write(b'],"metadata":' + meta_bytes + b"}")
+            self._fp.flush()
+            self._finished = True
+        return dict(self._summary)
+
+    def iter_bytes(self, chunk_size: int = 65536) -> Iterator[bytes]:
+        """Yield raw UTF-8 bytes of the finalized trace file in bounded chunks."""
+        if not self._finished:
+            self.finish()
+        self._fp.seek(0)
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        while True:
+            chunk = self._fp.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._fp.close()
+
+    def __enter__(self) -> StreamingChromeTraceWriter:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def validate_chrome_trace_perfetto(
+    doc_or_path: Mapping[str, Any] | Path | str,
+) -> dict[str, Any]:
+    """Validate our emitted M/X/i trace subset locally; not an actual Perfetto import."""
+    if isinstance(doc_or_path, (Path, str)):
+        try:
+            doc: Any = json.loads(Path(doc_or_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"valid": False, "errors": ["invalid_trace_json"], "event_count": 0}
+    else:
+        doc = doc_or_path
+
+    errors: list[str] = []
+    if not isinstance(doc, Mapping):
+        return {
+            "valid": False,
+            "errors": ["top_level_not_object"],
+            "event_count": 0,
+            "complete_spans": 0,
+            "instant_events": 0,
+            "metadata_events": 0,
+            "pids": [],
+        }
+
+    unit = doc.get("displayTimeUnit")
+    if unit not in ("ms", "ns"):
+        errors.append("invalid_displayTimeUnit")
+
+    events = doc.get("traceEvents")
+    if not isinstance(events, list):
+        errors.append("traceEvents_not_list")
+        return {
+            "valid": False,
+            "errors": errors,
+            "event_count": 0,
+            "complete_spans": 0,
+            "instant_events": 0,
+            "metadata_events": 0,
+            "pids": [],
+        }
+
+    complete_spans = 0
+    instant_events = 0
+    metadata_events = 0
+    proc_meta_pids: set[int] = set()
+    thread_meta_keys: set[tuple[int, int]] = set()
+    used_pids: set[int] = set()
+    used_threads: set[tuple[int, int]] = set()
+
+    for idx, ev in enumerate(events):
+        if not isinstance(ev, Mapping):
+            errors.append(f"event_{idx}_not_object")
+            continue
+        ph = ev.get("ph")
+        pid = ev.get("pid")
+        tid = ev.get("tid")
+        name = ev.get("name")
+        if not isinstance(ph, str) or ph not in ("M", "X", "i"):
+            errors.append(f"event_{idx}_invalid_ph")
+            continue
+        if isinstance(pid, bool) or not isinstance(pid, int):
+            errors.append(f"event_{idx}_invalid_pid")
+            continue
+        if isinstance(tid, bool) or not isinstance(tid, int):
+            errors.append(f"event_{idx}_invalid_tid")
+            continue
+        if not isinstance(name, str) or not name:
+            errors.append(f"event_{idx}_missing_name")
+            continue
+
+        if ph == "M":
+            metadata_events += 1
+            args = ev.get("args")
+            if not isinstance(args, Mapping) or not isinstance(args.get("name"), str):
+                errors.append(f"event_{idx}_metadata_missing_args_name")
+            if name == "process_name":
+                proc_meta_pids.add(pid)
+            elif name == "thread_name":
+                thread_meta_keys.add((pid, tid))
+        elif ph == "X":
+            complete_spans += 1
+            used_pids.add(pid)
+            used_threads.add((pid, tid))
+            ts = ev.get("ts")
+            dur = ev.get("dur")
+            if (
+                isinstance(ts, bool)
+                or not isinstance(ts, int | float)
+                or not math.isfinite(ts)
+                or ts < 0
+            ):
+                errors.append(f"event_{idx}_invalid_ts")
+            if (
+                isinstance(dur, bool)
+                or not isinstance(dur, int | float)
+                or not math.isfinite(dur)
+                or dur < 0
+            ):
+                errors.append(f"event_{idx}_invalid_dur")
+        elif ph == "i":
+            instant_events += 1
+            used_pids.add(pid)
+            used_threads.add((pid, tid))
+            ts = ev.get("ts")
+            if (
+                isinstance(ts, bool)
+                or not isinstance(ts, int | float)
+                or not math.isfinite(ts)
+                or ts < 0
+            ):
+                errors.append(f"event_{idx}_invalid_ts")
+            if "dur" in ev:
+                errors.append(f"event_{idx}_instant_must_not_have_dur")
+            scope = ev.get("s")
+            if scope not in ("g", "p", "t"):
+                errors.append(f"event_{idx}_invalid_instant_scope")
+
+    for pid in sorted(used_pids - proc_meta_pids):
+        errors.append(f"missing_process_name_for_pid:{pid}")
+    for pid, tid in sorted(used_threads - thread_meta_keys):
+        errors.append(f"missing_thread_name_for_pid_tid:{pid}:{tid}")
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "event_count": len(events),
+        "complete_spans": complete_spans,
+        "instant_events": instant_events,
+        "metadata_events": metadata_events,
+        "pids": sorted(used_pids | proc_meta_pids),
+    }

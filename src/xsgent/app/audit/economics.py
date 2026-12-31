@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -549,3 +550,130 @@ def compute_cost_per_successful_task(
             "total_tasks": total_tasks,
         },
     )
+
+
+def _strict_attempt_usage(raw: Any) -> TokenUsage | None:
+    if not isinstance(raw, dict):
+        return None
+    required = ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens")
+    optional = ("reasoning_tokens", "cache_write_tokens", "cache_write_5m_tokens",
+                "cache_write_1h_tokens", "cache_write_observed_prompt_tokens",
+                "cache_observed_prompt_tokens")
+    if any(type(raw.get(k)) is not int or raw[k] < 0 for k in required):
+        return None
+    if any(k in raw and (type(raw[k]) is not int or raw[k] < 0) for k in optional):
+        return None
+    if (raw["total_tokens"] != raw["prompt_tokens"] + raw["completion_tokens"]
+        or raw["cached_tokens"] > raw["prompt_tokens"]
+        or raw.get("reasoning_tokens", 0) > raw["completion_tokens"]):
+        return None
+    bucket = empty_usage()
+    usage_add(bucket, raw)
+    cw = _empty_cache_write()
+    _cache_write_add(cw, raw)
+    return _usage_from_counts(bucket, cw)
+
+
+def reconcile_physical_attempt_ledger(
+    attempts: list[dict[str, Any]],
+    *,
+    rates: Mapping[str, ModelPrice],
+    missing_logical_calls: int = 0,
+) -> dict[str, Any]:
+    """只以明确物理记录计价；冲突回放、不明发送、缺字段或账本覆盖不足使总账未知。"""
+    unique: dict[str, dict[str, Any]] = {}
+    conflicts: set[str] = set()
+    duplicates = 0
+    for idx, ev in enumerate(attempts):
+        aid = ev.get("attempt_id")
+        aid = aid if isinstance(aid, str) and aid else f"unidentified:{idx}"
+        if aid in unique:
+            duplicates += 1
+            # 忽略事件封装字段，冲突的收费事实绝不选择有利的一份。
+            fields = ("request_id", "model", "sent", "status", "usage")
+            if any(unique[aid].get(k) != ev.get(k) for k in fields):
+                conflicts.add(aid)
+            continue
+        unique[aid] = ev
+
+    entries = []
+    sent_count = priced = not_sent = unknown = 0
+    known_usd = 0.0
+    for aid, ev in unique.items():
+        sent = ev.get("sent")
+        model = ev.get("model")
+        rate = rates.get(model) if isinstance(model, str) else None
+        usage = _strict_attempt_usage(ev.get("usage"))
+        cost = None
+        billing = "unknown"
+        if sent is True:
+            sent_count += 1
+        if aid not in conflicts and sent is False:
+            not_sent += 1
+            billing = "not_sent"
+        elif aid not in conflicts and sent is True and usage is not None and rate is not None:
+            try:
+                raw = ev["usage"]
+                covered_cache = raw.get("cache_observed_prompt_tokens", usage.prompt_tokens)
+                if (rate.cached_input_per_million is not None
+                    and rate.cached_input_per_million != rate.input_per_million
+                    and covered_cache != usage.prompt_tokens):
+                    raise ValueError("partial cache observation")
+                if not all(math.isfinite(r) and r >= 0 for r in (
+                    rate.input_per_million, rate.output_per_million,
+                    *(r for r in (rate.cached_input_per_million, rate.cache_write_per_million,
+                                   rate.cache_write_5m_per_million, rate.cache_write_1h_per_million)
+                      if r is not None),
+                )):
+                    raise ValueError("invalid price")
+                bill = calculate_cost(usage, rate)
+                if (bill.cache_write_cost_known and bill.currency.upper() == "USD"
+                    and math.isfinite(bill.total_cost) and bill.total_cost >= 0):
+                    cost = cost_to_dict(bill)
+                    known_usd += bill.total_cost
+                    priced += 1
+                    billing = "priced"
+            except (ValueError, TypeError, OverflowError):
+                pass
+        if billing == "unknown":
+            unknown += 1
+        entries.append({
+            "attempt_id": aid,
+            "request_id": ev.get("request_id"),
+            "attempt": ev.get("attempt"),
+            "model": model,
+            "purpose": ev.get("purpose", "main"),
+            "status": ev.get("status"),
+            "sent": sent if type(sent) is bool else None,
+            "usage": ev.get("usage") if usage is not None else None,
+            "cost": cost,
+            "billing": billing,
+        })
+    denominator = priced + unknown + missing_logical_calls
+    complete = bool(denominator and unknown == 0 and missing_logical_calls == 0)
+    coverage = priced / denominator if denominator else None
+    return {
+        "entries": entries,
+        "sent_attempts": sent_count,
+        "priced_attempts": priced,
+        "unknown_attempts": unknown,
+        "unbillable_pre_send_attempts": not_sent,
+        "duplicate_attempts_skipped": duplicates,
+        "conflicting_attempts": len(conflicts),
+        "missing_logical_calls": missing_logical_calls,
+        "complete": complete,
+        "coverage": coverage,
+        "known_cost_envelope": metric_envelope(
+            round(known_usd, 6) if complete else None,
+            numerator=priced if denominator else None,
+            denominator=denominator or None,
+            unknown=not complete,
+            confidence="high" if complete else "low",
+            basis="estimated" if priced else None,
+            note="physical_observations_priced_at_local_rates",
+            extra={
+                "coverage": coverage,
+                "known_partial_usd": round(known_usd, 6) if priced else None,
+            },
+        ),
+    }

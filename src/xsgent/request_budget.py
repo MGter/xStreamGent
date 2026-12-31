@@ -108,7 +108,15 @@ class AttemptTrace:
     warned_300: bool = False
     partial_chars: int = 0
     stream_visible: bool = False
+    sent: bool | None = None
+    attempt_id: str = ""
+    usage: dict[str, int] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def note_usage(self, usage: dict[str, int] | None) -> None:
+        """记录该守卫层 attempt 最终观测到的用量（未观测保持 None，绝不填 0）。"""
+        if isinstance(usage, dict) and usage:
+            self.usage = dict(usage)
 
     def _gap_ms(self, now: float) -> int:
         base = self.last_progress_mono if self.last_progress_mono is not None else self.started_mono
@@ -151,19 +159,22 @@ class AttemptTrace:
         self.max_gap_ms = max(self.max_gap_ms, self._gap_ms(now))
 
     def to_payload(self, now: float | None = None) -> dict[str, Any]:
-        """``llm/attempt`` 事件字段（不含成本/用量，成本只在 llm/call 记一次）。"""
+        """``llm/attempt`` 事件字段（守卫层尝试记录，不能等同物理账单）。"""
         end = self.ended_mono if self.ended_mono is not None else (now or self.started_mono)
         ttft_ms = (
             max(0, round((self.first_progress_mono - self.started_mono) * 1000))
             if self.first_progress_mono is not None
             else None
         )
-        return {
+        aid = self.attempt_id or f"{self.request_id}:a{self.attempt}"
+        payload: dict[str, Any] = {
+            "attempt_id": aid,
             "request_id": self.request_id,
             "attempt": self.attempt,
             "route": self.route,
             "retry_layer": self.retry_layer,
             "status": self.status,
+            "sent": self.sent,
             "ttft_ms": ttft_ms,
             "max_gap_ms": self.max_gap_ms,
             "stream_visible": self.stream_visible,
@@ -175,7 +186,11 @@ class AttemptTrace:
             "duration_ms": max(0, round((end - self.started_mono) * 1000)),
             "partial_chars": self.partial_chars,
             "warned_300": self.warned_300,
+            "usage_known": self.usage is not None,
         }
+        if self.usage is not None:
+            payload["usage"] = dict(self.usage)
+        return payload
 
 
 @dataclass

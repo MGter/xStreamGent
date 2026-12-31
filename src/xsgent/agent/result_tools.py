@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import tempfile
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -83,6 +84,73 @@ def spill_notice(ref: str, line_count: int) -> str:
     return f"完整输出已留底：ref={ref}（{line_count} 行），用 result_read / result_search 查看"
 
 
+
+
+@dataclass(frozen=True)
+class SpillHandle:
+    """Write-Through 分页固化后的有界句柄与降级状态。"""
+
+    ref: str | None
+    line_count: int
+    char_count: int
+    spilled: bool
+    degraded_reason: str | None = None
+
+
+def write_through_spill(
+    text: str,
+    context: ToolContext,
+    *,
+    budget: int = DEFAULT_SPILL_BUDGET_CHARS,
+    already_spilled: bool = False,
+) -> tuple[str, SpillHandle]:
+    """脱敏长输出，超预算时写入留底并返回有界正文与 SpillHandle；失败显式降级。"""
+    from xsgent.agent.output_filter import head_tail, redact
+
+    redacted = redact(text)
+    char_count = len(redacted)
+    line_count = len(redacted.splitlines())
+    if char_count <= budget:
+        return redacted, SpillHandle(
+            ref=None,
+            line_count=line_count,
+            char_count=char_count,
+            spilled=False,
+        )
+    compacted, _ = head_tail(redacted, budget)
+    if already_spilled:
+        return compacted, SpillHandle(
+            ref=None,
+            line_count=line_count,
+            char_count=char_count,
+            spilled=True,
+        )
+    try:
+        ref = save_spill(context, redacted)
+    except OSError as exc:
+        degraded_notice = (
+            f"[留底写入失败（{type(exc).__name__}），已降级为有界截断视图，"
+            "无法使用 result_read / result_search 回读]"
+        )
+        return f"{compacted}\n{degraded_notice}", SpillHandle(
+            ref=None,
+            line_count=line_count,
+            char_count=char_count,
+            spilled=False,
+            degraded_reason=f"spill_write_failed:{type(exc).__name__}",
+        )
+    if context.telemetry is not None:
+        context.telemetry.spill_ref = ref
+        if context.telemetry.cmd is not None and context.telemetry.cmd.spill_ref is None:
+            context.telemetry.cmd.spill_ref = ref
+    return f"{compacted}\n{spill_notice(ref, line_count)}", SpillHandle(
+        ref=ref,
+        line_count=line_count,
+        char_count=char_count,
+        spilled=True,
+    )
+
+
 def spill_output(
     text: str,
     context: ToolContext,
@@ -94,24 +162,13 @@ def spill_output(
 
     ``already_spilled=True`` 时仅脱敏并按 head-tail 裁剪，不重复写入第二份留底文件。
     """
-    from xsgent.agent.output_filter import head_tail, redact
-
-    redacted = redact(text)
-    if len(redacted) <= budget:
-        return redacted
-    compacted, _ = head_tail(redacted, budget)
-    if already_spilled:
-        return compacted
-    line_count = len(redacted.splitlines())
-    try:
-        ref = save_spill(context, redacted)
-    except OSError:  # 留底失败不影响工具结果返回
-        return compacted
-    if context.telemetry is not None:
-        context.telemetry.spill_ref = ref
-        if context.telemetry.cmd is not None and context.telemetry.cmd.spill_ref is None:
-            context.telemetry.cmd.spill_ref = ref
-    return f"{compacted}\n{spill_notice(ref, line_count)}"
+    rendered, _handle = write_through_spill(
+        text,
+        context,
+        budget=budget,
+        already_spilled=already_spilled,
+    )
+    return rendered
 
 
 def load_spill(context: ToolContext, ref: str) -> str:

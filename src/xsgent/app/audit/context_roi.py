@@ -119,6 +119,156 @@ def _gap_between(previous: dict[str, Any] | None, ev: dict[str, Any]) -> int | N
     return diff_ms if diff_ms >= 0 else None
 
 
+def _valid_wire_proof(raw: Any) -> bool:
+    if not isinstance(raw, Mapping) or raw.get("schema_version") != "2.0":
+        return False
+    if raw.get("basis") != "outbound_http_json_hmac":
+        return False
+    def digest(value: Any) -> bool:
+        return (isinstance(value, str) and len(value) == 64
+                and all(c in "0123456789abcdef" for c in value))
+    hashes = raw.get("prefix_hashes")
+    count = raw.get("message_count")
+    truncated = raw.get("prefix_hashes_truncated")
+    return (
+        digest(raw.get("compat_domain_sha256")) and digest(raw.get("system_tools_sha256"))
+        and isinstance(hashes, list) and len(hashes) <= 256
+        and all(digest(h) for h in hashes)
+        and type(count) is int and count > 0 and count >= len(hashes)
+        and type(truncated) is bool and truncated == (count > len(hashes))
+        and bool(hashes)
+    )
+
+
+def analyze_wire_prefix_proof(
+    llm_events: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Verify real outbound wire prefix continuity and breaks within compatible domains."""
+    from xsgent.app.audit.metrics import metric_envelope
+
+    observed_calls = 0
+    comparable_transitions = 0
+    preserved_transitions = 0
+    broken_transitions = 0
+    domain_switch_transitions = 0
+    unknown_transitions = 0
+    breaks: list[dict[str, Any]] = []
+    prev_proof: Mapping[str, Any] | None = None
+    seen_main = 0
+
+    for ev in llm_events:
+        if ev.get("purpose", "main") != "main" or ev.get("status", "ok") != "ok":
+            continue
+        seen_main += 1
+        raw_proof = ev.get("wire_prefix_proof")
+        proof: Mapping[str, Any] | None = raw_proof if _valid_wire_proof(raw_proof) else None
+        if proof is not None and proof.get("request_id") != ev.get("request_id"):
+            proof = None
+        if proof is not None:
+            observed_calls += 1
+        if seen_main > 1:
+            if prev_proof is None or proof is None:
+                unknown_transitions += 1
+            else:
+                prev_domain = prev_proof.get("compat_domain_sha256")
+                cur_domain = proof.get("compat_domain_sha256")
+                if not prev_domain or not cur_domain:
+                    unknown_transitions += 1
+                elif prev_domain != cur_domain:
+                    domain_switch_transitions += 1
+                else:
+                    comparable_transitions += 1
+                    prev_sys = prev_proof.get("system_tools_sha256")
+                    cur_sys = proof.get("system_tools_sha256")
+                    prev_hashes = prev_proof.get("prefix_hashes")
+                    cur_hashes = proof.get("prefix_hashes")
+                    if (
+                        not isinstance(prev_sys, str)
+                        or not isinstance(cur_sys, str)
+                        or not isinstance(prev_hashes, list)
+                        or not isinstance(cur_hashes, list)
+                    ):
+                        unknown_transitions += 1
+                        comparable_transitions -= 1
+                    elif prev_sys != cur_sys:
+                        broken_transitions += 1
+                        breaks.append(
+                            {
+                                "at": ev.get("at"),
+                                "step": ev.get("step"),
+                                "turn_id": ev.get("turn_id"),
+                                "stage": "system_or_tools",
+                                "common_prefix_messages": 0,
+                                "first_diverged_index": 0,
+                                "prev_message_count": prev_proof.get("message_count"),
+                                "cur_message_count": proof.get("message_count"),
+                            }
+                        )
+                    elif (
+                        len(cur_hashes) >= len(prev_hashes)
+                        and cur_hashes[: len(prev_hashes)] == prev_hashes
+                        and not prev_proof.get("prefix_hashes_truncated")
+                    ):
+                        preserved_transitions += 1
+                    else:
+                        common = 0
+                        limit = min(len(prev_hashes), len(cur_hashes))
+                        while common < limit and prev_hashes[common] == cur_hashes[common]:
+                            common += 1
+                        if (
+                            common == len(prev_hashes)
+                            and prev_proof.get("prefix_hashes_truncated")
+                            and len(cur_hashes) >= len(prev_hashes)
+                        ):
+                            # Truncated beyond prefix_hashes window; cannot prove tail continuity
+                            unknown_transitions += 1
+                            comparable_transitions -= 1
+                        else:
+                            broken_transitions += 1
+                            breaks.append(
+                                {
+                                    "at": ev.get("at"),
+                                    "step": ev.get("step"),
+                                    "turn_id": ev.get("turn_id"),
+                                    "stage": "message_prefix_mutated",
+                                    "common_prefix_messages": common,
+                                    "first_diverged_index": common,
+                                    "prev_message_count": prev_proof.get("message_count"),
+                                    "cur_message_count": proof.get("message_count"),
+                                    }
+                            )
+        prev_proof = proof
+
+    rate_val = (
+        round(preserved_transitions / comparable_transitions, 4)
+        if comparable_transitions > 0
+        else None
+    )
+    return {
+        "basis": "outbound_http_json_hmac",
+        "observed_calls": observed_calls,
+        "comparable_transitions": comparable_transitions,
+        "preserved_transitions": preserved_transitions,
+        "broken_transitions": broken_transitions,
+        "domain_switch_transitions": domain_switch_transitions,
+        "unknown_transitions": unknown_transitions,
+        "breaks": breaks,
+        "preservation_rate": metric_envelope(
+            rate_val,
+            numerator=preserved_transitions if comparable_transitions > 0 else None,
+            denominator=comparable_transitions if comparable_transitions > 0 else None,
+            unknown=comparable_transitions == 0,
+            confidence="high" if comparable_transitions > 0 and unknown_transitions == 0 else "low",
+            basis="measured" if comparable_transitions > 0 else None,
+            note="local_payload_prefix_not_provider_cache_hit",
+            extra={
+                "coverage": comparable_transitions / (seen_main - 1) if seen_main > 1 else None,
+                "unknown_transitions": unknown_transitions,
+                "domain_switch_transitions": domain_switch_transitions,
+            },
+        ),
+    }
+
 def analyze_prefix_and_cold_starts(
     llm_events: list[dict[str, Any]],
     *,
@@ -317,6 +467,7 @@ def analyze_prefix_and_cold_starts(
             if attribution_counts.get(key)
         },
         "missing_cache_info_count": missing_cache_info_count,
+        "wire_prefix_proof": analyze_wire_prefix_proof(llm_events),
     }
 
 

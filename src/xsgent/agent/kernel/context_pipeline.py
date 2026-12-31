@@ -13,6 +13,7 @@ from typing import Any, cast
 
 from xsgent.agent.context import (
     ROLLING_COMPACT_MIN_CHARS,
+    RollingToolFoldMode,
     build_request_messages,
     estimate_messages_tokens,
 )
@@ -88,13 +89,19 @@ class ContextPipeline:
         *,
         rolling_keep_recent_tools: int | None = 6,
         rolling_min_chars: int = ROLLING_COMPACT_MIN_CHARS,
+        rolling_tool_fold_mode: RollingToolFoldMode = "legacy",
     ) -> None:
         self._rolling_keep_recent_tools = rolling_keep_recent_tools
         self._rolling_min_chars = rolling_min_chars
+        self._rolling_tool_fold_mode: RollingToolFoldMode = rolling_tool_fold_mode
         self._calibration_ratio: float = 1.0
         self._calibration_samples: int = 0
         self._calibration_scope: tuple[str, str, str, str, str] | None = None
         self._seen_folded_tool_call_ids: set[str] = set()
+
+    @property
+    def rolling_tool_fold_mode(self) -> RollingToolFoldMode:
+        return self._rolling_tool_fold_mode
 
     @property
     def calibration_ratio(self) -> float:
@@ -172,6 +179,7 @@ class ContextPipeline:
             budget_tokens,
             rolling_keep_recent_tools=self._rolling_keep_recent_tools,
             rolling_min_chars=self._rolling_min_chars,
+            rolling_tool_fold_mode=self._rolling_tool_fold_mode,
         )
         request_messages: list[Any] = list(trimmed.messages)
         dropped_images = 0

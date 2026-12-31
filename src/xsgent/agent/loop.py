@@ -61,8 +61,6 @@ from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     VerifierSignalEmitArgs,
     allowed_worktree_tools,
     branch_tool_schemas,
-    format_branch_note,
-    format_verifier_note,
 )
 from xsgent.agent.branch.run_trace import (
     RunTrace,
@@ -146,7 +144,6 @@ from xsgent.agent.model_pool import ModelPool
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     ApprovalPolicy,
     SandboxMode,
-    effective_child_permission,
 )
 from xsgent.agent.prompt_assembly import (
     available_tools_for,
@@ -169,10 +166,8 @@ from xsgent.agent.scheduler import (  # 定时任务控制面工具
 )
 from xsgent.agent.session import (  # 会话：历史、用量、持久化
     Session,
-    SessionError,
     TurnClaim,
     TurnOutcome,
-    create_child_session,
 )
 from xsgent.agent.settlement import ToolBatchSettlement, terminal_state_for_status
 from xsgent.agent.sleep_tool import (  # 回合内短等待工具
@@ -320,21 +315,11 @@ async def settle_branch_writers(
     grace_seconds: float | None = None, *, job_ids: list[str] | None = None
 ) -> bool:
     """等待后台写者退出；超出清理宽限仍有运行中后台任务返回 True。"""
-    grace = BRANCH_CLEANUP_GRACE_SECONDS if grace_seconds is None else grace_seconds
-    deadline = time.monotonic() + max(0.0, grace)
-    from xsgent.agent import background
+    from xsgent.agent.branch.coordinator import settle_branch_writers as _settle
 
-    while True:
-        candidates = list(background.JOBS.jobs.items())
-        if job_ids is not None:
-            wanted = set(job_ids)
-            candidates = [(jid, job) for jid, job in candidates if jid in wanted]
-        running = [jid for jid, job in candidates if getattr(job, "returncode", None) is None]
-        if not running:
-            return False
-        if time.monotonic() >= deadline:
-            return True
-        await asyncio.sleep(0.02)
+    return await _settle(
+        BRANCH_CLEANUP_GRACE_SECONDS if grace_seconds is None else grace_seconds, job_ids=job_ids
+    )
 
 
 class AgentError(RuntimeError):
@@ -366,52 +351,9 @@ _STUCK_PREFIX = "错误：[repeat-stop] "
 
 def _extract_partial_branch_result(child: Session, handle: BranchHandle) -> str:
     """子代理超时或取消时，零 LLM 成本提取已读/已改文件与最后阶段性结论，防止成果归零。"""
-    read_files: list[str] = []
-    edited_files: list[str] = []
-    last_assistant_text = ""
-    for msg in getattr(child, "messages", ()) or ():
-        if not isinstance(msg, dict) or msg.get("role") != "assistant":
-            continue
-        content = msg.get("content")
-        if isinstance(content, str) and content.strip():
-            last_assistant_text = content.strip()
-        for call in msg.get("tool_calls") or ():
-            if not isinstance(call, dict):
-                continue
-            fn = call.get("function") or {}
-            name = fn.get("name")
-            raw_args = fn.get("arguments")
-            if isinstance(raw_args, str):
-                try:
-                    args = json.loads(raw_args)
-                except ValueError:
-                    continue
-            elif isinstance(raw_args, dict):
-                args = raw_args
-            else:
-                continue
-            path = args.get("path")
-            if not isinstance(path, str) or not path:
-                continue
-            if name in ("read_file", "read_symbol", "outline") and path not in read_files:
-                read_files.append(path)
-            elif name in ("edit_file", "multi_edit", "write_file") and path not in edited_files:
-                edited_files.append(path)
+    from xsgent.agent.branch.coordinator import extract_partial_branch_result
 
-    parts: list[str] = []
-    if edited_files:
-        parts.append("已修改文件：" + ", ".join(edited_files[:12]))
-    if read_files:
-        parts.append("已读取文件：" + ", ".join(read_files[:15]))
-    if last_assistant_text:
-        parts.append("最后阶段性输出：\n" + last_assistant_text[-1200:])
-    if not parts:
-        return ""
-    return (
-        f"[部分结果保留 · 分支 @{handle.snapshot.branch_id} 未完整收尾，已提取阶段产出]\n"
-        + "\n".join(parts)
-    )
-
+    return extract_partial_branch_result(child, handle)
 
 def assistant_message(turn: AssistantTurn) -> ChatCompletionMessageParam:
     """把模型这一轮的回复转成要追加回 messages 的 assistant 消息。"""
@@ -441,47 +383,9 @@ def _session_has_branch_recovery_state(
     session: Session, *, expected_workers: int | None = None
 ) -> bool:
     """仅在快照确实不存在或已验证无需恢复时跳过引擎；未知状态须走原恢复路径。"""
-    if session.path is None:
-        return False
-    state_file = session.path.with_suffix("") / "branches" / "state.json"
-    try:
-        data = json.loads(state_file.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        # 无 state.json 并不证明无恢复资料：孤立快照/graph 可能来自中断。
-        try:
-            return any(state_file.parent.iterdir())
-        except FileNotFoundError:
-            return False
-        except OSError:
-            return True
-    except (OSError, ValueError):
-        return True
-    # 复用真正的持久化契约；不要把缺字段、未知版本、损坏类型当作空快照。
-    from xsgent.agent.branch.continuation import Continuation
+    from xsgent.agent.branch.coordinator import session_has_branch_recovery_state
 
-    if not isinstance(data, dict) or set(data) - set(Continuation.model_fields):
-        return True
-    try:
-        state = Continuation.model_validate(data)
-    except ValidationError:
-        return True
-    if (
-        state.session_id != session.id
-        or bool(state.branches or state.signals or state.messages)
-        or state.external_tokens > 0
-        or state.token_usage_unknown
-        or state.budget is not None
-        or state.mode_default_context is not None
-        or expected_workers is None
-        or state.workers != expected_workers
-    ):
-        return True
-    # 不跳过可能仍有工作树/分支历史的目录；纯空旧快照才可省略构造。
-    try:
-        return any(item.name != state_file.name for item in state_file.parent.iterdir())
-    except OSError:
-        return True
-
+    return session_has_branch_recovery_state(session, expected_workers=expected_workers)
 
 class Agent:
     """多轮工具调用循环。
@@ -778,9 +682,7 @@ class Agent:
         if session is None:
             return
         attempts = getattr(self._llm, "last_attempts", None)
-        if not isinstance(attempts, list):
-            return
-        for row in attempts:
+        for row in attempts if isinstance(attempts, list) else []:
             if not isinstance(row, dict):
                 continue
             payload = dict(row)
@@ -794,6 +696,13 @@ class Agent:
                 }
             )
             session.record_telemetry("llm/attempt", payload)
+        physical = getattr(self._llm, "last_physical_attempts", None)
+        if isinstance(physical, list):
+            for row in physical:
+                if isinstance(row, dict):
+                    session.record_telemetry("llm/physical_attempt", {
+                        **row, "step": step, "purpose": purpose,
+                    })
 
     def mark_cancel(self, reason: str, source: str) -> tuple[str, str]:
         """登记取消原因（取消发起方在发出 cancel 前调用；同 run 首个控制事件胜出）。"""
@@ -1523,35 +1432,17 @@ class Agent:
 
     def _branch_budget_ms(self, handle: BranchHandle) -> tuple[int | None, int | None]:
         """计算分支有效预算 B 与硬上限 H（毫秒）；verifier 与显式短上限优先。"""
+        from xsgent.agent.branch.coordinator import compute_branch_budget_ms
+
         snap = handle.snapshot
-        spec = handle.spawn_spec
         expert = self._features.experts.get(snap.role) if snap.role else None
-        is_verifier = handle.reviewer_of is not None or snap.role == "verifier"
-        explicit_requested = (
-            spec.timeout_seconds
-            if (spec is not None and spec.timeout_seconds is not None)
-            else (expert.timeout_seconds if expert is not None else None)
+        return compute_branch_budget_ms(
+            handle,
+            expert=expert,
+            branch_timeout_seconds=self._branch_timeout_seconds,
+            branch_verifier_timeout_seconds=self._branch_verifier_timeout_seconds,
+            policy=self._policy,
         )
-        effective = (
-            min(float(explicit_requested), self._branch_timeout_seconds)
-            if explicit_requested is not None
-            else self._branch_timeout_seconds
-        )
-        if is_verifier:
-            effective = min(effective, self._branch_verifier_timeout_seconds)
-        ms = max(1, round(effective * 1000))
-        hard = ms
-        # 仅普通实现任务在显式启用续期且配置更高绝对上限时放宽 H（至多 +600s）
-        if (
-            self._policy.mode("branch_budget_mode") == "enforce"
-            and not is_verifier
-            and explicit_requested is None
-            and self._policy.branch_budget_extension_enabled
-        ):
-            configured_hard = max(0, int(self._policy.branch_budget_hard_cap_seconds)) * 1000
-            if configured_hard > ms:
-                hard = min(configured_hard, ms + 600_000)
-        return ms, hard
 
     def _resolve_or_create_branch_session(
         self,
@@ -1564,68 +1455,21 @@ class Agent:
         sandbox_cap: SandboxMode | None,
     ) -> Session:
         """复用、恢复或新建分支子会话，并同步模型、推理档位与权限上限。"""
-        snap = handle.snapshot
-        spec = handle.spawn_spec
-        child: Session | None
-        restored_child = False
-        if isinstance(handle.session_obj, Session):
-            child = handle.session_obj
-        else:
-            child = None
-            if parent_session.store is not None:
-                try:
-                    child = parent_session.store.load(snap.child_id)
-                    restored_child = True
-                except SessionError:
-                    child = None
-            if child is None:
-                child = create_child_session(
-                    parent_session,
-                    label=snap.branch_id,
-                    session_id=snap.child_id,
-                    sandbox_cap=sandbox_cap,
-                )
-                if snap.context_mode == "fork" and initial_messages:
-                    for msg in initial_messages:
-                        child.append_message(cast("ChatCompletionMessageParam", msg))
-                if spec is not None and spec.model:
-                    child.set_model(spec.model)
-            else:
-                child.subagents = parent_session.subagents
-                child.subagent_sessions = parent_session.subagent_sessions
-                child.sandbox_cap = sandbox_cap
-                child.set_permission_state(
-                    effective_child_permission(parent_session.permission, sandbox_cap=sandbox_cap)
-                )
-        assert child is not None
-        inherited_model, child_model, child_effort, effort_notice = self._child_model_settings(
+        from xsgent.agent.branch.coordinator import resolve_or_create_branch_session
+
+        return resolve_or_create_branch_session(
             parent_session,
-            expert,
-            model=snap.model,
-            effort=snap.reasoning_effort,
+            handle,
+            initial_messages,
+            expert=expert,
+            is_read_only_role=is_read_only_role,
+            sandbox_cap=sandbox_cap,
+            parent_reasoning_effort=self._reasoning_effort,
+            resolve_child_model=lambda parent, exp, m, eff: self._child_model_settings(
+                parent, exp, model=m, effort=eff
+            ),
+            on_notice=self._on_notice,
         )
-        if effort_notice:
-            self._on_notice(f"[{snap.branch_id}] {effort_notice}")
-        if inherited_model is not None and not (spec and spec.model):
-            child.set_model(inherited_model)
-        if is_read_only_role:
-            child.sandbox_cap = sandbox_cap
-            child.set_permission_state(
-                effective_child_permission(parent_session.permission, sandbox_cap=sandbox_cap)
-            )
-        if child_effort != self._reasoning_effort:
-            child.set_reasoning_effort(child_effort if child_effort is not None else "auto")
-        snap.model = child_model
-        snap.reasoning_effort = child_effort
-        if child.path is not None:
-            snap.child_session_path = str(child.path)
-        handle.session_obj = child
-        parent_session.subagent_sessions[child.id] = child
-        handle.persist()
-        if restored_child:
-            handle.add_event("resumed", f"加载子会话 {snap.child_id} 继续执行")
-            handle.persist()
-        return child
 
     def _build_branch_notes(
         self,
@@ -1637,27 +1481,18 @@ class Agent:
         allowed_mcp: set[str] | None,
     ) -> tuple[list[str], dict[str, str]]:
         """组装分支子代理的系统提示补充（角色说明、专家模板与写入范围约束）。"""
-        snap = handle.snapshot
-        notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=expert)
-        if is_verifier:
-            notes.append(
-                format_verifier_note(
-                    snap.branch_id,
-                    handle.reviewer_of or snap.branch_id,
-                    acceptance=handle.acceptance,
-                )
-            )
-        else:
-            notes.append(format_branch_note(snap.branch_id, hypothesis=snap.hypothesis))
-        if expert is not None:
-            notes.append(self._expert_prompt(expert, session=parent_session))
-        if snap.write_scopes and not is_verifier:
-            scope_lines = "\n".join(f"- `{scope}`" for scope in snap.write_scopes)
-            notes.append(
-                "\n\n# Write Scope\n"
-                "Stay strictly within these assigned file/directory paths when editing or "
-                "creating files (read-only inspection outside them is fine):\n" + scope_lines
-            )
+        from xsgent.agent.branch.coordinator import build_branch_notes
+
+        base_notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=expert)
+        expert_prompt = (
+            self._expert_prompt(expert, session=parent_session) if expert is not None else None
+        )
+        notes = build_branch_notes(
+            handle,
+            base_notes=base_notes,
+            is_verifier=is_verifier,
+            expert_prompt=expert_prompt,
+        )
         return notes, child_mcp_notes
 
     def _compute_branch_limits(
@@ -1668,28 +1503,18 @@ class Agent:
         is_verifier: bool,
     ) -> tuple[int, float, float | None]:
         """计算分支子代理的有效回合上限、超时秒数与显式请求超时（verifier 额外受限）。"""
-        spec = handle.spawn_spec
-        child_max_turns = (
-            min(self._max_turns, self._subagent_max_turns)
-            if self._subagent_max_turns is not None
-            else self._max_turns
-        )
-        if is_verifier:
-            child_max_turns = min(child_max_turns, self._branch_verifier_max_turns)
-        requested_timeout = (
-            spec.timeout_seconds
-            if (spec is not None and spec.timeout_seconds is not None)
-            else (expert.timeout_seconds if expert is not None else None)
-        )
-        effective_timeout = (
-            min(float(requested_timeout), self._branch_timeout_seconds)
-            if requested_timeout is not None
-            else self._branch_timeout_seconds
-        )
-        if is_verifier:
-            effective_timeout = min(effective_timeout, self._branch_verifier_timeout_seconds)
-        return child_max_turns, effective_timeout, requested_timeout
+        from xsgent.agent.branch.coordinator import compute_branch_limits
 
+        return compute_branch_limits(
+            handle,
+            expert=expert,
+            is_verifier=is_verifier,
+            max_turns=self._max_turns,
+            subagent_max_turns=self._subagent_max_turns,
+            branch_timeout_seconds=self._branch_timeout_seconds,
+            branch_verifier_timeout_seconds=self._branch_verifier_timeout_seconds,
+            branch_verifier_max_turns=self._branch_verifier_max_turns,
+        )
     async def _run_branch_turn(
         self,
         parent_session: Session,
@@ -4029,6 +3854,7 @@ class Agent:
                     "prefix_changed": prefix_changed,
                     "prefix_changed_sections": list(prefix_changed_sections),
                     "prefix_break_reason": prefix_break_reason,
+                    "wire_prefix_proof": getattr(self._llm, "last_wire_prefix_proof", None),
                 },
             )
         self._record_llm_attempts(

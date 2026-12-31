@@ -14,7 +14,10 @@ from typing import Any
 
 from xsgent.agent.session import SessionStore
 from xsgent.app.audit.context_roi import analyze_prefix_and_cold_starts, float_percentile
-from xsgent.app.audit.economics import aggregate_tokens_and_cost
+from xsgent.app.audit.economics import (
+    aggregate_tokens_and_cost,
+    reconcile_physical_attempt_ledger,
+)
 from xsgent.app.audit.metrics import metric_envelope
 from xsgent.config import ModelPrice
 
@@ -131,6 +134,7 @@ def inspect_context(store: SessionStore, session_id: str) -> dict[str, Any]:
         },
         "prefix_break_reasons": prefix_analysis["prefix_break_reasons"],
         "prefix_breaks": prefix_analysis["prefix_break_candidates"],
+        "wire_prefix_proof": prefix_analysis["wire_prefix_proof"],
         "rolling_fold": {
             "events_with_stock_folds": stock_fold_events,
             "events_with_new_folds": newly_folded_events,
@@ -154,6 +158,9 @@ def inspect_context(store: SessionStore, session_id: str) -> dict[str, Any]:
                     "full_rate_unknown": not cache_complete,
                 },
             ),
+            "wire_prefix_preservation_rate": prefix_analysis["wire_prefix_proof"][
+                "preservation_rate"
+            ],
             "prefix_break_rate": metric_envelope(
                 break_rate_val,
                 numerator=break_count if n_main > 0 else None,
@@ -231,6 +238,27 @@ def inspect_calls(
     # This view enumerates logical calls, not physical attempt billing. A retry
     # or missing usage prevents a complete-cost claim even when final usage exists.
     attempts = [ev for ev in events if ev.get("type") == "llm/attempt"]
+    physical = [ev for ev in events if ev.get("type") == "llm/physical_attempt"]
+    covered_ids = {ev.get("request_id") for ev in physical if isinstance(ev.get("request_id"), str)}
+    missing_calls = sum(
+        not isinstance(ev.get("request_id"), str)
+        or not ev.get("request_id")
+        or ev.get("request_id") not in covered_ids
+        for ev in llm_events
+    )
+    # 回合中崩溃/活跃写者可能未持久化请求尾部。单独记未知，不保证账本覆盖完整。
+    open_turns = {
+        ev.get("turn_id") for ev in events
+        if ev.get("type") == "turn/started" and isinstance(ev.get("turn_id"), str)
+    } - {
+        ev.get("turn_id") for ev in events
+        if ev.get("type") == "turn/completed" and isinstance(ev.get("turn_id"), str)
+    }
+    missing_calls += len(open_turns)
+    # 旧守卫记录没有物理账本，不能把它当作独立收费记录。
+    attempt_ledger = reconcile_physical_attempt_ledger(
+        physical, rates=agg["rates"], missing_logical_calls=missing_calls
+    )
     cost_known = (
         bool(cost_cov.get("complete"))
         and isinstance(main_cost, dict)
@@ -288,6 +316,7 @@ def inspect_calls(
                 basis="estimated" if cost_known else None,
                 note="local_price_estimate_logical_calls_only",
             ),
+            "physical_attempt_cost_usd": attempt_ledger["known_cost_envelope"],
         },
         "calls": rows,
         "attempts": [
@@ -302,7 +331,24 @@ def inspect_calls(
             }
             for ev in attempts
         ],
-        "billing_scope": "logical_calls_only_not_complete_physical_attempt_ledger",
+        "physical_attempts": attempt_ledger["entries"],
+        "attempt_ledger": {
+            "sent_attempts": attempt_ledger["sent_attempts"],
+            "priced_attempts": attempt_ledger["priced_attempts"],
+            "unknown_attempts": attempt_ledger["unknown_attempts"],
+            "unbillable_pre_send_attempts": attempt_ledger["unbillable_pre_send_attempts"],
+            "duplicate_attempts_skipped": attempt_ledger["duplicate_attempts_skipped"],
+            "complete": attempt_ledger["complete"],
+            "conflicting_attempts": attempt_ledger["conflicting_attempts"],
+            "missing_logical_calls_or_unsettled_turns": attempt_ledger["missing_logical_calls"],
+            "unsettled_turns": len(open_turns),
+            "coverage": attempt_ledger["coverage"],
+        },
+        "billing_scope": (
+            "physical_attempt_ledger" if attempt_ledger["complete"]
+            else "partial_physical_attempt_ledger" if physical
+            else "logical_calls_only_not_complete_physical_attempt_ledger"
+        ),
     }
 
 

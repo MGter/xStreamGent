@@ -677,7 +677,7 @@ xsgent update rollback --yes --wait
 
 可用 `uv run python scripts/bench_io_memory.py --rows 20000 --redact-iters 2000 --json` 运行纯本地合成基准，无需模型凭据，不产生 API 费用。报告逐行解析、合成日志实际命中、脱敏吞吐和事件循环抖动。审计大包继续经导出中心分阶段落盘及手动下载，不新增整体限额；结果仍受磁盘资源及显式选择规则约束。
 
-### 本地离线诊断与执行时间轴（v0.37.0）
+### 本地离线诊断与执行时间轴（v0.38.0）
 
 ```bash
 xsgent audit inspect context --session SESSION_ID --format json
@@ -685,4 +685,4 @@ xsgent audit inspect calls --session SESSION_ID --format text
 xsgent audit bundle --session SESSION_ID --execution-trace --out audit.zip
 ```
 
-Web 导出中心亦可勾选「执行时间轴（Perfetto）」，默认关闭。解压后在本地查看器打开 `traces/execution_trace.chrome.json`；不会自动上传。独立会话以相对墙钟派生时间表示，不可据此认定跨会话同时发生。费用默认不导出；显式 `--include-cost` 时按已知配置估价，未知写价和不明物理 attempt 费用不冒充已知。context 中最后一次已观测输入与累计输入是不同量纲，局部折叠和前缀候选不等于实际服务商缓存未命中。
+Web 导出中心亦可勾选「执行时间轴（Perfetto）」，默认关闭。解压后在本地查看器打开 `traces/execution_trace.chrome.json`；不会自动上传。独立会话以相对墙钟派生时间表示，不可据此认定跨会话同时发生。费用默认不导出；显式 `--include-cost` 时按已知配置估价，未知写价和不明物理 attempt 费用不冒充已知。context 中最后一次已观测输入与累计输入是不同量纲，局部折叠和前缀候选不等于实际服务商缓存未命中。新版 calls 单列实际传输观测及估价覆盖率（无法证实完整物理账本时保持未知），context 使用进程级密钥 HMAC 比较实际出站 HTTP JSON 结构，不是服务商实际命中证明。Trace 逐会话投影、流式聚合到归档，不宣称单会话或 dry-run 常量内存。

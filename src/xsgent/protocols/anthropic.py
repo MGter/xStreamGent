@@ -170,11 +170,43 @@ def _stored_thinking(store: Mapping[str, Any], item: AssistantItem) -> list[dict
     return [dict(block) for block in stored if isinstance(block, dict)]
 
 
+
+def should_attach_cache_breakpoint(
+    system: str,
+    converted_messages: Sequence[Mapping[str, Any]],
+    *,
+    gate: str = "always",
+    min_chars: int = 4096,
+) -> bool:
+    """Decide whether to attach explicit Anthropic cache_control breakpoints.
+
+    Default gate="always" preserves legacy behavior verbatim.
+    min_chars_gated tests omitting cache-control on short requests, not measured ROI.
+    """
+    if gate != "min_chars_gated":
+        return True
+    total_chars = len(system)
+    for msg in converted_messages:
+        blocks = msg.get("content")
+        if isinstance(blocks, str):
+            total_chars += len(blocks)
+        elif isinstance(blocks, list):
+            for block in blocks:
+                if not isinstance(block, Mapping):
+                    continue
+                for field_name in ("text", "content"):
+                    val = block.get(field_name)
+                    if isinstance(val, str):
+                        total_chars += len(val)
+    return total_chars >= max(0, min_chars)
+
+
 def build_messages(
     messages: Sequence[Mapping[str, Any]],
     *,
     keep_tools: bool = True,
     thinking: Mapping[str, Any] | None = None,
+    attach_cache_control: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
     """会话 →（system 文本, Messages 接口的 messages 数组）。
 
@@ -234,7 +266,8 @@ def build_messages(
     if out[-1]["role"] != "user":  # 现在的模型不接受以助手消息结尾（预填）
         out.append({"role": "user", "content": [_text_block(CONTINUE_TEXT)]})
     # 缓存断点打在最后一块上：下一轮请求的前缀与这次完全相同，可以整段命中
-    out[-1]["content"][-1]["cache_control"] = dict(_CACHE_CONTROL)
+    if attach_cache_control:
+        out[-1]["content"][-1]["cache_control"] = dict(_CACHE_CONTROL)
     return system, out
 
 
@@ -316,8 +349,19 @@ def build_body(
     """组装 Messages 接口的请求体（response_format 在这个协议里用不上）。"""
     specs = tool_specs(tools)
     system, converted = build_messages(
-        messages, keep_tools=bool(specs), thinking=_thinking_store(state)
+        messages,
+        keep_tools=bool(specs),
+        thinking=_thinking_store(state),
+        attach_cache_control=False,
     )
+    attach_cache = should_attach_cache_breakpoint(
+        system,
+        converted,
+        gate=endpoint.cache_write_gate,
+        min_chars=endpoint.cache_write_min_chars,
+    )
+    if attach_cache and converted and converted[-1].get("content"):
+        converted[-1]["content"][-1]["cache_control"] = dict(_CACHE_CONTROL)
     fields, floor = _reasoning_fields(
         endpoint.model,
         reasoning_effort(endpoint),
@@ -331,7 +375,10 @@ def build_body(
     }
     if system:
         # 工具定义排在 system 之前渲染，这个断点把两者一起缓存
-        body["system"] = [{"type": "text", "text": system, "cache_control": dict(_CACHE_CONTROL)}]
+        sys_block: dict[str, Any] = {"type": "text", "text": system}
+        if attach_cache:
+            sys_block["cache_control"] = dict(_CACHE_CONTROL)
+        body["system"] = [sys_block]
     body["messages"] = converted
     if specs:
         body["tools"] = [
