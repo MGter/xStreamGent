@@ -6839,6 +6839,7 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
   font-size: 12px;
 }
 .upd-select {
+  width: auto;
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
@@ -6859,6 +6860,45 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
   opacity: 0.6;
   cursor: not-allowed;
 }
+.upd-seg-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--inset);
+}
+.upd-seg-btn {
+  min-height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: calc(var(--radius) - 2px);
+  background: transparent;
+  color: var(--dim);
+  font-size: 12px;
+  font-family: var(--mono);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.upd-seg-btn:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--boost);
+}
+.upd-seg-btn.is-active {
+  background: var(--primary);
+  color: var(--on-primary);
+  font-weight: 600;
+}
+.upd-seg-btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+.upd-seg-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 .upd-kv-control-row {
   align-items: center;
 }
@@ -6873,6 +6913,7 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
 }
 .upd-branch-select {
   font-family: var(--mono);
+  width: auto;
   flex: 0 1 220px;
 }
 .upd-proxy-hint {
@@ -6930,6 +6971,7 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
   .upd-switch-track,
   .upd-switch-track::after,
   .upd-channel-option,
+  .upd-seg-btn,
   .upd-btn {
     transition: none !important;
   }

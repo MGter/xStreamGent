@@ -434,28 +434,35 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
 
     const blocks = [optInRow];
 
+    const controlsDisabled = Boolean(state.loading || state.busy || buttons.inFlight);
+
     const sourceSelectRow = h(
       "div.upd-kv-row.upd-kv-control-row",
       {},
-      h("label.upd-kv-key", { for: "upd-dev-check-source" }, "检查途径"),
+      h("span.upd-kv-key", {}, "检查途径"),
       h(
-        "select#upd-dev-check-source.upd-select",
-        {
-          "aria-label": "源码分支检查途径",
-          disabled: Boolean(state.loading || state.busy || buttons.inFlight),
-          value: devCheckSource,
-          onchange: (ev) => {
-            devCheckSource = normalizeDevCheckSource(ev.target.value);
-            saveDevCheckSource(devCheckSource);
-          },
-        },
-        ...DEV_CHECK_SOURCE_OPTIONS.map((opt) =>
-          h(
-            "option",
-            { value: opt.value, selected: devCheckSource === opt.value },
-            opt.label,
-          ),
-        ),
+        "div.upd-seg-group",
+        { role: "group", "aria-label": "源码分支检查途径" },
+        ...DEV_CHECK_SOURCE_OPTIONS.map((opt) => {
+          const active = devCheckSource === opt.value;
+          const shortLabel = opt.value === "git_ls_remote" ? "git ls-remote" : "GitHub API";
+          return h(
+            "button.upd-seg-btn" + (active ? ".is-active" : ""),
+            {
+              type: "button",
+              "aria-pressed": active ? "true" : "false",
+              title: opt.label,
+              disabled: controlsDisabled,
+              onclick: () => {
+                if (devCheckSource === opt.value) return;
+                devCheckSource = normalizeDevCheckSource(opt.value);
+                saveDevCheckSource(devCheckSource);
+                render();
+              },
+            },
+            shortLabel,
+          );
+        }),
       ),
     );
 
@@ -464,6 +471,28 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
       selectedDevBranch,
       devCand?.branch || gitDev?.targetBranch || "",
     );
+    const branchSelect = h(
+      "select.upd-select.upd-branch-select",
+      {
+        id: "upd-dev-branch",
+        "aria-label": "目标分支",
+        disabled: controlsDisabled,
+        onchange: (ev) => {
+          selectedDevBranch = normalizeDevBranch(ev.target.value);
+          saveDevBranch(selectedDevBranch);
+          render();
+        },
+      },
+      ...branchOptions.map((opt) =>
+        h(
+          "option",
+          { value: opt.name, selected: selectedDevBranch === opt.name },
+          opt.shortSha ? `${opt.name} (${opt.shortSha})` : opt.name,
+        ),
+      ),
+    );
+    branchSelect.value = selectedDevBranch;
+
     const branchSelectRow = h(
       "div.upd-kv-row.upd-kv-control-row",
       {},
@@ -471,26 +500,7 @@ export function createUpdateView({ rpc, toast, getHello, onClose = null } = {}) 
       h(
         "div.upd-branch-controls",
         {},
-        h(
-          "select#upd-dev-branch.upd-select.upd-branch-select",
-          {
-            "aria-label": "目标分支",
-            disabled: Boolean(state.loading || state.busy || buttons.inFlight),
-            value: selectedDevBranch,
-            onchange: (ev) => {
-              selectedDevBranch = normalizeDevBranch(ev.target.value);
-              saveDevBranch(selectedDevBranch);
-              render();
-            },
-          },
-          ...branchOptions.map((opt) =>
-            h(
-              "option",
-              { value: opt.name, selected: selectedDevBranch === opt.name },
-              opt.shortSha ? `${opt.name} (${opt.shortSha})` : opt.name,
-            ),
-          ),
-        ),
+        branchSelect,
         h(
           "button.upd-btn.is-compact",
           {

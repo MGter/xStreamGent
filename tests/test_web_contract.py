@@ -124,3 +124,14 @@ async def test_invalid_op_args_return_friendly_hub_error(tmp_path: Path) -> None
             await hub.handle(client, "schedules.save", {})
     finally:
         await hub.aclose()
+
+
+def test_js_h_helper_does_not_use_hash_id_syntax() -> None:
+    """util.js 的 h() 只解析 tag.class，不解析 #id；防止生成非法 HTMLUnknownElement。"""
+    pattern = re.compile(r"""\bh\(\s*["'][^"']*#""")
+    offenders: list[str] = []
+    for path in sorted(_JS_DIR.glob("*.js")):
+        text = path.read_text(encoding="utf-8")
+        if pattern.search(text):
+            offenders.append(path.name)
+    assert offenders == [], f"h() 不支持 tag#id 语法，请改用 props.id：{offenders}"
