@@ -1594,7 +1594,8 @@ def test_web_ui_contract_layout_touch_and_drawer_focus(
     try:
         with playwright_sync.sync_playwright() as p:
             browser = _launch_browser(p)
-            for width, height in [(1440, 900), (1024, 768), (901, 768), (900, 768),
+            for width, height in [(1440, 900), (1280, 800), (1168, 768), (1100, 768), (1048, 768),
+                                  (1024, 768), (901, 768), (900, 768),
                                   (390, 844), (320, 720)]:
                 touch = width <= 900
                 context = browser.new_context(
@@ -1616,6 +1617,8 @@ def test_web_ui_contract_layout_touch_and_drawer_focus(
                       .filter(el => !el.hidden && el.getClientRects().length &&
                         getComputedStyle(el).visibility === 'visible');
                     return { center: stage.width, rightmost: Math.max(0,...panel),
+                      widths: [...document.querySelectorAll('#left-sidebar,#right-sidebar')]
+                        .filter(el => !el.inert).map(el => el.getBoundingClientRect().width),
                       buttons: buttons.map(el => {
                         const r = el.getBoundingClientRect();
                         const hit = document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
@@ -1627,6 +1630,11 @@ def test_web_ui_contract_layout_touch_and_drawer_focus(
                 }""")
                 assert result["center"] >= (480 if width > 900 else width - 1), result
                 assert result["rightmost"] <= width + 1, result
+                if width >= 1048:
+                    expected = min(340, (width - 480 - 8) // 2)
+                    assert result["widths"] == [expected, expected], result
+                elif width > 900:
+                    assert len(result["widths"]) == 1, result
                 assert result["buttons"], result
                 assert all(row["inside"] for row in result["buttons"]), result
                 minimum = 44 if touch else 24
@@ -1647,31 +1655,33 @@ def test_web_ui_contract_layout_touch_and_drawer_focus(
                         )
 
                     for side, key in (("left", "ArrowRight"), ("right", "ArrowLeft")):
-                        assert pane_width(side) == 300
+                        assert pane_width(side) == 340
                         splitter = page.locator(f"#{side}-splitter")
                         splitter.focus()
                         splitter.press(key)
-                        assert pane_width(side) == 320
-                        assert saved_width(side) == "320"
+                        assert pane_width(side) == 360
+                        assert saved_width(side) == "360"
                     # 自动缩窄导致压缩/隐藏（包括进入移动抽屉模式），不能清除桌面偏好。
-                    for compact in (901, 390):
+                    for compact in (1100, 901, 390):
                         page.set_viewport_size({"width": compact, "height": 768})
                         page.wait_for_timeout(100)
-                        assert saved_width("left") == saved_width("right") == "320"
+                        assert saved_width("left") == saved_width("right") == "360"
+                        if compact == 1100:
+                            assert pane_width("left") == pane_width("right") == 306
                         page.set_viewport_size({"width": 1440, "height": 900})
                         page.wait_for_timeout(100)
-                        assert pane_width("left") == pane_width("right") == 320
+                        assert pane_width("left") == pane_width("right") == 360
 
                     # 主动关开仅复位对应侧栏，不影响另一侧。
                     for side, other, other_width in (
-                        ("left", "right", 320), ("right", "left", 300),
+                        ("left", "right", 360), ("right", "left", 340),
                     ):
                         toggle = page.locator(f"#{side}-drawer-toggle")
                         toggle.click()
                         assert saved_width(side) is None
                         toggle.click()
                         playwright_sync.expect(toggle).to_have_attribute("aria-expanded", "true")
-                        assert pane_width(side) == 300
+                        assert pane_width(side) == 340
                         assert pane_width(other) == other_width
                         assert saved_width(side) is None
                     assert page.locator("#center-stage").evaluate(
