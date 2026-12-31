@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, cast
 
@@ -308,6 +310,43 @@ async def test_export_writes_workspace_file(tmp_path: Path) -> None:
     assert len(files) == 1
     assert re.fullmatch(r"xsgent-a-b-c-标题-\d{8}-\d{6}\.md", files[0].name)
     assert files[0].parent == ctx.root
+
+
+async def test_export_cancel_waits_for_writer_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    renderer = FakeRenderer()
+    ctx = _context(tmp_path, renderer)
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    original = Path.write_text
+
+    def delayed_write(self: Path, *args: Any, **kwargs: Any) -> int:
+        if self.name != "slow.md":
+            return original(self, *args, **kwargs)
+        entered.set()
+        try:
+            assert release.wait(5)
+            return original(self, *args, **kwargs)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(Path, "write_text", delayed_write)
+    task = asyncio.create_task(dispatch("/export slow.md", ctx))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert not done.is_set()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert done.is_set()
+    assert (ctx.root / "slow.md").is_file()
+    assert not renderer.infos
 
 
 async def test_export_rejects_outside_path_and_directory(

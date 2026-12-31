@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -274,12 +275,12 @@ def classify_task_archetype(audit_signals: dict[str, Any]) -> str:
     return "general"
 
 
-def read_jsonl(path: Path) -> list[dict[str, Any]]:
+def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+    """流式解析 JSONL；读取中断向调用方报告，不把部分数据冒充完整。"""
     if not path.is_file():
-        return []
-    events: list[dict[str, Any]] = []
-    try:
-        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        return
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
             line = raw.strip()
             if not line:
                 continue
@@ -288,10 +289,14 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict) and "type" in obj:
-                events.append(obj)
+                yield obj
+
+
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    try:
+        return list(iter_jsonl(path))
     except OSError:
         return []
-    return events
 
 
 def parse_iso(ts: object) -> datetime | None:
@@ -324,28 +329,33 @@ def correlate_runtime_log(session_id: str, log_dir: Path | None = None) -> dict[
     result: dict[str, Any] = {"source": "xsgent.log", "turns_ms": [], "llm_ms": [], "tools_ms": {}}
     if not base.is_dir():
         return result
+    needle = f"session={session_id}"
     for path in sorted(base.glob("xsgent.log*")):
+        pending: dict[str, Any] = {"turns_ms": [], "llm_ms": [], "tools_ms": {}}
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    if needle not in line:
+                        continue
+                    m_turn = RE_RUNTIME_TURN.search(line)
+                    if m_turn and m_turn.group(1) == session_id:
+                        pending["turns_ms"].append(round(float(m_turn.group(2)) * 1000))
+                        continue
+                    m_llm = RE_RUNTIME_LLM.search(line)
+                    if m_llm and m_llm.group(1) == session_id:
+                        pending["llm_ms"].append(round(float(m_llm.group(2)) * 1000))
+                        continue
+                    m_tool = RE_RUNTIME_TOOL.search(line)
+                    if m_tool and m_tool.group(1) == session_id:
+                        pending["tools_ms"].setdefault(m_tool.group(2), []).append(
+                            round(float(m_tool.group(3)) * 1000)
+                        )
         except OSError:
             continue
-        for line in text.splitlines():
-            if f"session={session_id}" not in line:
-                continue
-            m_turn = RE_RUNTIME_TURN.search(line)
-            if m_turn and m_turn.group(1) == session_id:
-                result["turns_ms"].append(round(float(m_turn.group(2)) * 1000))
-                continue
-            m_llm = RE_RUNTIME_LLM.search(line)
-            if m_llm and m_llm.group(1) == session_id:
-                result["llm_ms"].append(round(float(m_llm.group(2)) * 1000))
-                continue
-            m_tool = RE_RUNTIME_TOOL.search(line)
-            if m_tool and m_tool.group(1) == session_id:
-                tool_name = m_tool.group(2)
-                result["tools_ms"].setdefault(tool_name, []).append(
-                    round(float(m_tool.group(3)) * 1000)
-                )
+        for key in ("turns_ms", "llm_ms"):
+            result[key].extend(pending[key])
+        for tool, values in pending["tools_ms"].items():
+            result["tools_ms"].setdefault(tool, []).extend(values)
     return result
 
 

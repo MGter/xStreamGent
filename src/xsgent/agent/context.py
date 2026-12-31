@@ -28,7 +28,7 @@ ROLLING_COMPACT_HEAD_CHARS = 360
 ROLLING_COMPACT_TAIL_CHARS = 200
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TrimResult:
     """裁剪后的请求消息，以及裁剪动作的统计。"""
 

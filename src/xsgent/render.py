@@ -18,7 +18,6 @@ from typing import Protocol
 
 from rich.console import Console
 from rich.live import Live
-from rich.markdown import Markdown
 from rich.text import Text
 
 from xsgent.agent.approval import format_tool_call
@@ -486,6 +485,8 @@ class TerminalRenderer:
             self._assistant_open = True
             self._section = "assistant"
         self._ensure_newline()
+        from rich.markdown import Markdown
+
         self._console.print(Markdown(text.strip("\n"), justify="left"))
         self._at_line_start = True
         self._has_output = True

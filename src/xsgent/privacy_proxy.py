@@ -79,7 +79,7 @@ class PrivacyProxyError(ValueError):
         super().__init__(message)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PrivacyPolicySnapshot:
     """不可变运行时隐私代理策略快照。"""
 
@@ -151,7 +151,7 @@ class PrivacyPolicySnapshot:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _CachedSegment:
     """Layer A 脱敏段缓存条目（仅存脱敏后结果、计数与必要别名元数据，绝不绑定接收方授权）。"""
 
@@ -380,7 +380,7 @@ class PrivacyScope:
         return self.resolve_alias(alias) is not None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RequestView:
     """单次出站请求脱敏结果与安全统计视图（零原文）。"""
 
@@ -401,14 +401,14 @@ class RequestView:
     redacted_response_format: dict[str, Any] | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CallPrivacyBinding:
     scope: PrivacyScope
     generation: int
     issued_aliases: frozenset[str]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ActivePrivacyContext:
     """通过 ContextVar 在主循环与旁路辅助调用之间透传的隐私代理上下文。"""
 

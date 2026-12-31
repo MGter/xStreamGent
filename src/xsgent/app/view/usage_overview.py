@@ -14,7 +14,7 @@ import os
 import re
 import secrets
 import threading
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -32,7 +32,8 @@ _CACHE_VERSION = 3
 USAGE_SUMMARY_KEY = "usage_overview"
 _USAGE_SUMMARY_VERSION = 1
 _CACHE_LOCK = threading.RLock()
-_MEM_CACHE: dict[Path, dict[str, dict[str, Any]]] = {}
+_MEM_CACHE_MAX_PATHS = 64
+_MEM_CACHE: OrderedDict[Path, dict[str, dict[str, Any]]] = OrderedDict()
 _LOADED_PATHS: set[Path] = set()
 
 UNKNOWN_MODEL = "未知模型"
@@ -253,15 +254,14 @@ def _cache_path(directory: Path) -> Path:
 
 def _load_cache(path: Path) -> dict[str, dict[str, Any]]:
     with _CACHE_LOCK:
-        if path in _LOADED_PATHS:
-            return _MEM_CACHE.setdefault(path, {})
-        _LOADED_PATHS.add(path)
+        if path in _MEM_CACHE and path in _LOADED_PATHS:
+            _MEM_CACHE.move_to_end(path)
+            return _MEM_CACHE[path]
         entries: dict[str, dict[str, Any]] = {}
         try:
             payload = json.loads(path.read_bytes())
         except (OSError, ValueError):
-            _MEM_CACHE[path] = entries
-            return entries
+            payload = None
         if isinstance(payload, dict) and payload.get("v") == _CACHE_VERSION:
             raw_entries = payload.get("entries")
             if isinstance(raw_entries, dict):
@@ -269,6 +269,11 @@ def _load_cache(path: Path) -> dict[str, dict[str, Any]]:
                     if isinstance(sid, str) and isinstance(item, dict):
                         entries[sid] = item
         _MEM_CACHE[path] = entries
+        _LOADED_PATHS.add(path)
+        _MEM_CACHE.move_to_end(path)
+        while len(_MEM_CACHE) > _MEM_CACHE_MAX_PATHS:
+            evicted, _ = _MEM_CACHE.popitem(last=False)
+            _LOADED_PATHS.discard(evicted)
         return entries
 
 

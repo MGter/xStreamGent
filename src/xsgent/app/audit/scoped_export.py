@@ -21,7 +21,7 @@ import stat
 import tempfile
 import time
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
@@ -951,6 +951,7 @@ def build_scoped_artifacts(
     prices: Mapping[str, ModelPrice] | None = None,
     progress: ExportProgress | None = None,
     write_artifact: Callable[[str, bytes], None] | None = None,
+    write_artifact_chunks: Callable[[str, Iterable[bytes]], tuple[int, str]] | None = None,
     cancelled: ExportCancelled | None = None,
 ) -> tuple[
     ExportPreviewResult,
@@ -1030,6 +1031,9 @@ def build_scoped_artifacts(
     def put(name: str, data: bytes) -> None:
         nonlocal file_bytes
         _check_cancelled(cancelled)
+        if write_artifact_chunks is not None:
+            put_chunks(name, (data,))
+            return
         file_bytes += len(data)
         if selection.max_zip_bytes is not None and file_bytes > selection.max_zip_bytes:
             raise ExportLimitError("未压缩输出超限", code="MAX_ZIP_BYTES_EXCEEDED")
@@ -1038,6 +1042,22 @@ def build_scoped_artifacts(
             files[name] = data
         else:
             write_artifact(name, data)
+
+    def put_chunks(name: str, chunks: Iterable[bytes]) -> None:
+        nonlocal file_bytes
+        _check_cancelled(cancelled)
+        if write_artifact_chunks is not None:
+            written, digest_hex = write_artifact_chunks(name, chunks)
+            file_bytes += written
+            if selection.max_zip_bytes is not None and file_bytes > selection.max_zip_bytes:
+                raise ExportLimitError("未压缩输出超限", code="MAX_ZIP_BYTES_EXCEEDED")
+            file_hashes[name] = digest_hex
+            return
+        buf = bytearray()
+        for chunk in chunks:
+            _check_cancelled(cancelled)
+            buf.extend(chunk)
+        put(name, bytes(buf))
 
     def dump(value: Any) -> bytes:
         return (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode(
@@ -1157,9 +1177,9 @@ def build_scoped_artifacts(
             )
             is_text_empty = len(text) == 0
             ev_path, md_path = f"{base_dir}/events.jsonl", f"{base_dir}/transcript.md"
-            put(
+            put_chunks(
                 ev_path,
-                "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in text).encode("utf-8"),
+                ((json.dumps(e, ensure_ascii=False) + "\n").encode("utf-8") for e in text),
             )
             put(md_path, _render_transcript_markdown(text, session_label=sess_dir).encode("utf-8"))
             sess_files.extend([ev_path, md_path])
@@ -1450,22 +1470,37 @@ def build_scoped_export_bundle(
             staged: dict[str, Path] = {}
             uncompressed_bytes = 0
 
-            def write_artifact(name: str, data: bytes) -> None:
+            def write_artifact_chunks(name: str, chunks: Iterable[bytes]) -> tuple[int, str]:
                 nonlocal uncompressed_bytes
-                uncompressed_bytes += len(data)
-                if (
-                    selection.max_zip_bytes is not None
-                    and uncompressed_bytes > selection.max_zip_bytes
-                ):
-                    raise ExportLimitError("未压缩输出超限", code="MAX_ZIP_BYTES_EXCEEDED")
                 if name in staged:
                     raise ExportSelectionError("脱敏包内成员重复")
                 # Local staging names do not derive from source or archive paths.
                 path = Path(stage) / str(len(staged))
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(data)
+                written = 0
+                digest = hashlib.sha256()
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        for chunk in chunks:
+                            _check_cancelled(cancelled)
+                            if not chunk:
+                                continue
+                            written += len(chunk)
+                            uncompressed_bytes += len(chunk)
+                            if (
+                                selection.max_zip_bytes is not None
+                                and uncompressed_bytes > selection.max_zip_bytes
+                            ):
+                                raise ExportLimitError(
+                                    "未压缩输出超限", code="MAX_ZIP_BYTES_EXCEEDED"
+                                )
+                            digest.update(chunk)
+                            handle.write(chunk)
+                except BaseException:
+                    path.unlink(missing_ok=True)
+                    raise
                 staged[name] = path
+                return written, digest.hexdigest()
 
             preview, _, manifest, report, warnings = build_scoped_artifacts(
                 store,
@@ -1474,12 +1509,12 @@ def build_scoped_export_bundle(
                 expected_sources=expected_sources,
                 prices=prices,
                 progress=progress,
-                write_artifact=write_artifact,
+                write_artifact_chunks=write_artifact_chunks,
                 cancelled=cancelled,
             )
             manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode()
-            write_artifact("manifest.json", manifest_bytes)
-            hashes = {**manifest["sha256"], "manifest.json": _sha256_bytes(manifest_bytes)}
+            _, manifest_digest = write_artifact_chunks("manifest.json", (manifest_bytes,))
+            hashes = {**manifest["sha256"], "manifest.json": manifest_digest}
             names = sorted(staged)
             if progress is not None:
                 progress("packaging", 0, len(names))

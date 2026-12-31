@@ -139,7 +139,6 @@ from xsgent.render import (  # 终端输出的角色化排版
     default_status_enabled,
     format_count,
 )
-from xsgent.update_cli import update_group as _update_group
 
 if TYPE_CHECKING:
     from xsgent.attachments import Attachment
@@ -1080,7 +1079,66 @@ def _add_session_options(func: Any) -> Any:
     return func
 
 
-@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+class _LazyGroup(click.Group):
+    """支持按需加载重量级子命令的 Click Group（避免 --help 与常规子命令提前导入）。"""
+
+    def __init__(
+        self,
+        *args: Any,
+        lazy_subcommands: dict[str, tuple[str, str, str]] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._lazy_subcommands: dict[str, tuple[str, str, str]] = dict(
+            lazy_subcommands or {}
+        )
+
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        return sorted({*super().list_commands(ctx), *self._lazy_subcommands})
+
+    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        existing = super().get_command(ctx, cmd_name)
+        if existing is not None:
+            return existing
+        spec = self._lazy_subcommands.get(cmd_name)
+        if spec is None:
+            return None
+        import importlib
+
+        module_name, attr_name, _help = spec
+        module = importlib.import_module(module_name)
+        cmd = getattr(module, attr_name)
+        self.add_command(cmd, cmd_name)
+        return cmd
+
+    def format_commands(
+        self, ctx: click.Context, formatter: click.HelpFormatter
+    ) -> None:
+        rows: list[tuple[str, str]] = []
+        for subcommand in self.list_commands(ctx):
+            if subcommand in self.commands:
+                cmd = self.commands[subcommand]
+                if cmd.hidden:
+                    continue
+                rows.append((subcommand, cmd.get_short_help_str()))
+            elif subcommand in self._lazy_subcommands:
+                rows.append((subcommand, self._lazy_subcommands[subcommand][2]))
+        if rows:
+            with formatter.section("Commands"):
+                formatter.write_dl(rows)
+
+
+@click.group(
+    cls=_LazyGroup,
+    lazy_subcommands={
+        "update": (
+            "xsgent.update_cli",
+            "update_group",
+            "统一管理 xsgent 本机受管 Web 更新中心（0046）。",
+        ),
+    },
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
 @click.version_option(version=__version__, prog_name="xsgent")
 @click.pass_context
 def main(ctx: click.Context) -> None:
@@ -3459,6 +3517,3 @@ def install_info_cmd(as_json: bool) -> None:
         click.echo(f"当前版本目录: {info.current_dir}")
     if info.reason:
         click.echo(f"说明: {info.reason}")
-
-
-main.add_command(_update_group, "update")

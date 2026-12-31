@@ -141,7 +141,7 @@ def is_model_configured(settings: Settings, model: str | None = None) -> bool:
         return False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TokenUsage:
     """一次模型调用的 Token 用量。"""
 
@@ -289,7 +289,7 @@ class TokenUsage:
         return all(n == 0 or (r is not None and math.isfinite(r) and r >= 0) for n, r in rates)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UsageSample:
     """单次模型调用的用量、缓存与速率采样（持久化在会话 JSONL 中）。"""
 
@@ -526,7 +526,7 @@ class _ToolCallStreamAssembler:
         return tool_calls
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolCall:
     """模型请求执行一次工具调用；arguments 是原始 JSON 字符串。"""
 
@@ -535,7 +535,7 @@ class ToolCall:
     arguments: str  # 参数 JSON 字符串，例如 {"path": "a.txt"}
 
 
-@dataclass
+@dataclass(slots=True)
 class AssistantTurn:
     """一轮完整的模型回复：可能只有文本，也可能包含工具调用请求。"""
 
@@ -563,28 +563,28 @@ class AssistantTurn:
         return text if restore is None else restore(text)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TextDelta:
     """流式文本的一小段：模型每生成一段，就产生一个这个事件。"""
 
     text: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ReasoningDelta:
     """推理模型思考过程（``reasoning_content``）的一小段；不进入会话历史。"""
 
     text: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolCallDelta:
     """流式工具调用参数开始到达的时机标记（用于精确切分思考与生成耗时）。"""
 
     index: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TurnComplete:
     """一轮回复结束的事件，turn 是拼装完整的回复，usage 是本次用量（可能为空）。"""
 

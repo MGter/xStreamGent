@@ -188,6 +188,7 @@ function syncElapsedTimer(ctrl) {
       stopElapsedTimer(ctrl);
       return;
     }
+    if (typeof document !== "undefined" && document.hidden) return;
     const now = performance.now();
     for (const node of ctrl.container.querySelectorAll("[data-sa-elapsed]")) {
       const id = node.dataset.saId;

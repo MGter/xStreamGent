@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import inspect
 import json
@@ -40,6 +41,7 @@ from xsgent.agent.session import (
     is_temp_workspace,
 )
 from xsgent.agent.todo import todo_tool_schema
+from xsgent.agent.toolchain.worker import run_thread_settled
 from xsgent.app import downloads
 from xsgent.app import providers as provider_service
 from xsgent.app.renderer import ChatRenderer
@@ -723,7 +725,7 @@ async def _handle_memory(ctx: CommandContext, argument: str) -> CommandResult:
         ("SOUL.md", persona.soul_path()),
         ("USER.md", persona.user_profile_path()),
     ):
-        text = persona.read_text(path)
+        text = await asyncio.to_thread(persona.read_text, path)
         if not text.strip():
             lines.append(f"  {label}：{path} · 未设置")
             continue
@@ -1037,7 +1039,8 @@ async def _handle_export(ctx: CommandContext, argument: str) -> CommandResult:
             ctx.renderer.error(f"导出路径必须位于工作区内：{name}")
             return CommandResult(ctx.session)
         try:
-            res = export_session_audit(
+            res = await run_thread_settled(
+                export_session_audit,
                 ctx.store,
                 ctx.session.id,
                 fmt=fmt,  # type: ignore[arg-type]
@@ -1064,8 +1067,13 @@ async def _handle_export(ctx: CommandContext, argument: str) -> CommandResult:
         ctx.renderer.error(f"导出路径是目录：{resolved}")
         return CommandResult(ctx.session)
     try:
-        resolved.parent.mkdir(parents=True, exist_ok=True)
-        resolved.write_text(_markdown_export(ctx.session), encoding="utf-8")
+        exported_md = _markdown_export(ctx.session)
+
+        def _write_export() -> None:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            resolved.write_text(exported_md, encoding="utf-8")
+
+        await run_thread_settled(_write_export)
     except OSError as exc:
         ctx.renderer.error(f"导出失败：{exc}")
         return CommandResult(ctx.session)

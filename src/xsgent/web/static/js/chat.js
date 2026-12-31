@@ -894,6 +894,7 @@ export class ChatPane {
           this.#syncStatusTimer();
           return;
         }
+        if (typeof document !== "undefined" && document.hidden) return;
         this.drawStatus();
       }, 100);
     } else if (!active && this.timer) {
@@ -943,12 +944,17 @@ export class ChatPane {
     const el = h("div.transcript", { tabIndex: -1 });
     el.classList.toggle("hide-thinking", this.hideThinking);
     el.classList.toggle("hide-process", this.hideProcess);
+    let scrollRaf = 0;
     el.addEventListener("scroll", () => {
-      if (el !== this.transcript) return;
-      if (this.pendingPrefix.length && el.scrollTop < 600) {
-        this.#renderPrefixChunk(PREFIX_CHUNK_SIZE * 2);
-      }
-      if (this.atBottom()) this.drawJump(0); else this.drawJump();
+      if (scrollRaf || el !== this.transcript) return;
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        if (el !== this.transcript) return;
+        if (this.pendingPrefix.length && el.scrollTop < 600) {
+          this.#renderPrefixChunk(PREFIX_CHUNK_SIZE * 2);
+        }
+        if (this.atBottom()) this.drawJump(0); else this.drawJump();
+      });
     }, { passive: true });
     return el;
   }

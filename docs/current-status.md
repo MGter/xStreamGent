@@ -1,10 +1,19 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-31（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.37.0（未发布）：Slice 1 首批安全集成，缓存写入计价、前缀候选归因、脱敏 Trace 与只读诊断；继承 v0.36.1 可信预算预留原语及失败保护；继承 v0.36.0 的Node 预览退役、M0 物理地址修复与 Core PR-0～3b 的首批收敛；继承 0047-RC 本机 OS 用户级统一短码、增量脱敏、48 项严格分享 canary、Web UI 首轮契约整改、CLI/Web 共用三渠道更新中心、分阶段导出、后台重连与持久档案，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
+> 复核日期：2026-12-31（UTC+8）。已发布稳定基准 [v0.30.0](https://github.com/MGter/xStreamGent/releases/tag/v0.30.0)（12667ff，[CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52717962359)）。当前代码版本 v0.37.1（未发布）：性能维护与取消结算；Slice 1 首批安全集成，缓存写入计价、前缀候选归因、脱敏 Trace 与只读诊断；继承 v0.36.1 可信预算预留原语及失败保护；继承 v0.36.0 的Node 预览退役、M0 物理地址修复与 Core PR-0～3b 的首批收敛；继承 0047-RC 本机 OS 用户级统一短码、增量脱敏、48 项严格分享 canary、Web UI 首轮契约整改、CLI/Web 共用三渠道更新中心、分阶段导出、后台重连与持久档案，非正式 Release；实际发布与稳定升级兼容性另行核验。本页为当前行为与边界索引，历史设计保留独立证据。
 
 ## 最新验证基准
 
-### v0.37.0（Slice 1 首批集成，原生 CI 待验，未发行）
+### v0.37.1（性能维护，未发行）
+
+- 基于已通过原生 CI 的 v0.37.0 移植外部六项补丁；保留缓存写入计价、Trace 脱敏和可恢复导出的既有契约。
+- JSONL 逐行解析、运行日志按文件关联，审计事件逐条序列化到私有暂存目录并增量计算 SHA-256；文件写入 CRLF 探测分块读取。没有新增 ZIP 整体上限，显式选择的额度仍生效；聚合统计、单会话投影与 Markdown/Trace 仍可能占用内存，不宣称整条链路常量空间。
+- `/memory` 读取移出事件循环，`/export` 写入及审计导出沿用已有线程结算原语，取消不得让写者在后台继续越过所有权边界。缓存按最近访问淘汰，热点数据类使用 slots；CLI update 子命令、Markdown 渲染按需导入。隐藏标签页只跳过计时显示刷新，后台业务状态继续接收事件。
+- 审核拒绝三项未经证明的改法：原始 DOM 缓存漏掉用户筛选、皮肤与会话失效；额外全局正则缓存会长期保留敏感自定义关键词/路径；SQLite 扩大内存与锁等待没有真实负载证据。合成脚本初版生成的行不符合解析器协议，已修复并强制断言真实命中数量。
+- 本地合成 20,000 行结果：逐行计数 20,000、运行日志关联 1,250；对照一次性读取计数的 Python 堆峰值 9.10 MiB，逐行计数 0.02 MiB（单次本地 tracemalloc，非端到端审计 RSS 或真实 LLM 评测）。同解释器交替四次启动顶层 CLI help 中位数 530.2 → 456.1 ms（约 14% 降低，单机合成观测）。真实 E1 不受此离线基准替代。
+- 验证：本地广泛回归 3551 passed / 18 skipped（另排除 9 个已证实云环境限制用例）；新增基准命中守卫纳入终版专项 45/45，真实 Chromium 5/5、JS 109/109，Ruff、Pyright 0 errors、协议生成、Web 类型检查和锁文件检查通过。原生 CI 待核验；未发布新 Release。
+
+### v0.37.0（Slice 1 首批集成，原生 CI 5/5，未发行）
 
 以 20d6986 为基线集成 0001–0004，修订如下：
 - 1B：TokenUsage、Anthropic 写入总量/5m/1h、价格、usage/history、审计、实时统计与用量概览接线；旧 uncached 仍表示未命中输入（包括写入），ordinary_input 用于互斥计价。缺写价、观测不完整或矛盾时不宣称完整费用；预算受控路径 fail-closed。真实物理 attempt 账本尚不完整，未启用并行发送。
@@ -12,7 +21,7 @@
 - 1A：CLI `audit bundle --execution-trace` 或 Web 导出勾选，默认关闭；只输出有限 enum、匿名工具/文件/模型 ID、相对时间和数值，独立会话墙钟域，不声称跨域同步。缺失时间不造跨度，active_ms 不当墙钟。逐会话投影，不集中持有原始日志；最终合成 JSON 仍占内存，超大 Trace 流式写、真实 Perfetto 导入及跨进程同步留待验证。
 - D1：`xsgent audit inspect context|calls --session ID --format json` 本机离线只读，逻辑请求成本与 attempt 回执分开，不宣称物理 attempt 全部可计价。当前窗口可观测值、累计输入、缓存覆盖率分别显示，未知明确保留。
 
-最终本地验证：3543 passed / 18 skipped（另明确排除 9 个已在历史基线复现的云环境 AF_UNIX/Git 限制用例），4 个既有 collection warnings；本批专项 101 passed、终版兼容/隐私/计价/协议 90 passed，真实 Chromium 导出端到端 1 passed（默认关闭、显式勾选后实际 ZIP 含 Trace），JS 109/109，Ruff、Pyright 0 errors、协议生成、Web 类型检查、uv lock 检查通过。官方 v0.37.0 原生 CI 待核验；无付费模型调用或新 Release。
+最终本地验证：3543 passed / 18 skipped（另明确排除 9 个已在历史基线复现的云环境 AF_UNIX/Git 限制用例），4 个既有 collection warnings；本批专项 101 passed、终版兼容/隐私/计价/协议 90 passed，真实 Chromium 导出端到端 1 passed（默认关闭、显式勾选后实际 ZIP 含 Trace），JS 109/109，Ruff、Pyright 0 errors、协议生成、Web 类型检查、uv lock 检查通过。官方 v0.37.0 [原生 CI 5/5](https://github.com/MGter/xStreamGent/actions/runs/52865105072) 已通过；无付费模型调用或新 Release。
 
 ### v0.36.1（09 修订，原生 CI 5/5 通过，未发行）
 

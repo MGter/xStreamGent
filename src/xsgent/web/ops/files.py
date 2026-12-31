@@ -227,6 +227,18 @@ async def handle_files_search(hub: Any, client: Client, req: FilesSearchRequest)
     }
 
 
+
+def _detect_crlf(path: Path, *, chunk_size: int = 65536) -> bool:
+    """分块流式检测文件是否包含 CRLF，命中即返回，避免整文件 read_bytes()。"""
+    prev_cr = False
+    with path.open("rb") as handle:
+        while chunk := handle.read(chunk_size):
+            if (prev_cr and chunk.startswith(b"\n")) or b"\r\n" in chunk:
+                return True
+            prev_cr = chunk.endswith(b"\r")
+    return False
+
+
 async def handle_files_write(hub: Any, client: Client, req: FilesWriteRequest) -> Any:
     """保存网页里编辑的文件；打开后被别人（比如 Agent）改过时拒绝覆盖。"""
     args = wire_args(req)
@@ -244,7 +256,7 @@ async def handle_files_write(hub: Any, client: Client, req: FilesWriteRequest) -
         if str(current) != stamp:
             raise HubError("文件在你打开之后被修改过，请重新打开再编辑")
         body = text.replace("\r\n", "\n")
-        if b"\r\n" in target.read_bytes():  # 文本框会把换行统一成 \n：按原文件还原
+        if _detect_crlf(target):  # 文本框会把换行统一成 \n：按原文件还原
             body = body.replace("\n", "\r\n")
         target.write_bytes(body.encode("utf-8"))  # 原地写入，保留权限与硬链接
 

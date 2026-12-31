@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,7 +54,8 @@ class _CacheEntry:
 
 
 _CACHE_LOCK = threading.Lock()
-_CACHE: dict[tuple[str, bool, int, int], _CacheEntry] = {}
+_CACHE_MAX_ENTRIES = 64
+_CACHE: OrderedDict[tuple[str, bool, int, int], _CacheEntry] = OrderedDict()
 
 
 def _clamp(value: int, low: int, high: int) -> int:
@@ -410,6 +412,7 @@ def _build_with_repo(
             and entry.fingerprint == fingerprint
             and (not entry.has_active or time.monotonic() < entry.built_at + _ACTIVE_TTL_SECONDS)
         ):
+            _CACHE.move_to_end(key)
             return copy.deepcopy(entry.tree)
 
     ref_name = _read_git(repo, "symbolic-ref", "--short", "-q", "HEAD").strip()
@@ -512,6 +515,9 @@ def _build_with_repo(
             has_active=has_active,
             tree=tree,
         )
+        _CACHE.move_to_end(key)
+        while len(_CACHE) > _CACHE_MAX_ENTRIES:
+            _CACHE.popitem(last=False)
     return copy.deepcopy(tree)
 
 

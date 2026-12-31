@@ -1349,6 +1349,7 @@ export class Inspector {
           this.#syncTaskTicker(false);
           return;
         }
+        if (typeof document !== "undefined" && document.hidden) return;
         const now = performance.now();
         for (const launcher of this.launchers) {
           for (const el of launcher.el.querySelectorAll("[data-elapsed-base]")) {

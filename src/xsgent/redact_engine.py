@@ -498,7 +498,7 @@ def is_safe_free_text_project_title(title: str) -> bool:
 # ---------- 数据模型 ----------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CustomTermRule:
     """单条自定义字面量关键词规则。"""
 
@@ -509,7 +509,7 @@ class CustomTermRule:
     enabled: bool = True
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CustomRegexRule:
     """受限遗留正则规则（默认不可逆）。"""
 
@@ -519,7 +519,7 @@ class CustomRegexRule:
     reversible: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Span:
     """单个候选脱敏区间（Unicode code point 偏移，不向 repr 泄露原值）。"""
 
@@ -540,7 +540,7 @@ class Span:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SafeSegment:
     """脱敏后输出的分段（携带可信内部来源，供安全预览与幂等重投影使用）。"""
 
@@ -566,7 +566,7 @@ class SafeSegment:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RedactionResult:
     """单次脱敏结果（绝不暴露敏感原文或密钥）。"""
 
@@ -577,7 +577,7 @@ class RedactionResult:
     issued_aliases: frozenset[str] = frozenset()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RedactionPolicySnapshot:
     """不可变脱敏策略快照。"""
 
