@@ -131,6 +131,28 @@ def test_ctest_output_ran_tests_rejects_zero_tests_output() -> None:
         "ctest", "1/1 Test #1: Passed ....***Skipped 0.01 sec\n"
         "100% tests passed, 0 tests failed out of 1\n",
     )
+    # Native CTest 4.5.1 emits this shorter success summary.
+    assert ctest_output_ran_tests(
+        "ctest", "1/1 Test #1: smoke ............................   Passed    0.00 sec\n"
+        "100% tests passed out of 1\n",
+    )
+    assert ctest_output_ran_tests(
+        "ctest", "1/1 Test #1: smoke ............................***Failed    0.00 sec\n"
+        "0% tests passed, 1 tests failed out of 1\n",
+    )
+    assert not ctest_output_ran_tests("ctest", "100% tests passed out of 1")
+    assert not ctest_output_ran_tests(
+        "ctest", "1/1 Test #1: smoke ........***Not Run (Disabled)   0.00 sec\n"
+        "100% tests passed out of 1\n",
+    )
+    assert not ctest_output_ran_tests(
+        "ctest", "1/1 Test #1: smoke ........ Passed 0.00 sec\n"
+        "100% tests passed out of 0\n",
+    )
+    assert not ctest_output_ran_tests(
+        "ctest", "1/1 Test #1: smoke ........ Passed 0.00 sec\n"
+        "50% tests passed out of 1\n",
+    )
     assert ctest_output_ran_tests("pytest -q", "No tests were found") is True
     assert not ctest_output_ran_tests("ctest", "")
     assert not ctest_output_ran_tests("ctest", "Test project /tmp/build")

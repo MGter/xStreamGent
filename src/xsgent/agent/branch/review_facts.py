@@ -161,9 +161,12 @@ def ctest_output_ran_tests(command: str, output: str) -> bool:
     # A missing summary is unknown, not a successful nonempty test run.
     if not output or _CTEST_ZERO_TESTS_RE.search(output):
         return False
+    # CTest 4.5 omits the zero-failure clause on a successful run.
+    # Keep the short form restricted to 100% and a nonzero test count.
     match = re.search(
-        r"\b\d+% tests passed,\s*\d+ tests failed out of ([1-9]\d*)\b",
-        output, re.IGNORECASE,
+        r"(?im)^\s*(?:\d+% tests passed,\s*\d+ tests failed"
+        r"|100% tests passed) out of ([1-9]\d*)\s*$",
+        output,
     )
     # CTest may exit 0 when all tests are skipped or disabled. Require at
     # least one actual Passed/Failed case alongside the nonzero summary.
