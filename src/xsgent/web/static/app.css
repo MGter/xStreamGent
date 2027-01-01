@@ -3284,6 +3284,7 @@ dialog.image-lightbox img { display: block; max-width: 92vw; max-height: 92vh; b
 
 .prompt { display: block; resize: none; border: none; background: none !important; padding: 2px 0 8px !important; line-height: 24px; font-size: 14px; overflow-y: hidden; }
 .composer-mobile-config-btn { display: none; }
+.composer-mobile-meta-btn { display: none; }
 .composer-mobile-config-btn.active { background: var(--boost); color: var(--fg); }
 .composer-mobile-config-btn[data-level="danger"] { color: var(--red); }
 .composer-mobile-config-btn[data-level="write"] { color: var(--green); }
@@ -4368,7 +4369,7 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
   .top-cluster { gap: 2px; }
 }
 /* 窄屏与触控端：紧凑输入区；空间不足时自然换行，不隐藏运行控制。 */
-@media (max-width: 640px), (pointer: coarse) {
+@media (max-width: 768px), (pointer: coarse) {
   :root { --shell-header: 52px; }
   #topbar .icon-button, #topbar .bc-title {
     min-width: var(--touch-target);
@@ -4455,6 +4456,184 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
   #topbar .top-hide-sm { display: none; }
   .drawer-header { min-height: var(--shell-header); }
 }
+/* 移动端点击折叠状态徽章后弹出的会话状态信息框（与暗色浮层 token 对齐）。 */
+.mobile-meta-popover {
+  position: fixed;
+  z-index: var(--z-toast);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--raised);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  transform-origin: bottom right;
+  box-sizing: border-box;
+  max-height: calc(100dvh - 20px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.mobile-meta-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.mobile-meta-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mobile-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+}
+.mobile-meta-val {
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+  text-align: right;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.mobile-meta-bar[hidden] { display: none; }
+.mobile-meta-bar .ctx-track {
+  width: 100%;
+  height: 6px;
+  display: block;
+}
+.mobile-meta-bar.warn .ctx-fill { background: var(--yellow); }
+.mobile-meta-bar.bad .ctx-fill { background: var(--red); }
+.mobile-meta-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-soft);
+  flex-wrap: wrap;
+}
+.mobile-meta-close, .mobile-meta-footer button { min-width: var(--touch-target); min-height: var(--touch-target); }
+.mobile-meta-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--green);
+}
+.composer-mobile-meta-btn[data-level="warn"] .mobile-meta-dot { background: var(--yellow); }
+.composer-mobile-meta-btn[data-level="bad"] .mobile-meta-dot { background: var(--red); }
+.mobile-meta-text {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+/* 移动端（≤768px 或触控端）消息流与输入区分离、折叠状态条。 */
+@media (max-width: 768px), (pointer: coarse) {
+  :root { --shell-header: 46px; }
+  .panel.chat {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .transcript-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .transcript {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 12px 24px;
+  }
+  .composer {
+    flex: 0 0 auto;
+    position: relative;
+    z-index: 2;
+    padding: 4px 10px max(10px, env(safe-area-inset-bottom));
+  }
+  .transcript-wrap > .jump {
+    left: auto;
+    right: 12px;
+    translate: none;
+    bottom: 10px;
+    min-height: var(--touch-target);
+    min-width: var(--touch-target);
+    padding: 0 12px;
+  }
+  .composer-meta-bar {
+    display: none;
+  }
+  .composer-bar .composer-actions .composer-mobile-meta-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    width: auto;
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+    padding: 0 10px;
+    border-radius: 999px;
+    background: var(--boost);
+    color: var(--fg);
+  }
+  .composer-bar .composer-actions .composer-mobile-meta-btn.active {
+    background: color-mix(in srgb, var(--primary) 20%, var(--boost));
+  }
+  #topbar {
+    gap: 3px;
+    padding: 0 6px;
+  }
+  .pane-head,
+  .pane-head.pane-head-tabs {
+    min-height: 36px;
+    padding: 2px 6px;
+  }
+  .pane-tab-strip {
+    padding: 2px 0;
+  }
+  .markdown table {
+    width: auto;
+    max-width: 100%;
+    display: block;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    font-size: 13px;
+    margin: 8px 0;
+  }
+  .markdown th,
+  .markdown td {
+    padding: 5px 10px 5px 0;
+    overflow-wrap: break-word;
+  }
+  .markdown th:last-child,
+  .markdown td:last-child {
+    padding-right: 0;
+  }
+}
+
+/* 触控端防双击缩放延迟与抑制残留悬停提示。 */
+@media (max-width: 768px), (pointer: coarse) {
+  button, a, select, summary, input, textarea, [role="button"], .chip, .pane-tab, .jump {
+    touch-action: manipulation;
+  }
+}
+@media (hover: none) and (pointer: coarse) {
+  .welcome-book-badge[data-tip]::after,
+  .composer-quick-tools .quick-toggle[data-tip]::after {
+    display: none !important;
+    opacity: 0 !important;
+  }
+}
+
 @media (max-width: 400px) {
   #topbar { padding-inline: 4px; gap: 2px; }
   #topbar .top-cluster { gap: 1px; }
@@ -5752,7 +5931,8 @@ dialog.audit-export-dialog .audit-export-view { padding: 12px; }
 .menu:popover-open,
 .perm-popover,
 .effort-popover,
-.ctx-popover {
+.ctx-popover,
+.mobile-meta-popover {
   transform-origin: top left;
   animation: popover-enter 150ms cubic-bezier(.22, 1, .36, 1) both;
 }
@@ -6196,6 +6376,7 @@ article.assistant {
   .perm-popover,
   .effort-popover,
   .ctx-popover,
+  .mobile-meta-popover,
   .slash-menu:not([hidden]),
   .toast,
   .model-setup-banner:not([hidden]),
@@ -7112,7 +7293,7 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
   dialog.settings > header, dialog.settings > footer { flex: none; }
 }
 
-@media (max-width: 640px), (pointer: coarse) {
+@media (max-width: 768px), (pointer: coarse) {
   /* 后置于语音/冰冻等历史组件的单独尺寸声明，统一聊天框内实际点击目标。 */
   .composer-bar .composer-actions button,
   .composer-bar .composer-config button,
@@ -7125,6 +7306,10 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
     width: auto;
     border-radius: var(--radius);
   }
+  .composer-bar .composer-actions .composer-mobile-meta-btn {
+    width: auto;
+    border-radius: 999px;
+  }
   .prompt, .prompt-mirror { font-size: 16px; }
 }
 
@@ -7136,7 +7321,7 @@ dialog.update-center-dialog.update-drawer > .dialog-body {
   .settings-mobile-select select, .settings-body input:not([type="checkbox"]), .settings-body select,
   .settings-body button { min-height: var(--touch-target); }
 }
-@media (max-width: 640px), (pointer: coarse) {
+@media (max-width: 768px), (pointer: coarse) {
   .welcome-starters button, .welcome-overview-disclosure > summary { min-height: var(--touch-target); }
 }
 

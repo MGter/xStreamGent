@@ -1229,12 +1229,22 @@ export class ChatPane {
         else this.mobileConfigBtn.focus();
       },
     }, icon("settings"), this.mobileConfigLabel);
+    this.mobileMetaDot = h("span.mobile-meta-dot", { ariaHidden: "true" });
+    this.mobileMetaText = h("span.mobile-meta-text", {}, "统计");
+    this.mobileMetaBtn = h("button.icon-button.composer-mobile-meta-btn", {
+      type: "button",
+      title: "查看会话用量、上下文与耗时",
+      ariaLabel: "会话状态与用量信息",
+      "aria-haspopup": "dialog",
+      ariaExpanded: "false",
+      onclick: () => this.openMobileMetaPopover(this.mobileMetaBtn),
+    }, this.mobileMetaDot, this.mobileMetaText);
     this.composerBox = h("div.composer-box", {}, this.attachBar, this.composerFoldRow, this.speech.row, this.promptWrap, h("div.composer-bar", {},
       h("div.composer-config", { id: configId, role: "group", ariaLabel: "当前会话配置" },
         this.model, this.effort, this.permission),
       h("div.composer-actions", { role: "group", ariaLabel: "输入与运行操作" },
         this.slashBtn,
-        this.composerQuickTools, this.attachBtn, this.mobileConfigBtn, this.speech.button,
+        this.composerQuickTools, this.attachBtn, this.mobileConfigBtn, this.mobileMetaBtn, this.speech.button,
         this.stage, this.inject, this.freezeBtn, this.stop, this.send)), this.fileInput);
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerMetaBar, this.composerBox);
     this.freezeBanner = h("div.freeze-banner", { hidden: true, role: "status" });
@@ -1251,9 +1261,15 @@ export class ChatPane {
     // 点菜单（含滚动条）和“/”按钮不抢走输入框的焦点
     for (const el of [this.slash, $("[aria-label=命令]", form)]) el.addEventListener("mousedown", (event) => event.preventDefault());
     this.prompt.addEventListener("keydown", (event) => this.onKey(event));
-    this._compactMql = window.matchMedia("(max-width: 640px), (pointer: coarse)");
+    this._compactMql = window.matchMedia("(max-width: 768px), (pointer: coarse)");
     this._onCompactChange = () => {
       if (!this._isCompactViewport()) {
+        if (this._closeMobileMetaPopover) {
+          this._closeMobileMetaPopover();
+          (this.ctxMeter.hidden ? this.metrics : this.ctxMeter).focus();
+        } else if (document.activeElement === this.mobileMetaBtn) {
+          (this.ctxMeter.hidden ? this.metrics : this.ctxMeter).focus();
+        }
         if (this.mobileConfigOpen) this.toggleMobileConfig(false);
         if (document.activeElement === this.mobileConfigBtn) this.model.focus();
       } else if (!this.mobileConfigOpen && [this.model, this.effort, this.permission].includes(document.activeElement)) {
@@ -1263,7 +1279,10 @@ export class ChatPane {
       this.resize();
     };
     this._compactMql.addEventListener("change", this._onCompactChange);
-    this._onComposerResize = () => this.resize();
+    this._onComposerResize = () => {
+      this._closeMobileMetaPopover?.(true);
+      this.resize();
+    };
     window.addEventListener("resize", this._onComposerResize);
     this.composerBox.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && !event.defaultPrevented && this.mobileConfigOpen) {
@@ -1685,6 +1704,7 @@ export class ChatPane {
     this._closePermissionPopover?.();
     this._closeEffortPopover?.();
     this._closeContextPopover?.();
+    this._closeMobileMetaPopover?.();
     if (this._onSkinChange) window.removeEventListener("xsgent:skin-change", this._onSkinChange);
     if (this._compactMql && this._onCompactChange) {
       this._compactMql.removeEventListener?.("change", this._onCompactChange);
@@ -1728,6 +1748,7 @@ export class ChatPane {
     this._closePermissionPopover?.();
     this._closeEffortPopover?.();
     this._closeContextPopover?.();
+    this._closeMobileMetaPopover?.();
     const seq = ++this.openSeq;
     const previous = this.session;
     this._speechOpening = id !== previous;
@@ -1849,6 +1870,7 @@ export class ChatPane {
     if (this.session !== next.session) {
       this.speech?.cancel();
       this.toggleMobileConfig(false);
+      this._closeMobileMetaPopover?.();
     }
     this.session = next.session;
     this.version = next.version;
@@ -2335,6 +2357,7 @@ export class ChatPane {
     this.hooks.liveRate?.(this, liveRate);
     this.drawMetrics(liveRate);
     this.drawTotalTime();
+    this._refreshMobileMetaPopover?.();
     if (activity.hidden) return;
     const now = performance.now();
     const paused = Boolean(status.waiting || status.paused);
@@ -2451,6 +2474,7 @@ export class ChatPane {
     this.drawContext();
     this.drawMetrics();
     this.drawTotalTime();
+    this._refreshMobileMetaPopover?.();
     this.drawQueue();
     this.drawStaged();
     this.drawSend();
@@ -2485,8 +2509,8 @@ export class ChatPane {
 
   /** 输入区上下文窗口占用指示器（已用 / 上限 + 进度条），点击弹出上下文长度调节浮层。 */
   drawContext() {
-    if (!this.ctxMeter || !this.meta?.context) return;
-    const ctx = this.meta.context;
+    if (!this.ctxMeter) return;
+    const ctx = this.meta?.context || {};
     const max = Number(ctx.max) || 0;
     const used = Math.max(0, Number(ctx.used) || 0);
     const ratio = max > 0 ? Math.min(1, used / max) : 0;
@@ -2502,6 +2526,14 @@ export class ChatPane {
       h("span.ctx-track", {}, fill),
       h("span.ctx-text", {}, `${ctx.label} (${pct}%)`),
     );
+    if (this.mobileMetaBtn && this.mobileMetaDot && this.mobileMetaText) {
+      this.mobileMetaBtn.dataset.level = cls;
+      this.mobileMetaText.textContent = max > 0 ? `${pct}%` : "统计";
+      this.mobileMetaBtn.setAttribute(
+        "aria-label",
+        max > 0 ? `会话状态与用量信息，上下文占用 ${pct}%` : "会话状态与用量信息",
+      );
+    }
   }
 
   /** 队列暂停栏：停止回合后保留排队消息，提供一键恢复发送或清空。 */
@@ -3306,7 +3338,8 @@ export class ChatPane {
     const epoch = api.epoch;
     const model = this.meta?.modelTarget ?? this.meta?.model;
     const current = () => this.session === session && this.openSeq === openSeq &&
-      api.epoch === epoch && (this.meta?.modelTarget ?? this.meta?.model) === model && !this.meta?.archived && anchor?.isConnected;
+      api.epoch === epoch && (this.meta?.modelTarget ?? this.meta?.model) === model && !this.meta?.archived && anchor?.isConnected &&
+      (anchor !== this.mobileMetaBtn || this._isCompactViewport());
     this.picking = true;
     const data = await attempt(api.call("settings.get", { session }));
     this.picking = false;
@@ -3478,6 +3511,11 @@ export class ChatPane {
     );
 
     const position = () => {
+      if (anchor === this.mobileMetaBtn && !this._isCompactViewport()) {
+        close();
+        (this.ctxMeter.hidden ? this.metrics : this.ctxMeter).focus({ preventScroll: true });
+        return;
+      }
       const rect = anchor.getBoundingClientRect();
       const pad = 10;
       const w = Math.min(340, window.innerWidth - pad * 2);
@@ -3787,6 +3825,130 @@ export class ChatPane {
     this.prompt.style.height = `${Math.min(scrollHeight, maxHeight)}px`;
     this.prompt.style.overflowY = scrollHeight > maxHeight ? "auto" : "hidden";
     this.syncPromptMirror();
+  }
+
+  /** 移动端统计是当前会话的实时投影，不对历史统计做缓存。 */
+  openMobileMetaPopover(anchor) {
+    if (this._closeMobileMetaPopover) {
+      this._closeMobileMetaPopover(true);
+      return;
+    }
+    if (!anchor?.isConnected || !this._isCompactViewport()) return;
+    this._closePermissionPopover?.();
+    this._closeEffortPopover?.();
+    this._closeContextPopover?.();
+
+    let closed = false;
+    const values = {};
+    const row = (key, label) => {
+      values[key] = h("span.mobile-meta-val");
+      return h("div.mobile-meta-row", {}, h("span.dim", {}, label), values[key]);
+    };
+    const fill = h("span.ctx-fill");
+    const bar = h("div.mobile-meta-bar", {}, h("span.ctx-track", {}, fill));
+    const closeBtn = iconButton("close", "关闭信息框", () => close(true), "mobile-meta-close");
+    const adjustBtn = h("button.ctx-pop-link", {
+      type: "button",
+      onclick: () => {
+        close(true);
+        this.openContextPopover(anchor);
+      },
+    }, "调整上下文");
+    const metricsBtn = h("button.ctx-pop-link", {
+      type: "button",
+      onclick: () => {
+        close(true);
+        this.hooks.openMetrics?.();
+      },
+    }, "打开统计面板");
+    const pop = h("div.mobile-meta-popover", {
+      role: "dialog",
+      ariaLabel: "会话状态与用量",
+    },
+      h("div.mobile-meta-head", {}, h("strong", {}, "会话状态与用量"), closeBtn),
+      h("div.mobile-meta-rows", {},
+        row("context", "上下文窗口"), bar, row("usage", "累计用量"),
+        row("rate", "输出速率"), row("cache", "缓存命中"), row("elapsed", "主动运行"),
+      ),
+      h("div.mobile-meta-footer", {}, adjustBtn, metricsBtn),
+    );
+
+    const position = () => {
+      const rect = anchor.getBoundingClientRect();
+      const width = Math.min(320, window.innerWidth - 20);
+      pop.style.width = `${width}px`;
+      pop.style.left = `${Math.max(10, Math.min(rect.right - width, window.innerWidth - width - 10))}px`;
+      const height = pop.getBoundingClientRect().height;
+      pop.style.bottom = `${Math.min(Math.max(10, window.innerHeight - rect.top + 8), Math.max(10, window.innerHeight - height - 10))}px`;
+    };
+    let refreshKey = null;
+    const refresh = () => {
+      const ctx = this.meta?.context || {};
+      const max = Number(ctx.max) || 0;
+      const used = Math.max(0, Number(ctx.used) || 0);
+      const ratio = max > 0 ? Math.min(1, used / max) : 0;
+      const pct = Math.round(ratio * 100);
+      const cls = ratio >= 0.85 ? "bad" : ratio >= 0.65 ? "warn" : "good";
+      const m = this.meta?.metrics || {};
+      const liveRate = this.status?.active && !this.status?.waiting ? Number(this.status.rate || 0) : 0;
+      const rate = liveRate > 0 ? liveRate : Number(m.tokPerSec || 0);
+      const cacheRate = m.cacheRate;
+      const elapsed = (this.totalTimeText?.textContent || "总用时 0s").replace(/^总用时\s*/, "");
+      const rateText = rate > 0 ? `${rate >= 100 ? Math.round(rate) : rate.toFixed(1)} tok/s` : "—";
+      const cacheText = cacheRate != null ? `${Math.round(cacheRate * 100)}%` : "—";
+      const disabled = !this.session || Boolean(this.meta?.archived);
+      const key = JSON.stringify([max, used, Boolean(ctx.estimated), this.meta?.usage, rateText, cacheText, elapsed, disabled]);
+      if (key === refreshKey) return;
+      refreshKey = key;
+      values.context.textContent = max > 0
+        ? `${ctx.estimated ? "≈" : ""}${used.toLocaleString()} / ${max.toLocaleString()} (${pct}%)` : "未知";
+      bar.className = `mobile-meta-bar ${cls}`;
+      bar.hidden = max <= 0;
+      fill.style.width = `${pct}%`;
+      values.usage.textContent = this.meta?.usage != null ? `${this.meta.usage} tok` : "暂无";
+      values.rate.textContent = rateText;
+      values.cache.textContent = cacheText;
+      values.elapsed.textContent = elapsed;
+      adjustBtn.disabled = disabled;
+      position();
+    };
+    const onOutside = (event) => {
+      if (!pop.contains(event.target) && !anchor.contains(event.target)) close(false);
+    };
+    const onKey = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        close(true);
+      }
+    };
+    const close = (restoreFocus) => {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener("pointerdown", onOutside, true);
+      document.removeEventListener("focusin", onOutside, true);
+      window.removeEventListener("keydown", onKey, true);
+      pop.remove();
+      anchor.setAttribute("aria-expanded", "false");
+      anchor.classList.remove("active");
+      this._closeMobileMetaPopover = null;
+      this._refreshMobileMetaPopover = null;
+      if (restoreFocus && anchor.isConnected) {
+        const target = this._isCompactViewport() ? anchor : this.ctxMeter.hidden ? this.metrics : this.ctxMeter;
+        target.focus({ preventScroll: true });
+      }
+    };
+
+    document.body.append(pop);
+    anchor.setAttribute("aria-expanded", "true");
+    anchor.classList.add("active");
+    this._closeMobileMetaPopover = close;
+    this._refreshMobileMetaPopover = refresh;
+    refresh();
+    document.addEventListener("pointerdown", onOutside, true);
+    document.addEventListener("focusin", onOutside, true);
+    window.addEventListener("keydown", onKey, true);
+    closeBtn.focus({ preventScroll: true });
   }
 
   _isCompactViewport() {

@@ -1780,6 +1780,105 @@ def test_web_ui_contract_layout_touch_and_drawer_focus(
         server.stop()
 
 
+def test_web_mobile_meta_popover_tracks_live_session_and_viewport(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """Compact status is one live, accessible projection and never hides desktop controls."""
+    del isolated_home
+    started = threading.Event()
+    release = threading.Event()
+    server = LiveWebE2EServer(
+        tmp_path,
+        script_fn=lambda _messages, _idx: ScriptedStep(
+            chunks=("Synthetic status update",), on_started=started,
+            wait_before_complete=release,
+        ),
+    )
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(
+                viewport={"width": 390, "height": 844}, reduced_motion="reduce",
+            )
+            page = context.new_page()
+            errors, page_errors, _ = _login_and_wait_hello(page, server.base_url, server.token)
+            badge = page.locator(".composer-mobile-meta-btn:visible")
+            desktop_status = page.locator(".composer-meta-bar")
+            popover = page.get_by_role("dialog", name="会话状态与用量", exact=True)
+            playwright_sync.expect(badge).to_be_visible()
+            playwright_sync.expect(desktop_status).to_be_hidden()
+            page.locator("textarea.prompt:visible").fill("Synthetic running status")
+            page.get_by_role("button", name="发送", exact=True).click()
+            assert started.wait(timeout=8)
+            badge.click()
+            playwright_sync.expect(popover).to_be_visible()
+            playwright_sync.expect(badge).to_have_attribute("aria-expanded", "true")
+            playwright_sync.expect(popover.get_by_role("button", name="关闭信息框")).to_be_focused()
+            assert popover.evaluate("""el => {
+                const r = el.getBoundingClientRect();
+                return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight
+                  && getComputedStyle(el).animationName === 'none';
+            }""")
+            for button in popover.get_by_role("button").all():
+                rect = button.bounding_box()
+                assert rect and rect["width"] >= 44 and rect["height"] >= 44
+            elapsed = popover.locator(".mobile-meta-row").filter(
+                has_text="主动运行"
+            ).locator(".mobile-meta-val")
+            initial_elapsed = elapsed.inner_text()
+            playwright_sync.expect(elapsed).not_to_have_text(initial_elapsed, timeout=5000)
+            usage = popover.locator(".mobile-meta-row").filter(
+                has_text="累计用量"
+            ).locator(".mobile-meta-val")
+            before_usage = usage.inner_text()
+            release.set()
+            playwright_sync.expect(usage).not_to_have_text(before_usage, timeout=10000)
+            page.screenshot(path=str(tmp_path / "mobile-meta-390.png"))
+            playwright_sync.expect(popover).to_be_visible()
+            page.keyboard.press("Escape")
+            playwright_sync.expect(popover).to_have_count(0)
+            playwright_sync.expect(badge).to_be_focused()
+            badge.click()
+            popover.get_by_role("button", name="调整上下文", exact=True).click()
+            quick = page.get_by_role("dialog", name="调整上下文窗口长度")
+            playwright_sync.expect(quick).to_be_visible()
+            playwright_sync.expect(popover).to_have_count(0)
+            page.set_viewport_size({"width": 1440, "height": 900})
+            playwright_sync.expect(quick).to_have_count(0)
+            page.set_viewport_size({"width": 390, "height": 844})
+            badge.click()
+            playwright_sync.expect(popover).to_be_visible()
+            page.set_viewport_size({"width": 720, "height": 440})
+            playwright_sync.expect(popover).to_have_count(0)
+            playwright_sync.expect(badge).to_be_visible()
+            playwright_sync.expect(desktop_status).to_be_hidden()
+            badge.click()
+            playwright_sync.expect(popover).to_be_visible()
+            page.set_viewport_size({"width": 1440, "height": 900})
+            playwright_sync.expect(popover).to_have_count(0)
+            playwright_sync.expect(badge).to_have_count(0)
+            playwright_sync.expect(desktop_status).to_be_visible()
+            page.screenshot(path=str(tmp_path / "desktop-meta-1440.png"))
+            context.close()
+
+            # A wide coarse-pointer tablet must use the same composer contract.
+            touch = browser.new_context(viewport={"width": 900, "height": 720}, has_touch=True)
+            page = touch.new_page()
+            touch_errors, touch_page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+            playwright_sync.expect(page.locator(".composer-mobile-meta-btn")).to_be_visible()
+            playwright_sync.expect(page.locator(".composer-meta-bar")).to_be_hidden()
+            playwright_sync.expect(page.locator(".composer-mobile-config-btn")).to_be_visible()
+            assert errors == page_errors == touch_errors == touch_page_errors == []
+            touch.close()
+            browser.close()
+    finally:
+        release.set()
+        server.stop()
+
+
 def test_web_ui_contract_skin_settings_navigation(
     tmp_path: Path, isolated_home: Path
 ) -> None:
@@ -1814,6 +1913,19 @@ def test_web_ui_contract_skin_settings_navigation(
                             return r.width>=44 && r.height>=44 && r.left>=0 && r.right<=innerWidth;
                         }""")
                         assert "·" in toggle.inner_text()
+                        badge = page.locator(".composer-mobile-meta-btn")
+                        badge.click()
+                        popover = page.get_by_role("dialog", name="会话状态与用量", exact=True)
+                        playwright_sync.expect(popover).to_be_visible()
+                        assert popover.evaluate("""el => {
+                          const r=el.getBoundingClientRect();
+                          return r.left>=0 && r.right<=innerWidth &&
+                            r.top>=0 && r.bottom<=innerHeight;
+                        }""")
+                        page.screenshot(path=str(tmp_path / f"meta-{width}-skin-{index}.png"))
+                        page.keyboard.press("Escape")
+                        playwright_sync.expect(popover).to_have_count(0)
+                        playwright_sync.expect(badge).to_be_focused()
                     page.screenshot(path=str(tmp_path / f"composer-{width}-skin-{index}.png"))
                     settings = page.locator('#topbar [data-hint="settings"]')
                     settings.click()
