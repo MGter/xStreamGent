@@ -209,4 +209,35 @@ def test_sanitized_evidence_pack_decouples_verdict_fields_and_blocks_leaks() -> 
     assert by_strat["swarm_verified"]["diagnostic_reasons"] == [
         "bootstrap_conflict",
         "receipt_unavailable",
+        "strategy_not_adhered",
     ]
+
+
+def test_sanitized_evidence_pack_distinguishes_false_true_and_unknown_adherence() -> None:
+    records = [
+        {
+            "task": "cpp-config-crlf",
+            "attempt": index,
+            "passed": True,
+            "execution_ok": True,
+            "verification_ok": True,
+            "strategy_adhered": adhered,
+            "strategy_observed": {"telemetry_status": "known"},
+        }
+        for index, adhered in enumerate((False, True, None), start=1)
+    ]
+    missing_adherence = records[2].copy()
+    missing_adherence.pop("strategy_adhered")
+    missing_adherence["attempt"] = 4
+    records.append(missing_adherence)
+    pack = build_sanitized_evidence_pack(
+        {"mode": "live", "results_by_strategy": {"single": records}},
+        allowed_task_ids=["cpp-config-crlf"],
+    )
+    assert find_evidence_pack_leaks(pack) == []
+    attempts = pack["attempts"]
+    assert [att["strategy_adhered"] for att in attempts] == [False, True, None, None]
+    assert [att["diagnostic_reasons"] for att in attempts] == [
+        ["strategy_not_adhered"], [], [], []
+    ]
+    assert all(att["task_passed"] is True for att in attempts)
